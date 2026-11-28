@@ -2137,7 +2137,7 @@ namespace Sapphire::Graphics {
 	}
 
 	std::filesystem::path ResourcePath(std::string_view fileName) {
-		return (std::filesystem::path(SDL_GetBasePath()) / ".." / "resources" / std::string(fileName)).lexically_normal();
+		return (ResourceDirectory() / std::string(fileName)).lexically_normal();
 	}
 
 	SDL_GPUTexture* LoadTexture(std::string_view fileName) { return LoadTexture(fileName, false); }

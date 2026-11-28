@@ -30,6 +30,16 @@ namespace Sapphire {
 	class Object;
 	class Scene;
 
+	std::filesystem::path ResourceDirectory() {
+		const char* base = SDL_GetBasePath();
+		if (!base) return {};
+#if defined(SDL_PLATFORM_IOS)
+		return std::filesystem::path(base) / "assets";
+#else
+		return std::filesystem::path(base) / ".." / "resources";
+#endif
+	}
+
 	namespace Screen {
 		inline int height = 720;
 		inline int width = 1280;
@@ -1504,7 +1514,7 @@ namespace Sapphire {
 		std::filesystem::path resolved(path);
 		if (!SDL_LoadWAV(resolved.string().c_str(), &source, &data, &length)) {
 			const char* base = SDL_GetBasePath();
-			if (!resolved.is_relative() || !base || !SDL_LoadWAV((std::filesystem::path(base) / ".." / "resources" / resolved).string().c_str(), &source, &data, &length)) {
+			if (!resolved.is_relative() || !base || !SDL_LoadWAV((ResourceDirectory() / resolved).string().c_str(), &source, &data, &length)) {
 				SDL_Log("Could not load sound %s: %s", path.c_str(), SDL_GetError());
 				return false;
 			}
@@ -1867,7 +1877,7 @@ namespace Sapphire {
 				if (!file && path.is_relative()) {
 					const char* base = SDL_GetBasePath();
 					if (base) {
-						path = std::filesystem::path(base) / ".." / "resources" / path;
+						path = ResourceDirectory() / path;
 						file.clear();
 						file.open(path, std::ios::binary | std::ios::ate);
 					}

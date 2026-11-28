@@ -5,6 +5,11 @@
 #include "input.cpp"
 #include "gui.cpp"
 
+#if defined(SAPPHIRE_IOS_OVERLAY)
+extern "C" void SapphireIOSInitialize();
+extern "C" void SapphireIOSAttach(SDL_Window* window);
+#endif
+
 namespace Sapphire {
 	namespace {
 		bool running = true;
@@ -27,8 +32,13 @@ namespace Sapphire {
 	}
 
 	int App(const char* windowTitle, Scene& scene, float targetFPS = 0.0f, SDL_WindowFlags windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN) {
-		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) return 1;
+		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { SDL_Log("Could not initialize SDL: %s", SDL_GetError()); return 1; }
 		if (!Audio::Initialize()) { SDL_Quit(); return 1; }
+
+		#if defined(SAPPHIRE_IOS_OVERLAY)
+		SapphireIOSInitialize();
+		#endif
+		
 		Input::Initialize();
 		SDL_Window *window = SDL_CreateWindow(windowTitle, Screen::width, Screen::height, windowFlags);
 		if (!window) {
@@ -51,18 +61,21 @@ namespace Sapphire {
 		}
 
 		try {
-			SDL_SetWindowAspectRatio(window, 16.0f / 9.0f, 16.0f / 9.0f);
 			if (!Graphics::Initialize(gpuDevice, window) || !GUI::Initialize(gpuDevice, window) || !std::isfinite(Time::fixedDeltaTime) || Time::fixedDeltaTime <= 0.0f) {
 				SDL_Log("Engine initialization failed: %s", SDL_GetError());
 				Shutdown(gpuDevice, window, claimed);
 				return 1;
 			}
+
+			#if defined(SAPPHIRE_IOS_OVERLAY)
+			SapphireIOSAttach(window);
+			#endif
+
 			if (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) SDL_SetWindowRelativeMouseMode(window, true);
 
 			const float fixedStep = Time::fixedDeltaTime;
 			const Uint64 fixedStepNs = std::max<Uint64>(1, static_cast<Uint64>(fixedStep * 1'000'000'000.0));
-			const Uint64 targetFrameNs = std::isfinite(targetFPS) && targetFPS > 0.0f
-				? static_cast<Uint64>(1'000'000'000.0 / targetFPS) : 0;
+			const Uint64 targetFrameNs = std::isfinite(targetFPS) && targetFPS > 0.0f ? static_cast<Uint64>(1'000'000'000.0 / targetFPS) : 0;
 			Uint64 accumulator = 0;
 			scene.SetAppActive(true);
 			auto initializeObjects = [&] {
@@ -103,9 +116,8 @@ namespace Sapphire {
 					Input::ProcessEvent(event);
 					if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && event.window.windowID == windowID) SDL_SetWindowRelativeMouseMode(window, true);
 					if (event.type == SDL_EVENT_QUIT) running = false;
-					if (event.type == SDL_EVENT_WINDOW_RESIZED && event.window.windowID == windowID) {
-						Screen::width = event.window.data1;
-						Screen::height = event.window.data2;
+					if ((event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) && event.window.windowID == windowID) {
+						SDL_GetWindowSize(window, &Screen::width, &Screen::height);
 					}
 				}
 				Input::EndEvents();
