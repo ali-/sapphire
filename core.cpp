@@ -1451,11 +1451,11 @@ namespace Sapphire {
 				worldPartitioner.MarkDirty();
 			}
 
-			Object& Find(const std::string& name) {
+			Object* Find(const std::string& name) {
 				for (auto& object : objects) {
-					if (object->name == name) return *object;
+					if (object->name == name) return object.get();
 				}
-				throw std::out_of_range("Object not found");
+				return nullptr;
 			}
 
 			void SelectFirstCamera() {
