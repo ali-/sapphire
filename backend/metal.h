@@ -215,6 +215,7 @@ namespace Sapphire::Graphics::Shaders {
 				float3 position = frame.cameraPosition.xyz + ray * distance;
 				float segmentTransmittance = 1.0;
 				for (uint sourceIndex = 0; sourceIndex <= uniforms.densityInputCount.x; ++sourceIndex) {
+					if (sourceIndex == 0 && frame.fogParameters.z < 0.5) continue;
 					FogDensityInputUniforms source = uniforms.densityInputs[sourceIndex];
 					if (source.parameters.x < 0.5) {
 						float fog = HeightFogProfile(position, frame, float4(source.parameters.y, source.parameters.z, source.parameters.w, source.grid.w));
