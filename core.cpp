@@ -30,6 +30,16 @@ namespace Sapphire {
 	class Object;
 	class Scene;
 
+	std::filesystem::path ResourceDirectory() {
+		const char* base = SDL_GetBasePath();
+		if (!base) return {};
+#if defined(SDL_PLATFORM_IOS)
+		return std::filesystem::path(base) / "assets";
+#else
+		return std::filesystem::path(base) / ".." / "resources";
+#endif
+	}
+
 	namespace Screen {
 		inline int height = 720;
 		inline int width = 1280;
@@ -365,7 +375,9 @@ namespace Sapphire {
 			Type type = Type::Directional;
 			Vector3 color{1.0f, 1.0f, 1.0f};
 			float intensity = 1.0f;
+			float fogIntensity = 1.0f;
 			float range = 10.0f;
+			float radius = 1.0f;
 			float innerSpotAngle = 25.0f;
 			float outerSpotAngle = 30.0f;
 			bool castShadows = true;
@@ -425,6 +437,12 @@ namespace Sapphire {
 				++poseRevision;
 			}
 
+			int FindBone(const std::string& name) const {
+				for (std::size_t i = 0; i < bones.size(); ++i) if (bones[i].name == name) return static_cast<int>(i);
+				return -1;
+			}
+			bool BoneWorldPosition(const std::string& name, Vector3& position);
+			bool BoneWorldRotation(const std::string& name, Vector3& rotation);
 			void MarkPoseDirty() { ++poseRevision; }
 			void SetPoseTransform(std::size_t boneIndex, const Transform& transform) { auto& bone = bones.at(boneIndex); bone.poseTransform = transform; bone.animated = false; MarkPoseDirty(); }
 
@@ -771,14 +789,23 @@ namespace Sapphire {
 			bool worldPartitionedMesh = false;
 			bool worldPartitionCell = false;
 			bool initializedForApp = true;
+			bool deleteRequested = false;
 			Object* worldPartitionSourceObject = nullptr;
 			std::uint64_t transformGeneration = 0;
 			explicit Object(std::string name) : name(std::move(name)) {}
 			virtual void Initialize() {}
 			virtual void Update() {}
+			virtual void LateAnimationUpdate() {}
+			void PrepareIK();
+			void SolveIK();
 			virtual void FixedUpdate() {}
 			virtual void GUI() {}
 			virtual ~Object() = default;
+			void Delete() {
+				if (deleteRequested) return;
+				deleteRequested = true;
+				for (auto* child : children) child->Delete();
+			}
 			bool LoadS3D(const std::string& fileName);
 
 			void UpdateWorldTransform() {
@@ -935,6 +962,9 @@ namespace Sapphire {
 				return {std::abs(parentScale.x) > 0.0001f ? scale.x / parentScale.x : 0.0f, std::abs(parentScale.y) > 0.0001f ? scale.y / parentScale.y : 0.0f, std::abs(parentScale.z) > 0.0001f ? scale.z / parentScale.z : 0.0f};
 			}
 
+			std::vector<BonePose> ikBasePoses;
+			std::vector<bool> ikBaseAnimated;
+			std::uint64_t ikPoseRevision = 0;
 			std::vector<std::unique_ptr<Component>> components;
 			std::vector<std::pair<const void*, Component*>> componentCache;
 			std::unordered_map<std::string, std::any> properties;
@@ -1005,9 +1035,13 @@ namespace Sapphire {
 		public:
 			float blendDuration = 0.15f;
 			float speed = 1.0f;
+			float layerSpeed = 1.0f;
 			bool Default(const std::string& path);
 			bool PlayAnimation(const std::string& path, float duration = -1.0f);
+			bool PlayAnimation(const std::string& path, const std::string& rootBone, float weight = 1.0f);
 			bool LoopAnimation(const std::string& path, float duration = -1.0f);
+			bool SetAnimationMask(const std::string& rootBone, float weight = 1.0f);
+			void StopAnimationLayer(float duration = -1.0f);
 			void StopAnimation();
 			void Update(float deltaTime);
 			bool HasPlayback() const { return !currentPath.empty(); }
@@ -1021,9 +1055,169 @@ namespace Sapphire {
 			float blendTime = 0.0f;
 			float blendLength = 0.0f;
 			std::vector<BonePose> blendFrom;
+			std::vector<BonePose> basePoses;
+			std::string layerPath;
+			std::string layerRoot;
+			float layerWeight = 1.0f;
+			double layerTime = 0.0;
+			float layerBlendTime = 0.0f;
+			float layerFadeTime = 0.0f;
+			float layerFadeDuration = 0.0f;
+			float maskBlendTime = 0.0f;
+			bool layerFading = false;
+			std::vector<BonePose> layerFrom;
+			std::vector<float> layerMask;
+			std::vector<float> maskFrom;
+			std::vector<float> maskTarget;
 			AnimationClip* Load(const std::string& path);
 			bool Start(const std::string& path, bool loop, float duration);
+			void UpdateBase(float deltaTime);
 	};
+
+	class TwoBoneIK : public Component {
+		std::string rootName, middleName, tipName;
+		static Vector4 Multiply(Vector4 a, Vector4 b) {
+			return {a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y, a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x, a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w, a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
+		}
+		static Vector4 Inverse(Vector4 q) { return {-q.x, -q.y, -q.z, q.w}; }
+		static Vector4 WorldRotation(const Skeleton& skeleton, int index, const Object& object) {
+			Vector4 rotation = Math::Quaternion(object.transform.rotation);
+			std::vector<int> chain;
+			for (int i = index; i >= 0; i = skeleton.bones[i].parentIndex) chain.push_back(i);
+			for (auto i = chain.rbegin(); i != chain.rend(); ++i) {
+				const auto& bone = skeleton.bones[*i];
+				rotation = Multiply(rotation, bone.animated ? bone.animatedPose.rotation : Math::Quaternion(bone.poseTransform.rotation));
+			}
+			return Math::NormalizeQuaternion(rotation);
+		}
+		static Vector4 Between(Vector3 from, Vector3 to) {
+			from = Math::Normalize(from); to = Math::Normalize(to);
+			const float dot = std::clamp(Math::Dot(from, to), -1.0f, 1.0f);
+			if (dot < -0.9999f) {
+				Vector3 axis = Math::Cross(from, std::abs(from.x) < 0.8f ? Vector3{1,0,0} : Vector3{0,1,0});
+				axis = Math::Normalize(axis);
+				return {axis.x, axis.y, axis.z, 0};
+			}
+			const Vector3 axis = Math::Cross(from, to);
+			return Math::NormalizeQuaternion({axis.x, axis.y, axis.z, 1.0f + dot});
+		}
+		static void RotateBone(Skeleton& skeleton, int index, const Object& object, Vector4 delta, float weight) {
+			auto& bone = skeleton.bones[index];
+			if (!bone.animated) {
+				bone.animatedPose = {bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale};
+				bone.animated = true;
+			}
+			const Vector4 parent = bone.parentIndex >= 0 ? WorldRotation(skeleton, bone.parentIndex, object) : Math::Quaternion(object.transform.rotation);
+			const Vector4 localDelta = Multiply(Multiply(Inverse(parent), delta), parent);
+			const Vector4 target = Math::NormalizeQuaternion(Multiply(localDelta, bone.animatedPose.rotation));
+			bone.animatedPose.rotation = Math::InterpolateQuaternion(bone.animatedPose.rotation, target, weight);
+			skeleton.MarkPoseDirty();
+		}
+	public:
+		Vector3 targetPosition{};
+		Vector3 targetRotation{};
+		Vector3 hintPosition{};
+		float positionWeight = 1.0f;
+		float rotationWeight = 0.0f;
+		float hintWeight = 0.0f;
+		bool Configure(const std::string& root, const std::string& middle, const std::string& tip) {
+			rootName = root; middleName = middle; tipName = tip;
+			auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+			if (!skeleton) return false;
+			const int a = skeleton->FindBone(root), b = skeleton->FindBone(middle), c = skeleton->FindBone(tip);
+			return a >= 0 && b >= 0 && c >= 0 && skeleton->bones[b].parentIndex == a && skeleton->bones[c].parentIndex == b;
+		}
+		void Solve();
+	};
+
+	bool Skeleton::BoneWorldPosition(const std::string& name, Vector3& position) {
+		const int index = FindBone(name);
+		if (index < 0 || !owner) return false;
+		const auto& matrix = PoseGlobalMatrices()[index];
+		position = Math::TransformPoint(Math::Model(owner->transform), {matrix.values[12], matrix.values[13], matrix.values[14]});
+		return true;
+	}
+
+	bool Skeleton::BoneWorldRotation(const std::string& name, Vector3& rotation) {
+		const int index = FindBone(name);
+		if (index < 0 || !owner) return false;
+		const auto matrix = Math::Multiply(Math::Model(owner->transform), PoseGlobalMatrices()[index]);
+		Vector3 axes[3];
+		for (int i = 0; i < 3; ++i) axes[i] = Math::Normalize({matrix.values[i*4], matrix.values[i*4+1], matrix.values[i*4+2]});
+		rotation = Math::RotationFromAxes(axes);
+		return true;
+	}
+
+	void TwoBoneIK::Solve() {
+		if (!owner) return;
+		auto* skeleton = owner->GetComponent<Skeleton>();
+		if (!skeleton) return;
+		const int root = skeleton->FindBone(rootName), middle = skeleton->FindBone(middleName), tip = skeleton->FindBone(tipName);
+		if (root < 0 || middle < 0 || tip < 0 || skeleton->bones[middle].parentIndex != root || skeleton->bones[tip].parentIndex != middle) return;
+		const float weight = std::isfinite(positionWeight) ? std::clamp(positionWeight, 0.0f, 1.0f) : 0.0f;
+		const float rotateWeight = std::isfinite(rotationWeight) ? std::clamp(rotationWeight, 0.0f, 1.0f) : 0.0f;
+		if (weight <= 0.0f && rotateWeight <= 0.0f) return;
+		if (weight > 0.0f && std::isfinite(targetPosition.x) && std::isfinite(targetPosition.y) && std::isfinite(targetPosition.z)) {
+			Vector3 a, b, c;
+			skeleton->BoneWorldPosition(rootName, a); skeleton->BoneWorldPosition(middleName, b); skeleton->BoneWorldPosition(tipName, c);
+			const float upper = std::sqrt(Math::Dot(Math::Subtract(b,a), Math::Subtract(b,a)));
+			const float lower = std::sqrt(Math::Dot(Math::Subtract(c,b), Math::Subtract(c,b)));
+			const Vector3 blendedTarget = Math::Add(c, Math::Scale(Math::Subtract(targetPosition, c), weight));
+			const Vector3 target = Math::Subtract(blendedTarget, a);
+			const float distance = std::sqrt(Math::Dot(target,target));
+			if (upper > 0.00001f && lower > 0.00001f && distance > 0.00001f) {
+				const Vector3 direction = Math::Scale(target, 1.0f / distance);
+				Vector3 bend = Math::Subtract(Math::Subtract(b,a), Math::Scale(direction, Math::Dot(Math::Subtract(b,a), direction)));
+				if (std::isfinite(hintWeight) && hintWeight > 0.0f && std::isfinite(hintPosition.x) && std::isfinite(hintPosition.y) && std::isfinite(hintPosition.z)) {
+					const Vector3 offset = Math::Subtract(hintPosition,a);
+					const Vector3 hint = Math::Normalize(Math::Subtract(offset, Math::Scale(direction, Math::Dot(offset,direction))));
+					const float h = std::clamp(hintWeight, 0.0f, 1.0f);
+					if (Math::Dot(hint,hint) > 0.0f) bend = Math::Add(Math::Scale(Math::Normalize(bend), 1.0f-h), Math::Scale(hint,h));
+				}
+				if (Math::Dot(bend,bend) < 0.000001f) bend = Math::Cross(direction, std::abs(direction.z) < 0.9f ? Vector3{0,0,1} : Vector3{1,0,0});
+				bend = Math::Normalize(bend);
+				const float reach = std::clamp(distance, std::abs(upper-lower) + 0.000001f, upper+lower-0.000001f);
+				const float along = (upper*upper + reach*reach - lower*lower) / (2.0f * reach);
+				const float side = std::sqrt(std::max(0.0f, upper*upper-along*along));
+				const Vector3 desiredMiddle = Math::Add(a, Math::Add(Math::Scale(direction,along), Math::Scale(bend,side)));
+				const Vector3 reachableTarget = Math::Add(a, Math::Scale(direction, reach));
+				RotateBone(*skeleton, root, *owner, Between(Math::Subtract(b,a), Math::Subtract(desiredMiddle,a)), 1.0f);
+				skeleton->BoneWorldPosition(middleName,b); skeleton->BoneWorldPosition(tipName,c);
+				RotateBone(*skeleton, middle, *owner, Between(Math::Subtract(c,b), Math::Subtract(reachableTarget,b)), 1.0f);
+			}
+		}
+		if (rotateWeight > 0.0f && std::isfinite(targetRotation.x) && std::isfinite(targetRotation.y) && std::isfinite(targetRotation.z)) {
+			const Vector4 current = WorldRotation(*skeleton, tip, *owner);
+			RotateBone(*skeleton, tip, *owner, Multiply(Math::Quaternion(targetRotation), Inverse(current)), rotateWeight);
+		}
+	}
+
+	void Object::PrepareIK() {
+		bool hasIK = false;
+		for (const auto& component : components) if (dynamic_cast<TwoBoneIK*>(component.get())) { hasIK = true; break; }
+		if (!hasIK) return;
+		auto* skeleton = GetComponent<Skeleton>();
+		if (!skeleton) return;
+		if (ikPoseRevision && ikPoseRevision == skeleton->poseRevision && ikBasePoses.size() == skeleton->bones.size()) {
+			for (std::size_t i = 0; i < skeleton->bones.size(); ++i) {
+				skeleton->bones[i].animatedPose = ikBasePoses[i];
+				skeleton->bones[i].animated = ikBaseAnimated[i];
+			}
+			skeleton->MarkPoseDirty();
+		}
+		ikBasePoses.resize(skeleton->bones.size());
+		ikBaseAnimated.resize(skeleton->bones.size());
+		for (std::size_t i = 0; i < skeleton->bones.size(); ++i) {
+			ikBasePoses[i] = skeleton->bones[i].animatedPose;
+			ikBaseAnimated[i] = skeleton->bones[i].animated;
+		}
+		ikPoseRevision = 0;
+	}
+
+	void Object::SolveIK() {
+		for (auto& component : components) if (auto* ik = dynamic_cast<TwoBoneIK*>(component.get())) ik->Solve();
+		if (auto* skeleton = GetComponent<Skeleton>(); skeleton && !ikBasePoses.empty()) ikPoseRevision = skeleton->poseRevision;
+	}
 
 	struct FogDensityInput {
 		enum class Encoding : std::uint32_t { ExponentialHeight, SampledGrid };
@@ -1441,11 +1635,11 @@ namespace Sapphire {
 				worldPartitioner.MarkDirty();
 			}
 
-			Object& Find(const std::string& name) {
+			Object* Find(const std::string& name) {
 				for (auto& object : objects) {
-					if (object->name == name) return *object;
+					if (object->name == name) return object.get();
 				}
-				throw std::out_of_range("Object not found");
+				return nullptr;
 			}
 
 			void SelectFirstCamera() {
@@ -1483,8 +1677,27 @@ namespace Sapphire {
 				return objects;
 			}
 
+			void CollectDeleted() {
+				for (auto& object : objects) if (object->deleteRequested) {
+					if (activeCamera && activeCamera->owner == object.get()) activeCamera = nullptr;
+					if (soundListener == object.get()) soundListener = nullptr;
+					if (object->parent) object->SetParent(nullptr);
+				}
+				for (auto object = objects.begin(); object != objects.end();) {
+					if ((*object)->deleteRequested) {
+						retiredObjects.push_back(std::move(*object));
+						object = objects.erase(object);
+						worldPartitioner.MarkDirty();
+					}
+					else ++object;
+				}
+			}
+			const std::vector<std::unique_ptr<Object>>& RetiredObjects() const { return retiredObjects; }
+			void ReleaseDeleted() { retiredObjects.clear(); }
+
 		private:
 			std::vector<std::unique_ptr<Object>> objects;
+			std::vector<std::unique_ptr<Object>> retiredObjects;
 			bool appActive = false;
 			std::uint64_t transformGeneration = 0;
 			WorldPartitioner worldPartitioner;
@@ -1504,7 +1717,7 @@ namespace Sapphire {
 		std::filesystem::path resolved(path);
 		if (!SDL_LoadWAV(resolved.string().c_str(), &source, &data, &length)) {
 			const char* base = SDL_GetBasePath();
-			if (!resolved.is_relative() || !base || !SDL_LoadWAV((std::filesystem::path(base) / ".." / "resources" / resolved).string().c_str(), &source, &data, &length)) {
+			if (!resolved.is_relative() || !base || !SDL_LoadWAV((ResourceDirectory() / resolved).string().c_str(), &source, &data, &length)) {
 				SDL_Log("Could not load sound %s: %s", path.c_str(), SDL_GetError());
 				return false;
 			}
@@ -1582,6 +1795,9 @@ namespace Sapphire {
 			float lifetime = 1.0f;
 			float speed = 1.0f;
 			float spread = 0.0f;
+			float orbitSpeed = 0.0f;
+			float orbitRadius = 0.0f;
+			bool billboard = true;
 			float sizeStart = 0.1f;
 			float sizeEnd = 0.1f;
 			std::size_t maxParticles = 256;
@@ -1609,6 +1825,7 @@ namespace Sapphire {
 			void Update() override {
 				auto& mesh = *GetComponent<Mesh>();
 				const float deltaTime = Time::deltaTime;
+				const Vector3 axis = Math::Normalize(direction);
 				bool changed = !particles.empty();
 				for (std::size_t index = 0; index < particles.size();) {
 					Particle& particle = particles[index];
@@ -1620,7 +1837,18 @@ namespace Sapphire {
 						mesh.instances.pop_back();
 						continue;
 					}
-					mesh.instances[index].position += particle.velocity * deltaTime;
+					auto& position = mesh.instances[index].position;
+					if (orbitSpeed != 0.0f && Math::Length(axis) > 0.0f) {
+						const float angle = orbitSpeed * deltaTime;
+						const float cosine = std::cos(angle);
+						const float sine = std::sin(angle);
+						auto rotate = [&](Vector3 value) {
+							return Math::Add(Math::Add(Math::Scale(value, cosine), Math::Scale(Math::Cross(axis, value), sine)), Math::Scale(axis, Math::Dot(axis, value) * (1.0f - cosine)));
+						};
+						position = rotate(position);
+						particle.velocity = rotate(particle.velocity);
+					}
+					position += particle.velocity * deltaTime;
 					const float age = particle.age / lifetime;
 					const float particleSize = sizeStart + (sizeEnd - sizeStart) * age;
 					mesh.instances[index].scale.x = particleSize;
@@ -1642,11 +1870,19 @@ namespace Sapphire {
 				if (count) {
 					const Vector3 launchDirection = Math::Normalize(direction);
 					std::uniform_real_distribution<float> deviation(-spread, spread);
+					std::uniform_real_distribution<float> angle(0.0f, 6.2831853f);
+					const Vector3 reference = std::abs(axis.z) < 0.9f ? Vector3{0, 0, 1} : Vector3{0, 1, 0};
+					const Vector3 orbitRight = Math::Normalize(Math::Cross(reference, axis));
+					const Vector3 orbitUp = Math::Cross(axis, orbitRight);
 					for (std::size_t index = 0; index < count; ++index) {
 						Vector3 travel = launchDirection;
 						if (spread > 0.0f) travel = Math::Normalize(Math::Add(travel, {deviation(random), deviation(random), deviation(random)}));
 						particles.push_back({Math::Scale(travel, speed), 0.0f});
 						MeshInstance instance{};
+						if (orbitRadius > 0.0f) {
+							const float theta = angle(random);
+							instance.position = Math::Scale(Math::Add(Math::Scale(orbitRight, std::cos(theta)), Math::Scale(orbitUp, std::sin(theta))), orbitRadius);
+						}
 						instance.scale = {sizeStart, sizeStart, sizeStart};
 						instance.customData[0] = colorStart.x;
 						instance.customData[1] = colorStart.y;
@@ -1657,12 +1893,13 @@ namespace Sapphire {
 					changed = true;
 				}
 				if (!changed) return;
-				if (scene->activeCamera && scene->activeCamera->owner) {
+				if (billboard && scene->activeCamera && scene->activeCamera->owner) {
 					Vector3 facing = scene->activeCamera->owner->transform.rotation;
 					facing.x -= 90.0f;
 					const Vector3 rotation = Math::RelativeRotation(transform.rotation, facing);
 					for (auto& instance : mesh.instances) instance.rotation = rotation;
 				}
+				else if (!billboard) for (auto& instance : mesh.instances) instance.rotation = {};
 				mesh.MarkInstancesDirty();
 			}
 	};
@@ -1867,7 +2104,7 @@ namespace Sapphire {
 				if (!file && path.is_relative()) {
 					const char* base = SDL_GetBasePath();
 					if (base) {
-						path = std::filesystem::path(base) / ".." / "resources" / path;
+						path = ResourceDirectory() / path;
 						file.clear();
 						file.open(path, std::ios::binary | std::ios::ate);
 					}
@@ -2060,7 +2297,10 @@ namespace Sapphire {
 		if (loop && looping && currentPath == path) return true;
 		blendFrom.clear();
 		blendFrom.reserve(skeleton->bones.size());
-		for (const auto& bone : skeleton->bones) blendFrom.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+			const auto& bone = skeleton->bones[index];
+			blendFrom.push_back(!layerPath.empty() && basePoses.size() == skeleton->bones.size() ? basePoses[index] : bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		}
 		currentPath = path;
 		looping = loop;
 		time = 0.0;
@@ -2076,10 +2316,65 @@ namespace Sapphire {
 	}
 
 	bool Animator::PlayAnimation(const std::string& path, float duration) { return Start(path, false, duration); }
+	bool Animator::PlayAnimation(const std::string& path, const std::string& rootBone, float weight) {
+		auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+		if (!skeleton || (!rootBone.empty() && skeleton->FindBone(rootBone) < 0)) return false;
+		auto* clip = Load(path);
+		if (!clip || clip->boneCount != skeleton->bones.size()) return false;
+		layerFrom.clear();
+		for (const auto& bone : skeleton->bones) layerFrom.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		layerPath = path;
+		layerTime = 0.0;
+		layerBlendTime = 0.0f;
+		layerFading = false;
+		layerMask.assign(skeleton->bones.size(), 0.0f);
+		layerRoot.clear();
+		layerWeight = -1.0f;
+		SetAnimationMask(rootBone, weight);
+		layerMask = maskTarget;
+		maskFrom = maskTarget;
+		return true;
+	}
+	bool Animator::SetAnimationMask(const std::string& rootBone, float weight) {
+		auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+		if (!skeleton || layerPath.empty()) return false;
+		const int root = rootBone.empty() ? -1 : skeleton->FindBone(rootBone);
+		if (!rootBone.empty() && root < 0) return false;
+		weight = std::isfinite(weight) ? std::clamp(weight, 0.0f, 1.0f) : 0.0f;
+		if (layerRoot == rootBone && layerWeight == weight && maskTarget.size() == skeleton->bones.size()) return true;
+		maskFrom = layerMask;
+		maskTarget.assign(skeleton->bones.size(), 0.0f);
+		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+			int bone = static_cast<int>(index);
+			while (bone >= 0 && bone != root) bone = skeleton->bones[bone].parentIndex;
+			if (root < 0 || bone == root) maskTarget[index] = weight;
+		}
+		layerRoot = rootBone;
+		layerWeight = weight;
+		maskBlendTime = 0.0f;
+		return true;
+	}
+	void Animator::StopAnimationLayer(float duration) {
+		if (layerPath.empty()) return;
+		layerFadeDuration = std::isfinite(duration) && duration >= 0.0f ? duration : std::max(0.0f, std::isfinite(blendDuration) ? blendDuration : 0.0f);
+		if (layerFadeDuration == 0.0f) {
+			if (owner) if (auto* skeleton = owner->GetComponent<Skeleton>(); skeleton && basePoses.size() == skeleton->bones.size()) {
+				for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+					skeleton->bones[index].animatedPose = basePoses[index];
+					skeleton->bones[index].animated = true;
+				}
+				skeleton->MarkPoseDirty();
+			}
+			layerPath.clear();
+			return;
+		}
+		layerFading = true;
+		layerFadeTime = 0.0f;
+	}
 	bool Animator::LoopAnimation(const std::string& path, float duration) { return Start(path, true, duration); }
 	void Animator::StopAnimation() { if (!defaultPath.empty()) Start(defaultPath, true, -1.0f); else { currentPath.clear(); blendFrom.clear(); } }
 
-	void Animator::Update(float deltaTime) {
+	void Animator::UpdateBase(float deltaTime) {
 		if (currentPath.empty() || !owner) return;
 		Skeleton* skeleton = owner->GetComponent<Skeleton>();
 		auto found = clips.find(currentPath);
@@ -2106,11 +2401,54 @@ namespace Sapphire {
 		skeleton->MarkPoseDirty();
 		if (finished) {
 			if (!defaultPath.empty()) {
-				if (Start(defaultPath, true, -1.0f)) Update(playbackSpeed > 0.0 ? static_cast<float>((step - used) / playbackSpeed) : 0.0f);
+				if (Start(defaultPath, true, -1.0f)) UpdateBase(playbackSpeed > 0.0 ? static_cast<float>((step - used) / playbackSpeed) : 0.0f);
 				else { currentPath.clear(); blendFrom.clear(); }
 			}
 			else if (blend >= 1.0f) { currentPath.clear(); blendFrom.clear(); }
 		}
+	}
+
+	void Animator::Update(float deltaTime) {
+		if (!layerPath.empty() && owner) if (auto* skeleton = owner->GetComponent<Skeleton>(); skeleton && basePoses.size() == skeleton->bones.size()) {
+			for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+				skeleton->bones[index].animatedPose = basePoses[index];
+				skeleton->bones[index].animated = true;
+			}
+			skeleton->MarkPoseDirty();
+		}
+		UpdateBase(deltaTime);
+		auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+		if (!skeleton) return;
+		basePoses.clear();
+		for (const auto& bone : skeleton->bones) basePoses.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		if (layerPath.empty()) return;
+		auto found = clips.find(layerPath);
+		if (found == clips.end() || found->second.boneCount != skeleton->bones.size() || layerMask.size() != skeleton->bones.size()) { layerPath.clear(); return; }
+		const auto& clip = found->second;
+		const float dt = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) : 0.0f;
+		const float playback = std::isfinite(layerSpeed) ? std::max(0.0f, layerSpeed) : 1.0f;
+		const double duration = static_cast<double>(clip.frameCount - 1) / clip.sampleRate;
+		if (!layerFading) layerTime = std::min(duration, layerTime + dt * playback);
+		layerBlendTime += dt;
+		const float transition = std::isfinite(blendDuration) ? std::max(0.0f, blendDuration) : 0.0f;
+		maskBlendTime += dt;
+		const float maskBlend = transition > 0.0f ? std::clamp(maskBlendTime / transition, 0.0f, 1.0f) : 1.0f;
+		const float blend = transition > 0.0f ? std::clamp(layerBlendTime / transition, 0.0f, 1.0f) : 1.0f;
+		if (layerFading) layerFadeTime += dt;
+		const float fade = layerFading ? std::clamp(1.0f - layerFadeTime / layerFadeDuration, 0.0f, 1.0f) : 1.0f;
+		const double frame = std::min(layerTime * clip.sampleRate, static_cast<double>(clip.frameCount - 1));
+		const auto first = static_cast<std::uint32_t>(frame);
+		const auto second = std::min(first + 1, clip.frameCount - 1);
+		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+			layerMask[index] = maskFrom[index] + (maskTarget[index] - maskFrom[index]) * maskBlend;
+			BonePose pose = Math::InterpolatePose(clip.samples[static_cast<std::size_t>(first) * clip.boneCount + index], clip.samples[static_cast<std::size_t>(second) * clip.boneCount + index], static_cast<float>(frame - first));
+			if (blend < 1.0f && layerFrom.size() == skeleton->bones.size()) pose = Math::InterpolatePose(layerFrom[index], pose, blend);
+			skeleton->bones[index].animatedPose = Math::InterpolatePose(basePoses[index], pose, layerMask[index] * fade);
+			skeleton->bones[index].animated = true;
+		}
+		skeleton->MarkPoseDirty();
+		if (layerFading && fade <= 0.0f) layerPath.clear();
+		else if (!layerFading && layerTime >= duration) StopAnimationLayer();
 	}
 
 	namespace Physics { void EnsureMeshCollider(Object& object); }
@@ -2173,6 +2511,12 @@ namespace Sapphire {
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
+				for (const auto& [key, value] : record.parameters) {
+					if (key == "castShadows") {
+						if (value == "False" || value == "false" || value == "0") light->castShadows = false;
+						else if (value == "True" || value == "true" || value == "1") light->castShadows = true;
+					}
+				}
 				if (light->type == Light::Type::Directional) object->spatiallyLoaded = false;
 			}
 			created.emplace(record.name, object);

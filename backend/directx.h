@@ -272,6 +272,7 @@ namespace Sapphire::Graphics::Shaders {
 				float3 position = frame.cameraPosition.xyz + ray * distance;
 				float segmentTransmittance = 1.0;
 				for (uint sourceIndex = 0; sourceIndex <= uniforms.densityInputCount.x; ++sourceIndex) {
+					if (sourceIndex == 0 && frame.fogParameters.z < 0.5) continue;
 					FogDensityInputUniforms source = uniforms.densityInputs[sourceIndex];
 					if (source.parameters.x < 0.5) {
 						float fog = HeightFogProfile(position, frame, float4(source.parameters.y, source.parameters.z, source.parameters.w, source.grid.w));
@@ -600,7 +601,8 @@ namespace Sapphire::Graphics::Shaders {
 					float pointDiffuse = max(twoSided ? abs(dot(normal, lightDirection)) : dot(normal, lightDirection), 0.0);
 					if (pointDiffuse <= 0.0) continue;
 					float rangeFade = clamp(1.0 - distanceToLight / positionRange.w, 0.0, 1.0);
-					float attenuation = rangeFade * rangeFade / max(distanceSquared, 1.0);
+					float radius = frame.pointLightShadowBias[index].y;
+					float attenuation = rangeFade * rangeFade / max(distanceSquared, radius * radius);
 					float4 shadowInfo = frame.pointLightShadowInfo[index];
 					float shadowBias = frame.pointLightShadowBias[index].x;
 					bool staticShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.z > 0.5;

@@ -2137,7 +2137,7 @@ namespace Sapphire::Graphics {
 	}
 
 	std::filesystem::path ResourcePath(std::string_view fileName) {
-		return (std::filesystem::path(SDL_GetBasePath()) / ".." / "resources" / std::string(fileName)).lexically_normal();
+		return (ResourceDirectory() / std::string(fileName)).lexically_normal();
 	}
 
 	SDL_GPUTexture* LoadTexture(std::string_view fileName) { return LoadTexture(fileName, false); }
@@ -2728,6 +2728,16 @@ namespace Sapphire::Graphics {
 		return transparent;
 	}
 
+	void ReleaseDeletedObjects(const Scene& scene) {
+		for (const auto& object : scene.RetiredObjects()) if (auto* skeleton = object->GetComponent<Skeleton>()) {
+			auto found = gpuSkeletons.find(skeleton);
+			if (found != gpuSkeletons.end()) {
+				ReleaseBuffer(gpuDevice, found->second.poseBuffer);
+				gpuSkeletons.erase(found);
+			}
+		}
+	}
+
 	void Render(Scene& scene, SDL_GPUCommandBuffer* commandBuffer, SDL_GPUTexture* colorTarget, Uint32 width, Uint32 height) {
 		if (!colorTarget || !width || !height) return;
 		const int anisotropy = std::clamp(scene.anisotropy, 0, 16);
@@ -2906,7 +2916,7 @@ namespace Sapphire::Graphics {
 		const float farClip = scene.activeCamera ? std::max(scene.activeCamera->far, 0.01f) : 1000.0f;
 		const float nearClip = scene.activeCamera ? std::min(std::max(scene.activeCamera->near, 0.01f), farClip * 0.5f) : 0.1f;
 		const float fogQuality = std::isfinite(scene.fogQuality) && scene.fogQuality > 0.0f ? std::min(scene.fogQuality, 4.0f) : 1.0f;
-		bool volumetricFogActive = scene.fogEnabled && scene.fogVolumetric && scene.activeCamera && volumetricFogSupported && fogComputePipeline && fogBackgroundPipeline && fogSampler && emptyFogVolumeTexture;
+		bool volumetricFogActive = scene.fogVolumetric && scene.activeCamera && volumetricFogSupported && fogComputePipeline && fogBackgroundPipeline && fogSampler && emptyFogVolumeTexture;
 		Uint32 frameFogWidth = 1;
 		Uint32 frameFogHeight = 1;
 		Uint32 frameFogSlices = fogSliceCount;
@@ -3017,6 +3027,7 @@ namespace Sapphire::Graphics {
 			frame.pointLightShadowInfo[index][2] = static_cast<float>(pointLights[index].staticShadowFaces);
 			frame.pointLightShadowInfo[index][3] = static_cast<float>(pointLights[index].dynamicShadowFaces);
 			frame.pointLightShadowBias[index][0] = std::max(pointLights[index].shadowBias, 0.0f);
+			frame.pointLightShadowBias[index][1] = std::max(pointLights[index].source->radius, 0.0001f);
 		}
 		frame.fogParameters[0] = static_cast<float>(pointLights.size());
 		const Matrix4 view = scene.activeCamera ? ViewDirection(frustum.position, frustum.forward, frustum.up) : Identity();
@@ -3026,6 +3037,9 @@ namespace Sapphire::Graphics {
 		if (volumetricFogActive) {
 		FogComputeUniforms fogComputeUniforms{};
 		fogComputeUniforms.frame = frame;
+		if (light) fogComputeUniforms.frame.directionalDirection[3] *= std::max(0.0f, light->source->fogIntensity);
+		for (std::size_t index = 0; index < pointLights.size(); ++index)
+			fogComputeUniforms.frame.pointLightColorIntensity[index][3] *= std::max(0.0f, pointLights[index].source->fogIntensity);
 		fogComputeUniforms.densityInputCount[0] = densityInputCount;
 		if (!pointLights.empty() && (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices)) {
 			const float fogLogRange = std::log(farClip / nearClip);

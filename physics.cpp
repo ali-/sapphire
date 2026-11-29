@@ -1325,7 +1325,7 @@ namespace Sapphire {
 			return true;
 		}
 
-		bool Raycast(Scene& scene, const Vector3& origin, const Vector3& direction, float maxDistance, RaycastHit& hit) {
+		bool Raycast(Scene& scene, const Vector3& origin, const Vector3& direction, float maxDistance, RaycastHit& hit, const Object* ignoredObject = nullptr) {
 			hit = {};
 			const float length = Length(direction);
 			if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) || !std::isfinite(length) || length <= axisEpsilon || !std::isfinite(maxDistance) || maxDistance <= 0.0f) return false;
@@ -1335,6 +1335,7 @@ namespace Sapphire {
 			for (const auto& record : colliderRecords) {
 				Object* object = record.object;
 				Collider* collider = record.collider;
+				if (object == ignoredObject) continue;
 				if (RayBounds(record.bounds, origin, ray, closest) < 0.0f) continue;
 				float distance = closest;
 				Vector3 normal;

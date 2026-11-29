@@ -5,6 +5,11 @@
 #include "input.cpp"
 #include "gui.cpp"
 
+#if defined(SAPPHIRE_IOS_OVERLAY)
+extern "C" void SapphireIOSInitialize();
+extern "C" void SapphireIOSAttach(SDL_Window* window);
+#endif
+
 namespace Sapphire {
 	namespace {
 		bool running = true;
@@ -27,8 +32,13 @@ namespace Sapphire {
 	}
 
 	int App(const char* windowTitle, Scene& scene, float targetFPS = 0.0f, SDL_WindowFlags windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN) {
-		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) return 1;
+		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { SDL_Log("Could not initialize SDL: %s", SDL_GetError()); return 1; }
 		if (!Audio::Initialize()) { SDL_Quit(); return 1; }
+
+		#if defined(SAPPHIRE_IOS_OVERLAY)
+		SapphireIOSInitialize();
+		#endif
+		
 		Input::Initialize();
 		SDL_Window *window = SDL_CreateWindow(windowTitle, Screen::width, Screen::height, windowFlags);
 		if (!window) {
@@ -51,24 +61,27 @@ namespace Sapphire {
 		}
 
 		try {
-			SDL_SetWindowAspectRatio(window, 16.0f / 9.0f, 16.0f / 9.0f);
 			if (!Graphics::Initialize(gpuDevice, window) || !GUI::Initialize(gpuDevice, window) || !std::isfinite(Time::fixedDeltaTime) || Time::fixedDeltaTime <= 0.0f) {
 				SDL_Log("Engine initialization failed: %s", SDL_GetError());
 				Shutdown(gpuDevice, window, claimed);
 				return 1;
 			}
+
+			#if defined(SAPPHIRE_IOS_OVERLAY)
+			SapphireIOSAttach(window);
+			#endif
+
 			if (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) SDL_SetWindowRelativeMouseMode(window, true);
 
 			const float fixedStep = Time::fixedDeltaTime;
 			const Uint64 fixedStepNs = std::max<Uint64>(1, static_cast<Uint64>(fixedStep * 1'000'000'000.0));
-			const Uint64 targetFrameNs = std::isfinite(targetFPS) && targetFPS > 0.0f
-				? static_cast<Uint64>(1'000'000'000.0 / targetFPS) : 0;
+			const Uint64 targetFrameNs = std::isfinite(targetFPS) && targetFPS > 0.0f ? static_cast<Uint64>(1'000'000'000.0 / targetFPS) : 0;
 			Uint64 accumulator = 0;
 			scene.SetAppActive(true);
 			auto initializeObjects = [&] {
 				for (std::size_t index = 0; index < scene.Objects().size(); ++index) {
 					Object* object = scene.Objects()[index].get();
-					if (object->initializedForApp) continue;
+					if (object->initializedForApp || object->deleteRequested) continue;
 					object->UpdateWorldTransform();
 					Skeleton* skeleton = object->GetComponent<Skeleton>();
 					if (skeleton) {
@@ -82,6 +95,7 @@ namespace Sapphire {
 						mesh->ValidateSkeleton(*skeleton);
 					}
 					object->Initialize();
+					if (object->deleteRequested) continue;
 					object->initializedForApp = true;
 					if (auto* body = object->GetComponent<PhysicsBody>()) body->previousPosition = object->transform.position;
 				}
@@ -103,9 +117,8 @@ namespace Sapphire {
 					Input::ProcessEvent(event);
 					if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && event.window.windowID == windowID) SDL_SetWindowRelativeMouseMode(window, true);
 					if (event.type == SDL_EVENT_QUIT) running = false;
-					if (event.type == SDL_EVENT_WINDOW_RESIZED && event.window.windowID == windowID) {
-						Screen::width = event.window.data1;
-						Screen::height = event.window.data2;
+					if ((event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || event.type == SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) && event.window.windowID == windowID) {
+						SDL_GetWindowSize(window, &Screen::width, &Screen::height);
 					}
 				}
 				Input::EndEvents();
@@ -119,11 +132,12 @@ namespace Sapphire {
 					const std::size_t phaseCount = scene.Objects().size();
 					for (std::size_t index = 0; index < phaseCount; ++index) {
 						Object* object = scene.Objects()[index].get();
-						if (object->initializedForApp) {
+						if (object->initializedForApp && !object->deleteRequested) {
 							object->UpdateWorldTransform();
 							object->FixedUpdate();
 						}
 					}
+					scene.CollectDeleted();
 					Physics::Simulate(scene, fixedStep);
 					scene.UpdateTransforms();
 					accumulator -= fixedStepNs;
@@ -133,13 +147,17 @@ namespace Sapphire {
 				const std::size_t updateCount = scene.Objects().size();
 				for (std::size_t index = 0; index < updateCount; ++index) {
 					Object* object = scene.Objects()[index].get();
-					if (!object->initializedForApp) continue;
+					if (!object->initializedForApp || object->deleteRequested) continue;
 					object->UpdateWorldTransform();
 					object->Update();
-					if (object->initializedForApp) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
-					if (object->initializedForApp) object->GUI();
-					if (object->HasChildren()) object->UpdateWorldTransformSubtree();
+					if (object->initializedForApp && !object->deleteRequested) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
+					if (object->initializedForApp && !object->deleteRequested) object->PrepareIK();
+					if (object->initializedForApp && !object->deleteRequested) object->LateAnimationUpdate();
+					if (object->initializedForApp && !object->deleteRequested) object->SolveIK();
+					if (object->initializedForApp && !object->deleteRequested) object->GUI();
+					if (!object->deleteRequested && object->HasChildren()) object->UpdateWorldTransformSubtree();
 				}
+				scene.CollectDeleted();
 				scene.UpdateTransforms();
 				Object* listener = nullptr;
 				for (auto& object : scene.Objects()) if (object.get() == scene.soundListener) { listener = object.get(); break; }
@@ -159,6 +177,8 @@ namespace Sapphire {
 					if (swapchainTexture) {
 						Graphics::Render(scene, commandBuffer, swapchainTexture, swapchainWidth, swapchainHeight);
 						GUI::Render(commandBuffer, swapchainTexture, swapchainWidth, swapchainHeight);
+						Graphics::ReleaseDeletedObjects(scene);
+						scene.ReleaseDeleted();
 					}
 					Graphics::FlushUploads();
 					submitted = true;
