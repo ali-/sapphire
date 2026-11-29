@@ -788,6 +788,7 @@ namespace Sapphire {
 			bool worldPartitionedMesh = false;
 			bool worldPartitionCell = false;
 			bool initializedForApp = true;
+			bool deleteRequested = false;
 			Object* worldPartitionSourceObject = nullptr;
 			std::uint64_t transformGeneration = 0;
 			explicit Object(std::string name) : name(std::move(name)) {}
@@ -799,6 +800,11 @@ namespace Sapphire {
 			virtual void FixedUpdate() {}
 			virtual void GUI() {}
 			virtual ~Object() = default;
+			void Delete() {
+				if (deleteRequested) return;
+				deleteRequested = true;
+				for (auto* child : children) child->Delete();
+			}
 			bool LoadS3D(const std::string& fileName);
 
 			void UpdateWorldTransform() {
@@ -1670,8 +1676,27 @@ namespace Sapphire {
 				return objects;
 			}
 
+			void CollectDeleted() {
+				for (auto& object : objects) if (object->deleteRequested) {
+					if (activeCamera && activeCamera->owner == object.get()) activeCamera = nullptr;
+					if (soundListener == object.get()) soundListener = nullptr;
+					if (object->parent) object->SetParent(nullptr);
+				}
+				for (auto object = objects.begin(); object != objects.end();) {
+					if ((*object)->deleteRequested) {
+						retiredObjects.push_back(std::move(*object));
+						object = objects.erase(object);
+						worldPartitioner.MarkDirty();
+					}
+					else ++object;
+				}
+			}
+			const std::vector<std::unique_ptr<Object>>& RetiredObjects() const { return retiredObjects; }
+			void ReleaseDeleted() { retiredObjects.clear(); }
+
 		private:
 			std::vector<std::unique_ptr<Object>> objects;
+			std::vector<std::unique_ptr<Object>> retiredObjects;
 			bool appActive = false;
 			std::uint64_t transformGeneration = 0;
 			WorldPartitioner worldPartitioner;
@@ -1769,6 +1794,9 @@ namespace Sapphire {
 			float lifetime = 1.0f;
 			float speed = 1.0f;
 			float spread = 0.0f;
+			float orbitSpeed = 0.0f;
+			float orbitRadius = 0.0f;
+			bool billboard = true;
 			float sizeStart = 0.1f;
 			float sizeEnd = 0.1f;
 			std::size_t maxParticles = 256;
@@ -1796,6 +1824,7 @@ namespace Sapphire {
 			void Update() override {
 				auto& mesh = *GetComponent<Mesh>();
 				const float deltaTime = Time::deltaTime;
+				const Vector3 axis = Math::Normalize(direction);
 				bool changed = !particles.empty();
 				for (std::size_t index = 0; index < particles.size();) {
 					Particle& particle = particles[index];
@@ -1807,7 +1836,18 @@ namespace Sapphire {
 						mesh.instances.pop_back();
 						continue;
 					}
-					mesh.instances[index].position += particle.velocity * deltaTime;
+					auto& position = mesh.instances[index].position;
+					if (orbitSpeed != 0.0f && Math::Length(axis) > 0.0f) {
+						const float angle = orbitSpeed * deltaTime;
+						const float cosine = std::cos(angle);
+						const float sine = std::sin(angle);
+						auto rotate = [&](Vector3 value) {
+							return Math::Add(Math::Add(Math::Scale(value, cosine), Math::Scale(Math::Cross(axis, value), sine)), Math::Scale(axis, Math::Dot(axis, value) * (1.0f - cosine)));
+						};
+						position = rotate(position);
+						particle.velocity = rotate(particle.velocity);
+					}
+					position += particle.velocity * deltaTime;
 					const float age = particle.age / lifetime;
 					const float particleSize = sizeStart + (sizeEnd - sizeStart) * age;
 					mesh.instances[index].scale.x = particleSize;
@@ -1829,11 +1869,19 @@ namespace Sapphire {
 				if (count) {
 					const Vector3 launchDirection = Math::Normalize(direction);
 					std::uniform_real_distribution<float> deviation(-spread, spread);
+					std::uniform_real_distribution<float> angle(0.0f, 6.2831853f);
+					const Vector3 reference = std::abs(axis.z) < 0.9f ? Vector3{0, 0, 1} : Vector3{0, 1, 0};
+					const Vector3 orbitRight = Math::Normalize(Math::Cross(reference, axis));
+					const Vector3 orbitUp = Math::Cross(axis, orbitRight);
 					for (std::size_t index = 0; index < count; ++index) {
 						Vector3 travel = launchDirection;
 						if (spread > 0.0f) travel = Math::Normalize(Math::Add(travel, {deviation(random), deviation(random), deviation(random)}));
 						particles.push_back({Math::Scale(travel, speed), 0.0f});
 						MeshInstance instance{};
+						if (orbitRadius > 0.0f) {
+							const float theta = angle(random);
+							instance.position = Math::Scale(Math::Add(Math::Scale(orbitRight, std::cos(theta)), Math::Scale(orbitUp, std::sin(theta))), orbitRadius);
+						}
 						instance.scale = {sizeStart, sizeStart, sizeStart};
 						instance.customData[0] = colorStart.x;
 						instance.customData[1] = colorStart.y;
@@ -1844,12 +1892,13 @@ namespace Sapphire {
 					changed = true;
 				}
 				if (!changed) return;
-				if (scene->activeCamera && scene->activeCamera->owner) {
+				if (billboard && scene->activeCamera && scene->activeCamera->owner) {
 					Vector3 facing = scene->activeCamera->owner->transform.rotation;
 					facing.x -= 90.0f;
 					const Vector3 rotation = Math::RelativeRotation(transform.rotation, facing);
 					for (auto& instance : mesh.instances) instance.rotation = rotation;
 				}
+				else if (!billboard) for (auto& instance : mesh.instances) instance.rotation = {};
 				mesh.MarkInstancesDirty();
 			}
 	};

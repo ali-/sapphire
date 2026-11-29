@@ -81,7 +81,7 @@ namespace Sapphire {
 			auto initializeObjects = [&] {
 				for (std::size_t index = 0; index < scene.Objects().size(); ++index) {
 					Object* object = scene.Objects()[index].get();
-					if (object->initializedForApp) continue;
+					if (object->initializedForApp || object->deleteRequested) continue;
 					object->UpdateWorldTransform();
 					Skeleton* skeleton = object->GetComponent<Skeleton>();
 					if (skeleton) {
@@ -95,6 +95,7 @@ namespace Sapphire {
 						mesh->ValidateSkeleton(*skeleton);
 					}
 					object->Initialize();
+					if (object->deleteRequested) continue;
 					object->initializedForApp = true;
 					if (auto* body = object->GetComponent<PhysicsBody>()) body->previousPosition = object->transform.position;
 				}
@@ -131,11 +132,12 @@ namespace Sapphire {
 					const std::size_t phaseCount = scene.Objects().size();
 					for (std::size_t index = 0; index < phaseCount; ++index) {
 						Object* object = scene.Objects()[index].get();
-						if (object->initializedForApp) {
+						if (object->initializedForApp && !object->deleteRequested) {
 							object->UpdateWorldTransform();
 							object->FixedUpdate();
 						}
 					}
+					scene.CollectDeleted();
 					Physics::Simulate(scene, fixedStep);
 					scene.UpdateTransforms();
 					accumulator -= fixedStepNs;
@@ -145,16 +147,17 @@ namespace Sapphire {
 				const std::size_t updateCount = scene.Objects().size();
 				for (std::size_t index = 0; index < updateCount; ++index) {
 					Object* object = scene.Objects()[index].get();
-					if (!object->initializedForApp) continue;
+					if (!object->initializedForApp || object->deleteRequested) continue;
 					object->UpdateWorldTransform();
 					object->Update();
-					if (object->initializedForApp) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
-					if (object->initializedForApp) object->PrepareIK();
-					if (object->initializedForApp) object->LateAnimationUpdate();
-					if (object->initializedForApp) object->SolveIK();
-					if (object->initializedForApp) object->GUI();
-					if (object->HasChildren()) object->UpdateWorldTransformSubtree();
+					if (object->initializedForApp && !object->deleteRequested) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
+					if (object->initializedForApp && !object->deleteRequested) object->PrepareIK();
+					if (object->initializedForApp && !object->deleteRequested) object->LateAnimationUpdate();
+					if (object->initializedForApp && !object->deleteRequested) object->SolveIK();
+					if (object->initializedForApp && !object->deleteRequested) object->GUI();
+					if (!object->deleteRequested && object->HasChildren()) object->UpdateWorldTransformSubtree();
 				}
+				scene.CollectDeleted();
 				scene.UpdateTransforms();
 				Object* listener = nullptr;
 				for (auto& object : scene.Objects()) if (object.get() == scene.soundListener) { listener = object.get(); break; }
@@ -174,6 +177,8 @@ namespace Sapphire {
 					if (swapchainTexture) {
 						Graphics::Render(scene, commandBuffer, swapchainTexture, swapchainWidth, swapchainHeight);
 						GUI::Render(commandBuffer, swapchainTexture, swapchainWidth, swapchainHeight);
+						Graphics::ReleaseDeletedObjects(scene);
+						scene.ReleaseDeleted();
 					}
 					Graphics::FlushUploads();
 					submitted = true;

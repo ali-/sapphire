@@ -2728,6 +2728,16 @@ namespace Sapphire::Graphics {
 		return transparent;
 	}
 
+	void ReleaseDeletedObjects(const Scene& scene) {
+		for (const auto& object : scene.RetiredObjects()) if (auto* skeleton = object->GetComponent<Skeleton>()) {
+			auto found = gpuSkeletons.find(skeleton);
+			if (found != gpuSkeletons.end()) {
+				ReleaseBuffer(gpuDevice, found->second.poseBuffer);
+				gpuSkeletons.erase(found);
+			}
+		}
+	}
+
 	void Render(Scene& scene, SDL_GPUCommandBuffer* commandBuffer, SDL_GPUTexture* colorTarget, Uint32 width, Uint32 height) {
 		if (!colorTarget || !width || !height) return;
 		const int anisotropy = std::clamp(scene.anisotropy, 0, 16);
