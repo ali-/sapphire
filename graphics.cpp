@@ -3026,6 +3026,9 @@ namespace Sapphire::Graphics {
 		if (volumetricFogActive) {
 		FogComputeUniforms fogComputeUniforms{};
 		fogComputeUniforms.frame = frame;
+		if (light) fogComputeUniforms.frame.directionalDirection[3] *= std::max(0.0f, light->source->fogIntensity);
+		for (std::size_t index = 0; index < pointLights.size(); ++index)
+			fogComputeUniforms.frame.pointLightColorIntensity[index][3] *= std::max(0.0f, pointLights[index].source->fogIntensity);
 		fogComputeUniforms.densityInputCount[0] = densityInputCount;
 		if (!pointLights.empty() && (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices)) {
 			const float fogLogRange = std::log(farClip / nearClip);

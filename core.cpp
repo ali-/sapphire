@@ -375,6 +375,7 @@ namespace Sapphire {
 			Type type = Type::Directional;
 			Vector3 color{1.0f, 1.0f, 1.0f};
 			float intensity = 1.0f;
+			float fogIntensity = 1.0f;
 			float range = 10.0f;
 			float innerSpotAngle = 25.0f;
 			float outerSpotAngle = 30.0f;
