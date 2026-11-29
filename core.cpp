@@ -2341,6 +2341,12 @@ namespace Sapphire {
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
+				for (const auto& [key, value] : record.parameters) {
+					if (key == "castShadows") {
+						if (value == "False" || value == "false" || value == "0") light->castShadows = false;
+						else if (value == "True" || value == "true" || value == "1") light->castShadows = true;
+					}
+				}
 				if (light->type == Light::Type::Directional) object->spatiallyLoaded = false;
 			}
 			created.emplace(record.name, object);
