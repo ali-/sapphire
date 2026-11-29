@@ -149,6 +149,9 @@ namespace Sapphire {
 					object->UpdateWorldTransform();
 					object->Update();
 					if (object->initializedForApp) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
+					if (object->initializedForApp) object->PrepareIK();
+					if (object->initializedForApp) object->LateAnimationUpdate();
+					if (object->initializedForApp) object->SolveIK();
 					if (object->initializedForApp) object->GUI();
 					if (object->HasChildren()) object->UpdateWorldTransformSubtree();
 				}

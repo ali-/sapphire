@@ -435,6 +435,12 @@ namespace Sapphire {
 				++poseRevision;
 			}
 
+			int FindBone(const std::string& name) const {
+				for (std::size_t i = 0; i < bones.size(); ++i) if (bones[i].name == name) return static_cast<int>(i);
+				return -1;
+			}
+			bool BoneWorldPosition(const std::string& name, Vector3& position);
+			bool BoneWorldRotation(const std::string& name, Vector3& rotation);
 			void MarkPoseDirty() { ++poseRevision; }
 			void SetPoseTransform(std::size_t boneIndex, const Transform& transform) { auto& bone = bones.at(boneIndex); bone.poseTransform = transform; bone.animated = false; MarkPoseDirty(); }
 
@@ -786,6 +792,9 @@ namespace Sapphire {
 			explicit Object(std::string name) : name(std::move(name)) {}
 			virtual void Initialize() {}
 			virtual void Update() {}
+			virtual void LateAnimationUpdate() {}
+			void PrepareIK();
+			void SolveIK();
 			virtual void FixedUpdate() {}
 			virtual void GUI() {}
 			virtual ~Object() = default;
@@ -945,6 +954,9 @@ namespace Sapphire {
 				return {std::abs(parentScale.x) > 0.0001f ? scale.x / parentScale.x : 0.0f, std::abs(parentScale.y) > 0.0001f ? scale.y / parentScale.y : 0.0f, std::abs(parentScale.z) > 0.0001f ? scale.z / parentScale.z : 0.0f};
 			}
 
+			std::vector<BonePose> ikBasePoses;
+			std::vector<bool> ikBaseAnimated;
+			std::uint64_t ikPoseRevision = 0;
 			std::vector<std::unique_ptr<Component>> components;
 			std::vector<std::pair<const void*, Component*>> componentCache;
 			std::unordered_map<std::string, std::any> properties;
@@ -1034,6 +1046,151 @@ namespace Sapphire {
 			AnimationClip* Load(const std::string& path);
 			bool Start(const std::string& path, bool loop, float duration);
 	};
+
+	class TwoBoneIK : public Component {
+		std::string rootName, middleName, tipName;
+		static Vector4 Multiply(Vector4 a, Vector4 b) {
+			return {a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y, a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x, a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w, a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z};
+		}
+		static Vector4 Inverse(Vector4 q) { return {-q.x, -q.y, -q.z, q.w}; }
+		static Vector4 WorldRotation(const Skeleton& skeleton, int index, const Object& object) {
+			Vector4 rotation = Math::Quaternion(object.transform.rotation);
+			std::vector<int> chain;
+			for (int i = index; i >= 0; i = skeleton.bones[i].parentIndex) chain.push_back(i);
+			for (auto i = chain.rbegin(); i != chain.rend(); ++i) {
+				const auto& bone = skeleton.bones[*i];
+				rotation = Multiply(rotation, bone.animated ? bone.animatedPose.rotation : Math::Quaternion(bone.poseTransform.rotation));
+			}
+			return Math::NormalizeQuaternion(rotation);
+		}
+		static Vector4 Between(Vector3 from, Vector3 to) {
+			from = Math::Normalize(from); to = Math::Normalize(to);
+			const float dot = std::clamp(Math::Dot(from, to), -1.0f, 1.0f);
+			if (dot < -0.9999f) {
+				Vector3 axis = Math::Cross(from, std::abs(from.x) < 0.8f ? Vector3{1,0,0} : Vector3{0,1,0});
+				axis = Math::Normalize(axis);
+				return {axis.x, axis.y, axis.z, 0};
+			}
+			const Vector3 axis = Math::Cross(from, to);
+			return Math::NormalizeQuaternion({axis.x, axis.y, axis.z, 1.0f + dot});
+		}
+		static void RotateBone(Skeleton& skeleton, int index, const Object& object, Vector4 delta, float weight) {
+			auto& bone = skeleton.bones[index];
+			if (!bone.animated) {
+				bone.animatedPose = {bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale};
+				bone.animated = true;
+			}
+			const Vector4 parent = bone.parentIndex >= 0 ? WorldRotation(skeleton, bone.parentIndex, object) : Math::Quaternion(object.transform.rotation);
+			const Vector4 localDelta = Multiply(Multiply(Inverse(parent), delta), parent);
+			const Vector4 target = Math::NormalizeQuaternion(Multiply(localDelta, bone.animatedPose.rotation));
+			bone.animatedPose.rotation = Math::InterpolateQuaternion(bone.animatedPose.rotation, target, weight);
+			skeleton.MarkPoseDirty();
+		}
+	public:
+		Vector3 targetPosition{};
+		Vector3 targetRotation{};
+		Vector3 hintPosition{};
+		float positionWeight = 1.0f;
+		float rotationWeight = 0.0f;
+		float hintWeight = 0.0f;
+		bool Configure(const std::string& root, const std::string& middle, const std::string& tip) {
+			rootName = root; middleName = middle; tipName = tip;
+			auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+			if (!skeleton) return false;
+			const int a = skeleton->FindBone(root), b = skeleton->FindBone(middle), c = skeleton->FindBone(tip);
+			return a >= 0 && b >= 0 && c >= 0 && skeleton->bones[b].parentIndex == a && skeleton->bones[c].parentIndex == b;
+		}
+		void Solve();
+	};
+
+	bool Skeleton::BoneWorldPosition(const std::string& name, Vector3& position) {
+		const int index = FindBone(name);
+		if (index < 0 || !owner) return false;
+		const auto& matrix = PoseGlobalMatrices()[index];
+		position = Math::TransformPoint(Math::Model(owner->transform), {matrix.values[12], matrix.values[13], matrix.values[14]});
+		return true;
+	}
+
+	bool Skeleton::BoneWorldRotation(const std::string& name, Vector3& rotation) {
+		const int index = FindBone(name);
+		if (index < 0 || !owner) return false;
+		const auto matrix = Math::Multiply(Math::Model(owner->transform), PoseGlobalMatrices()[index]);
+		Vector3 axes[3];
+		for (int i = 0; i < 3; ++i) axes[i] = Math::Normalize({matrix.values[i*4], matrix.values[i*4+1], matrix.values[i*4+2]});
+		rotation = Math::RotationFromAxes(axes);
+		return true;
+	}
+
+	void TwoBoneIK::Solve() {
+		if (!owner) return;
+		auto* skeleton = owner->GetComponent<Skeleton>();
+		if (!skeleton) return;
+		const int root = skeleton->FindBone(rootName), middle = skeleton->FindBone(middleName), tip = skeleton->FindBone(tipName);
+		if (root < 0 || middle < 0 || tip < 0 || skeleton->bones[middle].parentIndex != root || skeleton->bones[tip].parentIndex != middle) return;
+		const float weight = std::isfinite(positionWeight) ? std::clamp(positionWeight, 0.0f, 1.0f) : 0.0f;
+		const float rotateWeight = std::isfinite(rotationWeight) ? std::clamp(rotationWeight, 0.0f, 1.0f) : 0.0f;
+		if (weight <= 0.0f && rotateWeight <= 0.0f) return;
+		if (weight > 0.0f && std::isfinite(targetPosition.x) && std::isfinite(targetPosition.y) && std::isfinite(targetPosition.z)) {
+			Vector3 a, b, c;
+			skeleton->BoneWorldPosition(rootName, a); skeleton->BoneWorldPosition(middleName, b); skeleton->BoneWorldPosition(tipName, c);
+			const float upper = std::sqrt(Math::Dot(Math::Subtract(b,a), Math::Subtract(b,a)));
+			const float lower = std::sqrt(Math::Dot(Math::Subtract(c,b), Math::Subtract(c,b)));
+			const Vector3 blendedTarget = Math::Add(c, Math::Scale(Math::Subtract(targetPosition, c), weight));
+			const Vector3 target = Math::Subtract(blendedTarget, a);
+			const float distance = std::sqrt(Math::Dot(target,target));
+			if (upper > 0.00001f && lower > 0.00001f && distance > 0.00001f) {
+				const Vector3 direction = Math::Scale(target, 1.0f / distance);
+				Vector3 bend = Math::Subtract(Math::Subtract(b,a), Math::Scale(direction, Math::Dot(Math::Subtract(b,a), direction)));
+				if (std::isfinite(hintWeight) && hintWeight > 0.0f && std::isfinite(hintPosition.x) && std::isfinite(hintPosition.y) && std::isfinite(hintPosition.z)) {
+					const Vector3 offset = Math::Subtract(hintPosition,a);
+					const Vector3 hint = Math::Normalize(Math::Subtract(offset, Math::Scale(direction, Math::Dot(offset,direction))));
+					const float h = std::clamp(hintWeight, 0.0f, 1.0f);
+					if (Math::Dot(hint,hint) > 0.0f) bend = Math::Add(Math::Scale(Math::Normalize(bend), 1.0f-h), Math::Scale(hint,h));
+				}
+				if (Math::Dot(bend,bend) < 0.000001f) bend = Math::Cross(direction, std::abs(direction.z) < 0.9f ? Vector3{0,0,1} : Vector3{1,0,0});
+				bend = Math::Normalize(bend);
+				const float reach = std::clamp(distance, std::abs(upper-lower) + 0.000001f, upper+lower-0.000001f);
+				const float along = (upper*upper + reach*reach - lower*lower) / (2.0f * reach);
+				const float side = std::sqrt(std::max(0.0f, upper*upper-along*along));
+				const Vector3 desiredMiddle = Math::Add(a, Math::Add(Math::Scale(direction,along), Math::Scale(bend,side)));
+				const Vector3 reachableTarget = Math::Add(a, Math::Scale(direction, reach));
+				RotateBone(*skeleton, root, *owner, Between(Math::Subtract(b,a), Math::Subtract(desiredMiddle,a)), 1.0f);
+				skeleton->BoneWorldPosition(middleName,b); skeleton->BoneWorldPosition(tipName,c);
+				RotateBone(*skeleton, middle, *owner, Between(Math::Subtract(c,b), Math::Subtract(reachableTarget,b)), 1.0f);
+			}
+		}
+		if (rotateWeight > 0.0f && std::isfinite(targetRotation.x) && std::isfinite(targetRotation.y) && std::isfinite(targetRotation.z)) {
+			const Vector4 current = WorldRotation(*skeleton, tip, *owner);
+			RotateBone(*skeleton, tip, *owner, Multiply(Math::Quaternion(targetRotation), Inverse(current)), rotateWeight);
+		}
+	}
+
+	void Object::PrepareIK() {
+		bool hasIK = false;
+		for (const auto& component : components) if (dynamic_cast<TwoBoneIK*>(component.get())) { hasIK = true; break; }
+		if (!hasIK) return;
+		auto* skeleton = GetComponent<Skeleton>();
+		if (!skeleton) return;
+		if (ikPoseRevision && ikPoseRevision == skeleton->poseRevision && ikBasePoses.size() == skeleton->bones.size()) {
+			for (std::size_t i = 0; i < skeleton->bones.size(); ++i) {
+				skeleton->bones[i].animatedPose = ikBasePoses[i];
+				skeleton->bones[i].animated = ikBaseAnimated[i];
+			}
+			skeleton->MarkPoseDirty();
+		}
+		ikBasePoses.resize(skeleton->bones.size());
+		ikBaseAnimated.resize(skeleton->bones.size());
+		for (std::size_t i = 0; i < skeleton->bones.size(); ++i) {
+			ikBasePoses[i] = skeleton->bones[i].animatedPose;
+			ikBaseAnimated[i] = skeleton->bones[i].animated;
+		}
+		ikPoseRevision = 0;
+	}
+
+	void Object::SolveIK() {
+		for (auto& component : components) if (auto* ik = dynamic_cast<TwoBoneIK*>(component.get())) ik->Solve();
+		if (auto* skeleton = GetComponent<Skeleton>(); skeleton && !ikBasePoses.empty()) ikPoseRevision = skeleton->poseRevision;
+	}
 
 	struct FogDensityInput {
 		enum class Encoding : std::uint32_t { ExponentialHeight, SampledGrid };
