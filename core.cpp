@@ -377,6 +377,7 @@ namespace Sapphire {
 			float intensity = 1.0f;
 			float fogIntensity = 1.0f;
 			float range = 10.0f;
+			float radius = 1.0f;
 			float innerSpotAngle = 25.0f;
 			float outerSpotAngle = 30.0f;
 			bool castShadows = true;

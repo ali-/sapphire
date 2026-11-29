@@ -3027,6 +3027,7 @@ namespace Sapphire::Graphics {
 			frame.pointLightShadowInfo[index][2] = static_cast<float>(pointLights[index].staticShadowFaces);
 			frame.pointLightShadowInfo[index][3] = static_cast<float>(pointLights[index].dynamicShadowFaces);
 			frame.pointLightShadowBias[index][0] = std::max(pointLights[index].shadowBias, 0.0f);
+			frame.pointLightShadowBias[index][1] = std::max(pointLights[index].source->radius, 0.0001f);
 		}
 		frame.fogParameters[0] = static_cast<float>(pointLights.size());
 		const Matrix4 view = scene.activeCamera ? ViewDirection(frustum.position, frustum.forward, frustum.up) : Identity();

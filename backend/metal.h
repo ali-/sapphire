@@ -533,7 +533,8 @@ namespace Sapphire::Graphics::Shaders {
 					float pointDiffuse = max(twoSided ? abs(dot(normal, lightDirection)) : dot(normal, lightDirection), 0.0);
 					if (pointDiffuse <= 0.0) continue;
 					float rangeFade = clamp(1.0 - distanceToLight / positionRange.w, 0.0, 1.0);
-					float attenuation = rangeFade * rangeFade / max(distanceSquared, 1.0);
+					float radius = frame.pointLightShadowBias[index].y;
+					float attenuation = rangeFade * rangeFade / max(distanceSquared, radius * radius);
 					float4 shadowInfo = frame.pointLightShadowInfo[index];
 					float shadowBias = frame.pointLightShadowBias[index].x;
 					bool staticShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.z > 0.5;
