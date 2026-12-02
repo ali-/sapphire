@@ -366,11 +366,12 @@ namespace Sapphire::Graphics::Shaders {
 			float3 tangent = normalize(cross(normalizedDirection, axis));
 			float3 bitangent = cross(normalizedDirection, tangent);
 			float filterSize = texelSize * 2.0;
+			float tapDistance = receiverDistance * rsqrt(1.0 + 2.0 * filterSize * filterSize);
 			float visibility = 0.0;
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (tangent + bitangent) * filterSize, tapDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (tangent - bitangent) * filterSize, tapDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (-tangent + bitangent) * filterSize, tapDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection - (tangent + bitangent) * filterSize, tapDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
 			return 1.0 - visibility * 0.25;
 		}
 
@@ -430,7 +431,7 @@ namespace Sapphire::Graphics::Shaders {
 					tangent *= rsqrt(max(dot(tangent, tangent), 1e-20));
 					float3 bitangent = cross(normal, tangent);
 					if (dot(bitangent, uvBitangent) < 0.0) bitangent = -bitangent;
-					float3 mappedNormal = normalMap.sample(normalSampler, input.uv).xyz * 2.0 - 1.0;
+					float3 mappedNormal = normalMap.sample(normalSampler, input.uv, gradient2d(duvdx, duvdy)).xyz * 2.0 - 1.0;
 					mappedNormal.xy *= float2(uniforms.surfaceParameters.y, uniforms.surfaceParameters.y * uniforms.surfaceParameters.w);
 					normal = normalize(tangent * mappedNormal.x + bitangent * mappedNormal.y + normal * mappedNormal.z);
 				}

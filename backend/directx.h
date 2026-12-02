@@ -381,7 +381,7 @@ namespace Sapphire::Graphics::Shaders {
 			if (ShadowProjection(position, scale, offset, parameters, uv, depth) == 0.0) return 0.0;
 			return ShadowTaps(depth, uv, shadowMap, shadowSampler, parameters);
 		}
-		float PointShadowVisibility(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler) {
+		float PointShadowVisibility(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, uint faceMask, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler) {
 			float faceDepth = max(max(abs(direction.x), abs(direction.y)), abs(direction.z)) * receiverDistance;
 			float nearClip = min(0.1, range * 0.01);
 			float compareDistance = max(faceDepth - bias, nearClip);
@@ -401,20 +401,22 @@ namespace Sapphire::Graphics::Shaders {
 				face = direction.z > 0.0 ? 4u : 5u;
 				uv = float2(direction.z > 0.0 ? direction.x : -direction.x, -direction.y) / magnitude.z;
 			}
+			if ((faceMask & (1u << face)) == 0u) return 1.0;
 			return shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv * 0.5 + 0.5, cubeIndex * 6u + face), compareDepth);
 		}
-		float PointShadowAmount(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler, float texelSize) {
+		float PointShadowAmount(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, uint faceMask, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler, float texelSize) {
 			if (receiverDistance <= 0.0001 || receiverDistance >= range) return 0.0;
 			float3 normalizedDirection = direction / receiverDistance;
 			float3 axis = abs(normalizedDirection.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
 			float3 tangent = normalize(cross(normalizedDirection, axis));
 			float3 bitangent = cross(normalizedDirection, tangent);
 			float filterSize = texelSize * 2.0;
+			float tapDistance = receiverDistance * rsqrt(1.0 + 2.0 * filterSize * filterSize);
 			float visibility = 0.0;
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (tangent - bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection + (-tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalizedDirection - (tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
 			return 1.0 - visibility * 0.25;
 		}
 
@@ -499,7 +501,7 @@ namespace Sapphire::Graphics::Shaders {
 					tangent *= rsqrt(max(dot(tangent, tangent), 1e-20));
 					float3 bitangent = cross(normal, tangent);
 					if (dot(bitangent, uvBitangent) < 0.0) bitangent = -bitangent;
-					float3 mappedNormal = normalMap.Sample(normalSampler, input.uv).xyz * 2.0 - 1.0;
+					float3 mappedNormal = normalMap.SampleGrad(normalSampler, input.uv, duvdx, duvdy).xyz * 2.0 - 1.0;
 					mappedNormal.xy *= float2(uniforms.surfaceParameters.y, uniforms.surfaceParameters.y * uniforms.surfaceParameters.w);
 					normal = normalize(tangent * mappedNormal.x + bitangent * mappedNormal.y + normal * mappedNormal.z);
 				}
@@ -607,9 +609,8 @@ namespace Sapphire::Graphics::Shaders {
 					float shadowBias = frame.pointLightShadowBias[index].x;
 					bool staticShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.z > 0.5;
 					bool dynamicShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.w > 0.5;
-					float receiverDistance = staticShadowValid || dynamicShadowValid ? length(-toLight) : 0.0;
-					float staticPointShadow = staticShadowValid ? PointShadowAmount(-toLight, receiverDistance, positionRange.w, shadowBias, uint(shadowInfo.x), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
-					float dynamicPointShadow = dynamicShadowValid ? PointShadowAmount(-toLight, receiverDistance, positionRange.w, shadowBias, uint(shadowInfo.y), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
+					float staticPointShadow = staticShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, uint(shadowInfo.x), uint(shadowInfo.z), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
+					float dynamicPointShadow = dynamicShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, uint(shadowInfo.y), uint(shadowInfo.w), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
 					pointLighting += EvaluateLight(surface, lightDirection, twoSided) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - staticPointShadow) * (1.0 - dynamicPointShadow);
 				}
 			}

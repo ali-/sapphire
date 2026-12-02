@@ -795,7 +795,8 @@ namespace Sapphire {
 			explicit Object(std::string name) : name(std::move(name)) {}
 			virtual void Initialize() {}
 			virtual void Update() {}
-			virtual void LateAnimationUpdate() {}
+			virtual void OnAnimatorIK() {}
+			virtual void LateUpdate() {}
 			void PrepareIK();
 			void SolveIK();
 			virtual void FixedUpdate() {}
@@ -1038,9 +1039,9 @@ namespace Sapphire {
 			float layerSpeed = 1.0f;
 			bool Default(const std::string& path);
 			bool PlayAnimation(const std::string& path, float duration = -1.0f);
-			bool PlayAnimation(const std::string& path, const std::string& rootBone, float weight = 1.0f);
+			bool PlayAnimation(const std::string& path, const std::string& rootBone, float weight = 1.0f, const std::vector<std::string>& excludedBones = {});
 			bool LoopAnimation(const std::string& path, float duration = -1.0f);
-			bool SetAnimationMask(const std::string& rootBone, float weight = 1.0f);
+			bool SetAnimationMask(const std::string& rootBone, float weight = 1.0f, const std::vector<std::string>& excludedBones = {});
 			void StopAnimationLayer(float duration = -1.0f);
 			void StopAnimation();
 			void Update(float deltaTime);
@@ -1058,6 +1059,7 @@ namespace Sapphire {
 			std::vector<BonePose> basePoses;
 			std::string layerPath;
 			std::string layerRoot;
+			std::vector<std::string> layerExcludedBones;
 			float layerWeight = 1.0f;
 			double layerTime = 0.0;
 			float layerBlendTime = 0.0f;
@@ -2316,9 +2318,10 @@ namespace Sapphire {
 	}
 
 	bool Animator::PlayAnimation(const std::string& path, float duration) { return Start(path, false, duration); }
-	bool Animator::PlayAnimation(const std::string& path, const std::string& rootBone, float weight) {
+	bool Animator::PlayAnimation(const std::string& path, const std::string& rootBone, float weight, const std::vector<std::string>& excludedBones) {
 		auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
 		if (!skeleton || (!rootBone.empty() && skeleton->FindBone(rootBone) < 0)) return false;
+		for (const auto& name : excludedBones) if (skeleton->FindBone(name) < 0) return false;
 		auto* clip = Load(path);
 		if (!clip || clip->boneCount != skeleton->bones.size()) return false;
 		layerFrom.clear();
@@ -2330,26 +2333,39 @@ namespace Sapphire {
 		layerMask.assign(skeleton->bones.size(), 0.0f);
 		layerRoot.clear();
 		layerWeight = -1.0f;
-		SetAnimationMask(rootBone, weight);
+		SetAnimationMask(rootBone, weight, excludedBones);
 		layerMask = maskTarget;
 		maskFrom = maskTarget;
 		return true;
 	}
-	bool Animator::SetAnimationMask(const std::string& rootBone, float weight) {
+	bool Animator::SetAnimationMask(const std::string& rootBone, float weight, const std::vector<std::string>& excludedBones) {
 		auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
 		if (!skeleton || layerPath.empty()) return false;
 		const int root = rootBone.empty() ? -1 : skeleton->FindBone(rootBone);
 		if (!rootBone.empty() && root < 0) return false;
+		std::vector<int> excluded;
+		for (const auto& name : excludedBones) {
+			const int index = skeleton->FindBone(name);
+			if (index < 0) return false;
+			excluded.push_back(index);
+		}
 		weight = std::isfinite(weight) ? std::clamp(weight, 0.0f, 1.0f) : 0.0f;
-		if (layerRoot == rootBone && layerWeight == weight && maskTarget.size() == skeleton->bones.size()) return true;
+		if (layerRoot == rootBone && layerWeight == weight && layerExcludedBones == excludedBones && maskTarget.size() == skeleton->bones.size()) return true;
 		maskFrom = layerMask;
 		maskTarget.assign(skeleton->bones.size(), 0.0f);
 		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
 			int bone = static_cast<int>(index);
-			while (bone >= 0 && bone != root) bone = skeleton->bones[bone].parentIndex;
-			if (root < 0 || bone == root) maskTarget[index] = weight;
+			bool blocked = false;
+			bool included = root < 0;
+			while (bone >= 0) {
+				if (std::find(excluded.begin(), excluded.end(), bone) != excluded.end()) blocked = true;
+				if (bone == root) included = true;
+				bone = skeleton->bones[bone].parentIndex;
+			}
+			if (included && !blocked) maskTarget[index] = weight;
 		}
 		layerRoot = rootBone;
+		layerExcludedBones = excludedBones;
 		layerWeight = weight;
 		maskBlendTime = 0.0f;
 		return true;

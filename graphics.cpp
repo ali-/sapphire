@@ -1888,7 +1888,7 @@ namespace Sapphire::Graphics {
 					PointShadowCasters(light.renderStatic ? dynamicItems : renderItems, light.position, light.range, state->dynamicCasters);
 					state->dynamicValid = !state->dynamicCasters.empty();
 				}
-				if (!state->relevant || !light.renderStatic || !state->staticValid) {
+				if (!light.renderStatic || !state->staticValid) {
 					if (state->staticSlot >= 0) state->staticReady = false;
 					releaseSlot(state->staticSlot);
 				}
@@ -1898,6 +1898,15 @@ namespace Sapphire::Graphics {
 			auto allocateSlot = [&](int& slot, const Light* source) {
 				if (slot >= 0) return;
 				auto free = std::find_if(pointShadowSlots.begin(), pointShadowSlots.end(), [](const Light* entry) { return entry == nullptr; });
+				if (free == pointShadowSlots.end()) {
+					for (auto& cached : pointShadowStates) {
+						if (cached.relevant || cached.staticSlot < 0) continue;
+						free = pointShadowSlots.begin() + cached.staticSlot;
+						cached.staticSlot = -1;
+						cached.staticReady = false;
+						break;
+					}
+				}
 				if (free == pointShadowSlots.end()) {
 					pointShadowSlots.push_back(source);
 					slot = static_cast<int>(pointShadowSlots.size() - 1);
@@ -2917,17 +2926,6 @@ namespace Sapphire::Graphics {
 		const float nearClip = scene.activeCamera ? std::min(std::max(scene.activeCamera->near, 0.01f), farClip * 0.5f) : 0.1f;
 		const float fogQuality = std::isfinite(scene.fogQuality) && scene.fogQuality > 0.0f ? std::min(scene.fogQuality, 4.0f) : 1.0f;
 		bool volumetricFogActive = scene.fogVolumetric && scene.activeCamera && volumetricFogSupported && fogComputePipeline && fogBackgroundPipeline && fogSampler && emptyFogVolumeTexture;
-		Uint32 frameFogWidth = 1;
-		Uint32 frameFogHeight = 1;
-		Uint32 frameFogSlices = fogSliceCount;
-		if (volumetricFogActive) {
-			const Uint32 baseWidth = std::min(fogMaxGridWidth, std::max(1u, (width + 7) / 8));
-			const Uint32 baseHeight = std::min(fogMaxGridHeight, std::max(1u, (height + 7) / 8));
-			frameFogWidth = std::max(1u, static_cast<Uint32>(std::ceil(baseWidth * fogQuality)));
-			frameFogHeight = std::max(1u, static_cast<Uint32>(std::ceil(baseHeight * fogQuality)));
-			frameFogSlices = std::max(1u, static_cast<Uint32>(std::ceil(fogSliceCount * fogQuality)));
-			volumetricFogActive = EnsureFogVolumeTexture(frameFogWidth, frameFogHeight, frameFogSlices);
-		}
 		std::array<const FogDensityInput*, maxFogDensityInputs> densityInputs{};
 		std::array<const FogDensitySource*, maxFogDensityInputs> densitySources{};
 		std::array<SDL_GPUTexture*, maxFogDensityInputs> densityTextures{};
@@ -2969,6 +2967,18 @@ namespace Sapphire::Graphics {
 		else {
 			for (auto& [source, cached] : fogDensityTextures) if (cached.texture) ReleaseTexture(gpuDevice, cached.texture);
 			fogDensityTextures.clear();
+		}
+		volumetricFogActive = volumetricFogActive && (scene.fogEnabled || densityInputCount != 0);
+		Uint32 frameFogWidth = 1;
+		Uint32 frameFogHeight = 1;
+		Uint32 frameFogSlices = fogSliceCount;
+		if (volumetricFogActive) {
+			const Uint32 baseWidth = std::min(fogMaxGridWidth, std::max(1u, (width + 7) / 8));
+			const Uint32 baseHeight = std::min(fogMaxGridHeight, std::max(1u, (height + 7) / 8));
+			frameFogWidth = std::max(1u, static_cast<Uint32>(std::ceil(baseWidth * fogQuality)));
+			frameFogHeight = std::max(1u, static_cast<Uint32>(std::ceil(baseHeight * fogQuality)));
+			frameFogSlices = std::max(1u, static_cast<Uint32>(std::ceil(fogSliceCount * fogQuality)));
+			volumetricFogActive = EnsureFogVolumeTexture(frameFogWidth, frameFogHeight, frameFogSlices);
 		}
 		const float fogEndDistance = volumetricFogActive ? farClip * 0.9f : farClip;
 		frame.fogParameters[1] = fogEndDistance;

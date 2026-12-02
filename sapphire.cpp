@@ -152,8 +152,14 @@ namespace Sapphire {
 					object->Update();
 					if (object->initializedForApp && !object->deleteRequested) if (auto* animator = object->GetComponent<Animator>()) animator->Update(Time::deltaTime);
 					if (object->initializedForApp && !object->deleteRequested) object->PrepareIK();
-					if (object->initializedForApp && !object->deleteRequested) object->LateAnimationUpdate();
+					if (object->initializedForApp && !object->deleteRequested) object->OnAnimatorIK();
 					if (object->initializedForApp && !object->deleteRequested) object->SolveIK();
+				}
+				for (std::size_t index = 0; index < updateCount; ++index) {
+					Object* object = scene.Objects()[index].get();
+					if (!object->initializedForApp || object->deleteRequested) continue;
+					object->UpdateWorldTransform();
+					object->LateUpdate();
 					if (object->initializedForApp && !object->deleteRequested) object->GUI();
 					if (!object->deleteRequested && object->HasChildren()) object->UpdateWorldTransformSubtree();
 				}
