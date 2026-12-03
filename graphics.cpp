@@ -1888,7 +1888,7 @@ namespace Sapphire::Graphics {
 					PointShadowCasters(light.renderStatic ? dynamicItems : renderItems, light.position, light.range, state->dynamicCasters);
 					state->dynamicValid = !state->dynamicCasters.empty();
 				}
-				if (!light.renderStatic || !state->staticValid) {
+				if (!state->relevant || !light.renderStatic || !state->staticValid) {
 					if (state->staticSlot >= 0) state->staticReady = false;
 					releaseSlot(state->staticSlot);
 				}
@@ -1898,15 +1898,6 @@ namespace Sapphire::Graphics {
 			auto allocateSlot = [&](int& slot, const Light* source) {
 				if (slot >= 0) return;
 				auto free = std::find_if(pointShadowSlots.begin(), pointShadowSlots.end(), [](const Light* entry) { return entry == nullptr; });
-				if (free == pointShadowSlots.end()) {
-					for (auto& cached : pointShadowStates) {
-						if (cached.relevant || cached.staticSlot < 0) continue;
-						free = pointShadowSlots.begin() + cached.staticSlot;
-						cached.staticSlot = -1;
-						cached.staticReady = false;
-						break;
-					}
-				}
 				if (free == pointShadowSlots.end()) {
 					pointShadowSlots.push_back(source);
 					slot = static_cast<int>(pointShadowSlots.size() - 1);

@@ -411,12 +411,11 @@ namespace Sapphire::Graphics::Shaders {
 			float3 tangent = normalize(cross(normalizedDirection, axis));
 			float3 bitangent = cross(normalizedDirection, tangent);
 			float filterSize = texelSize * 2.0;
-			float tapDistance = receiverDistance * rsqrt(1.0 + 2.0 * filterSize * filterSize);
 			float visibility = 0.0;
-			visibility += PointShadowVisibility(normalizedDirection + (tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalizedDirection + (tangent - bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalizedDirection + (-tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalizedDirection - (tangent + bitangent) * filterSize, tapDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
 			return 1.0 - visibility * 0.25;
 		}
 
@@ -487,12 +486,12 @@ namespace Sapphire::Graphics::Shaders {
 			#endif
 			uint materialFlags = uint(uniforms.lightingParameters.x);
 			bool twoSided = (materialFlags & 32u) != 0u;
+			float2 duvdx = ddx(input.uv);
+			float2 duvdy = ddy(input.uv);
 			float3 normal = (materialFlags & 16u) != 0u ? (0.0).xxx : normalize(input.worldNormal);
 			if ((materialFlags & 16u) == 0u && (materialFlags & 1u) != 0u) {
 				float3 dpdx = ddx(input.worldPosition);
 				float3 dpdy = ddy(input.worldPosition);
-				float2 duvdx = ddx(input.uv);
-				float2 duvdy = ddy(input.uv);
 				float determinant = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
 				if (determinant * determinant > 1e-8 * dot(duvdx, duvdx) * dot(duvdy, duvdy)) {
 					float3 tangent = (dpdx * duvdy.y - dpdy * duvdx.y) / determinant;
@@ -544,7 +543,7 @@ namespace Sapphire::Graphics::Shaders {
 				return float4(EncodeColor(color, frame, input.position.xy), opacity);
 			}
 			float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
-			float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? roughnessMap.Sample(roughnessSampler, input.uv).r : 1.0), 0.045, 1.0);
+			float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? roughnessMap.SampleGrad(roughnessSampler, input.uv, duvdx, duvdy).r : 1.0), 0.045, 1.0);
 			float3 view = frame.cameraPosition.xyz - input.worldPosition;
 			view *= rsqrt(max(dot(view, view), 0.000001));
 			float3 surfaceRadiance = (0.0).xxx;
