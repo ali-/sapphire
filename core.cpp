@@ -558,11 +558,12 @@ namespace Sapphire {
 	};
 
 	struct Primitive {
-		enum class Shape { Cube, Capsule, Plane };
+		enum class Shape { Cube, Capsule, Plane, Polygon };
 		Shape shape;
 		static const Primitive Cube;
 		static const Primitive Capsule;
 		static const Primitive Plane;
+		static const Primitive Polygon;
 		MeshData Mesh(Vector3 size = {1.0f, 1.0f, 1.0f}) const;
 		MeshData Mesh(int subdivisions) const;
 		static float CapsuleRadius(Vector3 size) {
@@ -573,8 +574,24 @@ namespace Sapphire {
 	inline const Primitive Primitive::Cube{Primitive::Shape::Cube};
 	inline const Primitive Primitive::Capsule{Primitive::Shape::Capsule};
 	inline const Primitive Primitive::Plane{Primitive::Shape::Plane};
+	inline const Primitive Primitive::Polygon{Primitive::Shape::Polygon};
 
 	inline MeshData Primitive::Mesh(int subdivisions) const {
+		if (shape == Shape::Polygon) {
+			const int points = std::max(subdivisions, 3);
+			if (static_cast<std::uint64_t>(points) + 1 > std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) || static_cast<std::uint64_t>(points) > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) / 3) throw std::length_error("Polygon exceeds GPU buffer size");
+			MeshData mesh;
+			mesh.vertices.reserve(static_cast<std::size_t>(points) + 1);
+			mesh.indices.reserve(static_cast<std::size_t>(points) * 3);
+			mesh.vertices.push_back({{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.5f, 0.5f}});
+			for (int i = 0; i < points; ++i) {
+				const float angle = 6.28318530718f * static_cast<float>(i) / points;
+				const float x = 0.5f * std::cos(angle), y = 0.5f * std::sin(angle);
+				mesh.vertices.push_back({{x, y, 0.0f}, {0.0f, 0.0f, 1.0f}, {x + 0.5f, y + 0.5f}});
+				mesh.indices.insert(mesh.indices.end(), {0u, static_cast<std::uint32_t>(i + 1), static_cast<std::uint32_t>((i + 1) % points + 1)});
+			}
+			return mesh;
+		}
 		if (shape != Shape::Plane) throw std::invalid_argument("Only planes support subdivisions");
 		MeshData mesh;
 		subdivisions = std::max(subdivisions, 1);
@@ -603,6 +620,11 @@ namespace Sapphire {
 	}
 
 	inline MeshData Primitive::Mesh(Vector3 size) const {
+		if (shape == Shape::Polygon) {
+			MeshData mesh = Mesh(32);
+			for (auto& vertex : mesh.vertices) { vertex.position.x *= size.x; vertex.position.y *= size.y; }
+			return mesh;
+		}
 		if (shape == Shape::Plane) {
 			MeshData mesh = Mesh(1);
 			for (auto& vertex : mesh.vertices) {
@@ -1799,6 +1821,7 @@ namespace Sapphire {
 			float spread = 0.0f;
 			float orbitSpeed = 0.0f;
 			float orbitRadius = 0.0f;
+			float radialSpeed = 0.0f;
 			bool billboard = true;
 			float sizeStart = 0.1f;
 			float sizeEnd = 0.1f;
@@ -1883,7 +1906,9 @@ namespace Sapphire {
 						MeshInstance instance{};
 						if (orbitRadius > 0.0f) {
 							const float theta = angle(random);
-							instance.position = Math::Scale(Math::Add(Math::Scale(orbitRight, std::cos(theta)), Math::Scale(orbitUp, std::sin(theta))), orbitRadius);
+							const Vector3 radial = Math::Add(Math::Scale(orbitRight, std::cos(theta)), Math::Scale(orbitUp, std::sin(theta)));
+							instance.position = Math::Scale(radial, orbitRadius);
+							particles.back().velocity += Math::Scale(radial, radialSpeed);
 						}
 						instance.scale = {sizeStart, sizeStart, sizeStart};
 						instance.customData[0] = colorStart.x;
@@ -1902,6 +1927,28 @@ namespace Sapphire {
 					for (auto& instance : mesh.instances) instance.rotation = rotation;
 				}
 				else if (!billboard) for (auto& instance : mesh.instances) instance.rotation = {};
+				if (material.transparent && scene && scene->activeCamera && scene->activeCamera->owner && particles.size() > 1) {
+					const auto& camera = scene->activeCamera->owner->transform;
+					const auto model = Math::Model(transform);
+					const Vector3 forward = camera.Forward();
+					std::vector<std::pair<float, std::size_t>> order;
+					order.reserve(particles.size());
+					for (std::size_t i = 0; i < particles.size(); ++i) {
+						const Vector3 position = Math::TransformPoint(model, mesh.instances[i].position);
+						order.emplace_back(Math::Dot(Math::Subtract(position, camera.position), forward), i);
+					}
+					std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+					std::vector<Particle> sortedParticles;
+					std::vector<MeshInstance> sortedInstances;
+					sortedParticles.reserve(particles.size());
+					sortedInstances.reserve(mesh.instances.size());
+					for (const auto& [depth, index] : order) {
+						sortedParticles.push_back(particles[index]);
+						sortedInstances.push_back(mesh.instances[index]);
+					}
+					particles.swap(sortedParticles);
+					mesh.instances.swap(sortedInstances);
+				}
 				mesh.MarkInstancesDirty();
 			}
 	};

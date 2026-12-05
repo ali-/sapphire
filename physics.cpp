@@ -1259,7 +1259,6 @@ namespace Sapphire {
 				if (walking) {
 					if (body.velocity.z < 0.0f) body.velocity.z = 0.0f;
 					displacement = {body.velocity.x * deltaTime, body.velocity.y * deltaTime, 0.0f};
-					if (floor.surfaceNormal.z > axisEpsilon) displacement.z = -(floor.surfaceNormal.x * displacement.x + floor.surfaceNormal.y * displacement.y) / floor.surfaceNormal.z;
 				}
 				else {
 					if (body.useGravity) body.velocity += scene.gravity * deltaTime;

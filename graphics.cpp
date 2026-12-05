@@ -820,7 +820,7 @@ namespace Sapphire::Graphics {
 				GetAxes(transform, axes);
 				Frustum frustum{
 					transform.position,
-				Scale(axes[0], -1.0f),
+					Scale(axes[0], -1.0f),
 					axes[2],
 					Scale(axes[1], -1.0f),
 					std::tan(camera.fieldOfView * Math::degreesToRadians * 0.5f),
