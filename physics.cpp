@@ -203,7 +203,7 @@ namespace Sapphire {
 					const Bounds bounds = sourceBounds && reference == source ? *sourceBounds : ownerMesh && reference == &ownerMesh->data ? GetMeshBounds(*ownerMesh) : DataBounds(*reference);
 					dimensions = Subtract(bounds.maximum, bounds.minimum);
 				}
-				const Vector3& scale = object.transform.scale;
+				const Vector3 scale = TransformAccess::Scale(object.transform);
 				return {collider.size.x > 0.0f ? collider.size.x : dimensions.x * std::abs(scale.x), collider.size.y > 0.0f ? collider.size.y : dimensions.y * std::abs(scale.y), collider.size.z > 0.0f ? collider.size.z : dimensions.z * std::abs(scale.z)};
 			}
 
@@ -212,7 +212,8 @@ namespace Sapphire {
 				Vector3 axes[3];
 				if (preparedAxes) std::copy_n(preparedAxes, 3, axes);
 				else GetAxes(object.transform, axes);
-				const Vector3 offset{collider.localPosition.x * object.transform.scale.x, collider.localPosition.y * object.transform.scale.y, collider.localPosition.z * object.transform.scale.z};
+				const auto scale = TransformAccess::Scale(object.transform);
+				const Vector3 offset{collider.localPosition.x * scale.x, collider.localPosition.y * scale.y, collider.localPosition.z * scale.z};
 				pose.position = Add(object.transform.position, Add(Add(Scale(axes[0], offset.x), Scale(axes[1], offset.y)), Scale(axes[2], offset.z)));
 				pose.rotation = ComposeRotation(object.transform.rotation, collider.localRotation, axes);
 				return pose;
@@ -224,8 +225,8 @@ namespace Sapphire {
 				const Bounds bounds = preparedBounds ? *preparedBounds : ownerMesh && &ownerMesh->data == &data ? GetMeshBounds(*ownerMesh) : DataBounds(data);
 				const Vector3 sourceSize = Subtract(bounds.maximum, bounds.minimum);
 				const Vector3 targetSize = ColliderSize(object, collider, &data, preparedBounds ? &bounds : nullptr);
-				const Vector3& ownerScale = object.transform.scale;
-				pose.scale = {sourceSize.x > 0.0f ? std::copysign(targetSize.x / sourceSize.x, ownerScale.x) : ownerScale.x, sourceSize.y > 0.0f ? std::copysign(targetSize.y / sourceSize.y, ownerScale.y) : ownerScale.y, sourceSize.z > 0.0f ? std::copysign(targetSize.z / sourceSize.z, ownerScale.z) : ownerScale.z};
+				const Vector3 ownerScale = TransformAccess::Scale(object.transform);
+				TransformAccess::SetScale(pose, {sourceSize.x > 0.0f ? std::copysign(targetSize.x / sourceSize.x, ownerScale.x) : ownerScale.x, sourceSize.y > 0.0f ? std::copysign(targetSize.y / sourceSize.y, ownerScale.y) : ownerScale.y, sourceSize.z > 0.0f ? std::copysign(targetSize.z / sourceSize.z, ownerScale.z) : ownerScale.z});
 				return pose;
 			}
 
@@ -607,15 +608,15 @@ namespace Sapphire {
 			template <typename Visitor>
 			void QueryTree(const MeshTree& tree, const Transform& transform, const Bounds& queryBounds, const Vector3 (&axes)[3], const Visitor& visit) {
 				if (tree.nodes.empty()) return;
-				if (std::abs(transform.scale.x) < axisEpsilon || std::abs(transform.scale.y) < axisEpsilon || std::abs(transform.scale.z) < axisEpsilon) {
+				if (std::abs(TransformAccess::Scale(transform).x) < axisEpsilon || std::abs(TransformAccess::Scale(transform).y) < axisEpsilon || std::abs(TransformAccess::Scale(transform).z) < axisEpsilon) {
 					for (const auto index : tree.order) visit(index);
 					return;
 				}
 				const Vector3 center = Subtract(Scale(Add(queryBounds.minimum, queryBounds.maximum), 0.5f), transform.position);
 				const Vector3 extent = Scale(Subtract(queryBounds.maximum, queryBounds.minimum), 0.5f);
-				const Vector3 localCenter{Dot(center, axes[0]) / transform.scale.x, Dot(center, axes[1]) / transform.scale.y, Dot(center, axes[2]) / transform.scale.z};
+				const Vector3 localCenter{Dot(center, axes[0]) / TransformAccess::Scale(transform).x, Dot(center, axes[1]) / TransformAccess::Scale(transform).y, Dot(center, axes[2]) / TransformAccess::Scale(transform).z};
 				const auto radius = [&](const Vector3& axis, float scale) { return (std::abs(axis.x) * extent.x + std::abs(axis.y) * extent.y + std::abs(axis.z) * extent.z) / std::abs(scale); };
-				const Vector3 localExtent{radius(axes[0], transform.scale.x), radius(axes[1], transform.scale.y), radius(axes[2], transform.scale.z)};
+				const Vector3 localExtent{radius(axes[0], TransformAccess::Scale(transform).x), radius(axes[1], TransformAccess::Scale(transform).y), radius(axes[2], TransformAccess::Scale(transform).z)};
 				Bounds localBounds{Subtract(localCenter, localExtent), Add(localCenter, localExtent)};
 				const Vector3 padding{axisEpsilon, axisEpsilon, axisEpsilon};
 				localBounds.minimum = Subtract(localBounds.minimum, padding);
@@ -934,7 +935,7 @@ namespace Sapphire {
 				}
 				const Transform& transform = record.liveTransform ? refreshed : record.transform;
 				const auto& axes = record.liveTransform ? refreshedAxes : record.axes;
-				const float winding = tree.winding * ((transform.scale.x < 0.0f) ^ (transform.scale.y < 0.0f) ^ (transform.scale.z < 0.0f) ? -1.0f : 1.0f);
+				const float winding = tree.winding * ((TransformAccess::Scale(transform).x < 0.0f) ^ (TransformAccess::Scale(transform).y < 0.0f) ^ (TransformAccess::Scale(transform).z < 0.0f) ? -1.0f : 1.0f);
 				bool found = false;
 				Contact best = result;
 				QueryTree(tree, transform, queryBounds, axes, [&](std::uint32_t index) {
@@ -1379,10 +1380,10 @@ namespace Sapphire {
 				if (record.type == CollisionType::Mesh) {
 					const MeshTree& tree = *record.tree;
 					const Transform& transform = record.transform;
-					if (tree.nodes.empty() || std::abs(transform.scale.x) < axisEpsilon || std::abs(transform.scale.y) < axisEpsilon || std::abs(transform.scale.z) < axisEpsilon) continue;
+					if (tree.nodes.empty() || std::abs(TransformAccess::Scale(transform).x) < axisEpsilon || std::abs(TransformAccess::Scale(transform).y) < axisEpsilon || std::abs(TransformAccess::Scale(transform).z) < axisEpsilon) continue;
 					const Vector3 offset = Subtract(origin, transform.position);
-					const Vector3 localOrigin{Dot(offset, record.axes[0]) / transform.scale.x, Dot(offset, record.axes[1]) / transform.scale.y, Dot(offset, record.axes[2]) / transform.scale.z};
-					const Vector3 localRay{Dot(ray, record.axes[0]) / transform.scale.x, Dot(ray, record.axes[1]) / transform.scale.y, Dot(ray, record.axes[2]) / transform.scale.z};
+					const Vector3 localOrigin{Dot(offset, record.axes[0]) / TransformAccess::Scale(transform).x, Dot(offset, record.axes[1]) / TransformAccess::Scale(transform).y, Dot(offset, record.axes[2]) / TransformAccess::Scale(transform).z};
+					const Vector3 localRay{Dot(ray, record.axes[0]) / TransformAccess::Scale(transform).x, Dot(ray, record.axes[1]) / TransformAccess::Scale(transform).y, Dot(ray, record.axes[2]) / TransformAccess::Scale(transform).z};
 					const RaySlabs localSlabs(localOrigin, localRay);
 					found = RayBounds(tree.nodes[0].bounds, localSlabs, distance) >= 0.0f && RayNode(tree, *record.data, 0, localOrigin, localRay, localSlabs, Length(localRay), distance, normal);
 					if (found) {

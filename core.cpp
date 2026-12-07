@@ -3,6 +3,7 @@
 #include <array>
 #include <any>
 #include <limits>
+#include <locale>
 #include <cmath>
 #include <complex>
 #include <chrono>
@@ -99,6 +100,8 @@ namespace Sapphire {
 		Vector3 localPosition;
 		Vector3 localRotation;
 		Vector3 localScale{1.0f, 1.0f, 1.0f};
+		Transform() = default;
+		Transform(Vector3 position, Vector3 rotation = {}, Vector3 scale = {1.0f, 1.0f, 1.0f}, Vector3 localPosition = {}, Vector3 localRotation = {}, Vector3 localScale = {1.0f, 1.0f, 1.0f}) : position(position), rotation(rotation), scale(scale), localPosition(localPosition), localRotation(localRotation), localScale(localScale) {}
 
 		Vector3 Forward() const {
 			const float pitch = rotation.x * Math::degreesToRadians;
@@ -107,6 +110,16 @@ namespace Sapphire {
 			const float cosinePitch = std::cos(pitch), sinePitch = std::sin(pitch), cosineRoll = std::cos(roll), sineRoll = std::sin(roll), cosineYaw = std::cos(yaw), sineYaw = std::sin(yaw);
 			return {sineYaw * cosinePitch - cosineYaw * sineRoll * sinePitch, -sineYaw * sineRoll * sinePitch - cosineYaw * cosinePitch, -cosineRoll * sinePitch};
 		}
+		private:
+			Vector3 importedScale{1.0f, 1.0f, 1.0f};
+			friend class Object;
+			friend struct TransformAccess;
+
+	};
+
+	struct TransformAccess {
+		static Vector3 Scale(const Transform& transform) { return {transform.scale.x * transform.importedScale.x, transform.scale.y * transform.importedScale.y, transform.scale.z * transform.importedScale.z}; }
+		static void SetScale(Transform& transform, Vector3 scale) { transform.importedScale = {1.0f, 1.0f, 1.0f}; transform.scale = scale; }
 	};
 
 	namespace Math {
@@ -219,7 +232,8 @@ namespace Sapphire {
 
 		Matrix4 Model(const Transform& transform, const Vector3* axes) {
 			Matrix4 matrix = Identity();
-			const float scale[3] = {transform.scale.x, transform.scale.y, transform.scale.z};
+			const Vector3 effectiveScale = TransformAccess::Scale(transform);
+			const float scale[3] = {effectiveScale.x, effectiveScale.y, effectiveScale.z};
 			for (int axis = 0; axis < 3; ++axis) {
 				matrix.values[axis * 4] = axes[axis].x * scale[axis];
 				matrix.values[axis * 4 + 1] = axes[axis].y * scale[axis];
@@ -277,11 +291,8 @@ namespace Sapphire {
 		Matrix4 NormalMatrix(const Transform& transform, const Vector3* axes) {
 			Transform normalTransform = transform;
 			normalTransform.position = {};
-			normalTransform.scale = {
-				std::abs(transform.scale.x) > 0.0001f ? 1.0f / transform.scale.x : 0.0f,
-				std::abs(transform.scale.y) > 0.0001f ? 1.0f / transform.scale.y : 0.0f,
-				std::abs(transform.scale.z) > 0.0001f ? 1.0f / transform.scale.z : 0.0f
-			};
+			const auto scale = TransformAccess::Scale(transform);
+			TransformAccess::SetScale(normalTransform, {std::abs(scale.x) > 0.0001f ? 1.0f / scale.x : 0.0f, std::abs(scale.y) > 0.0001f ? 1.0f / scale.y : 0.0f, std::abs(scale.z) > 0.0001f ? 1.0f / scale.z : 0.0f});
 			return Model(normalTransform, axes);
 		}
 
@@ -335,7 +346,8 @@ namespace Sapphire {
 		float Length(const Vector3& value) { return std::sqrt(Dot(value, value)); }
 
 		Vector3 TransformPoint(const Transform& transform, const Vector3 (&axes)[3], const Vector3& point) {
-			return Add(transform.position, Add(Scale(axes[0], point.x * transform.scale.x), Add(Scale(axes[1], point.y * transform.scale.y), Scale(axes[2], point.z * transform.scale.z))));
+			const auto scale = TransformAccess::Scale(transform);
+			return Add(transform.position, Add(Scale(axes[0], point.x * scale.x), Add(Scale(axes[1], point.y * scale.y), Scale(axes[2], point.z * scale.z))));
 		}
 
 		Bounds TransformBounds(const Bounds& bounds, const Matrix4& matrix) {
@@ -802,6 +814,8 @@ namespace Sapphire {
 	};
 
 	struct Texture::Resource {
+		std::size_t layers = 1;
+		std::string blendSource;
 		int width = 0;
 		int height = 0;
 		std::vector<std::uint8_t> pixels;
@@ -814,9 +828,9 @@ namespace Sapphire {
 			return cache;
 		}
 		static const Resource* Data(const Texture& texture) { return texture.resource_.get(); }
-		static std::string Store(std::shared_ptr<Resource> resource) {
+		static std::string Store(std::shared_ptr<Resource> resource, bool angled = false) {
 			static std::uint64_t next = 0;
-			std::string key = "sapphire:blend:" + std::to_string(++next);
+			std::string key = std::string(angled ? "sapphire:aligned:" : "sapphire:blend:") + std::to_string(++next);
 			Cache().emplace(key, std::move(resource));
 			return key;
 		}
@@ -913,96 +927,213 @@ namespace Sapphire {
 			return result;
 		}
 
-		Material BakeMaterialBlend(const Material& a, const Material& b, float amount, const Texture& mask) {
-			try {
-				using Key = std::tuple<Material, Material, float, const TextureAccess::Resource*>;
-				static std::map<Key, Material> cache;
-				amount = BlendUnit(amount);
-				const auto* maskData = TextureAccess::Data(mask);
-				if (!maskData && amount == 0.0f) return a;
-				if (!maskData && amount == 1.0f) return b;
-				Key key{a, b, amount, maskData};
-				if (auto found = cache.find(key); found != cache.end()) return found->second;
-				constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
-				std::array<Texture, 6> first, second;
-				for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(a.*paths[i]); second[i] = Texture(b.*paths[i]); }
-				Material result = a;
-				result.baseColor = {1.0f, 1.0f, 1.0f};
-				result.roughness = 1.0f;
-				result.normalScale = 1.0f;
-				result.aoStrength = 1.0f;
-				result.opacity = 1.0f;
-				result.flipNormalY = false;
-				result.transparent = a.transparent || b.transparent;
-				result.uvScale[0] = result.uvScale[1] = 1.0f;
-				result.uvOffset[0] = result.uvOffset[1] = 0.0f;
-				result.displacementScale = std::max(std::abs(a.displacementScale), std::abs(b.displacementScale));
-				result.displacementMaskTexturePath.clear();
-				for (std::size_t channel = 0; channel < 5; ++channel) {
-					if (channel != 0 && channel != 2 && !first[channel].Width() && !second[channel].Width()) { (result.*paths[channel]).clear(); continue; }
-					auto image = std::make_shared<TextureAccess::Resource>();
-					image->width = std::max({1, first[channel].Width(), second[channel].Width(), mask.Width()});
-					image->height = std::max({1, first[channel].Height(), second[channel].Height(), mask.Height()});
-					if (channel == 4) {
-						image->width = std::max({image->width, first[5].Width(), second[5].Width()});
-						image->height = std::max({image->height, first[5].Height(), second[5].Height()});
-					}
-					if (static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height) return a;
-					image->pixels.resize(static_cast<std::size_t>(image->width) * image->height * 4);
-					for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
-						const double u = (x + 0.5) / image->width, v = (y + 0.5) / image->height;
-						const float weight = maskData ? SampleBlendTexture(mask, u, v, {})[0] : amount;
-						std::array<std::array<float, 4>, 2> samples;
-						for (int side = 0; side < 2; ++side) {
-							const auto& material = side ? b : a;
-							const auto& textures = side ? second : first;
-							const double su = u * material.uvScale[0] + material.uvOffset[0], sv = v * material.uvScale[1] + material.uvOffset[1];
-							const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
-							auto value = SampleBlendTexture(textures[channel], su, sv, fallback, channel == 0);
-							if (channel == 0) {
-								value[0] *= material.baseColor.x; value[1] *= material.baseColor.y; value[2] *= material.baseColor.z;
-								value[3] *= BlendUnit(material.opacity);
-							}
-							else if (channel == 1) {
-								value[0] = (value[0] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale);
-								value[1] = (value[1] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale) * (material.flipNormalY ? -1.0f : 1.0f);
-								value[2] = value[2] * 2.0f - 1.0f;
-								const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
-								if (length > 0.0f) for (int c = 0; c < 3; ++c) value[c] /= length;
-							}
-							else if (channel == 2) {
-								value[0] *= BlendUnit(material.roughness);
-								if (material.roughnessTexturePath.substr(0, 15) != "sapphire:blend:") value[1] = BlendUnit(material.metallic);
-							}
-							else if (channel == 3) value[0] = 1.0f + (value[0] - 1.0f) * BlendUnit(material.aoStrength);
-							else if (channel == 4) value[0] = result.displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * material.displacementScale * SampleBlendTexture(textures[5], su, sv, {1.0f, 1.0f, 1.0f, 1.0f})[0] / result.displacementScale : 0.5f;
-							samples[side] = value;
-						}
-						std::array<float, 4> value;
-						for (int c = 0; c < 4; ++c) value[c] = samples[0][c] + (samples[1][c] - samples[0][c]) * weight;
-						if (channel == 1) {
-							const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
-							if (length > 0.000001f) for (int c = 0; c < 3; ++c) value[c] /= length;
-							else value = {0.0f, 0.0f, 1.0f, 1.0f};
-							for (int c = 0; c < 3; ++c) value[c] = value[c] * 0.5f + 0.5f;
-						}
-						const auto offset = (static_cast<std::size_t>(y) * image->width + x) * 4;
-						for (int c = 0; c < 4; ++c) {
-							if (channel == 0 && c < 3) value[c] = BlendSRGB(value[c]);
-							image->pixels[offset + c] = static_cast<std::uint8_t>(std::round(BlendUnit(value[c]) * 255.0f));
-						}
-					}
-					result.*paths[channel] = TextureAccess::Store(std::move(image));
-				}
-				cache.emplace(std::move(key), result);
-				return result;
-			}
-			catch (...) { return a; }
-		}
 	}
 
-	Material Blend(const Material& a, const Material& b, float amount) { return Detail::BakeMaterialBlend(a, b, amount, {}); }
-	Material Blend(const Material& a, const Material& b, const Texture& mask) { return Detail::BakeMaterialBlend(a, b, 0.0f, mask); }
+	template <typename Amount, std::enable_if_t<std::is_arithmetic_v<std::decay_t<Amount>> || std::is_same_v<std::decay_t<Amount>, Texture>, int> = 0>
+	Material Blend(const Material& a, const Material& b, const Amount& blendAmount) {
+		Texture mask;
+		float amount = 0.0f;
+		if constexpr (std::is_same_v<std::decay_t<Amount>, Texture>) mask = blendAmount;
+		else amount = static_cast<float>(blendAmount);
+		try {
+			using Key = std::tuple<Material, Material, float, const TextureAccess::Resource*>;
+			static std::map<Key, Material> cache;
+			amount = Detail::BlendUnit(amount);
+			const auto* maskData = TextureAccess::Data(mask);
+			if (!maskData && amount == 0.0f) return a;
+			if (!maskData && amount == 1.0f) return b;
+			Key key{a, b, amount, maskData};
+			if (auto found = cache.find(key); found != cache.end()) return found->second;
+			constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
+			std::array<Texture, 6> first, second;
+			for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(a.*paths[i]); second[i] = Texture(b.*paths[i]); }
+			Material result = a;
+			result.baseColor = {1.0f, 1.0f, 1.0f};
+			result.roughness = 1.0f;
+			result.normalScale = 1.0f;
+			result.aoStrength = 1.0f;
+			result.opacity = 1.0f;
+			result.flipNormalY = false;
+			result.transparent = a.transparent || b.transparent;
+			result.uvScale[0] = result.uvScale[1] = 1.0f;
+			result.uvOffset[0] = result.uvOffset[1] = 0.0f;
+			result.displacementScale = std::max(std::abs(a.displacementScale), std::abs(b.displacementScale));
+			result.displacementMaskTexturePath.clear();
+			for (std::size_t channel = 0; channel < 5; ++channel) {
+				if (channel != 0 && channel != 2 && !first[channel].Width() && !second[channel].Width()) { (result.*paths[channel]).clear(); continue; }
+				auto image = std::make_shared<TextureAccess::Resource>();
+				image->width = std::max({1, first[channel].Width(), second[channel].Width(), mask.Width()});
+				image->height = std::max({1, first[channel].Height(), second[channel].Height(), mask.Height()});
+				if (channel == 4) {
+					image->width = std::max({image->width, first[5].Width(), second[5].Width()});
+					image->height = std::max({image->height, first[5].Height(), second[5].Height()});
+				}
+				if (static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height) return a;
+				image->pixels.resize(static_cast<std::size_t>(image->width) * image->height * 4);
+				for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
+					const double u = (x + 0.5) / image->width, v = (y + 0.5) / image->height;
+					const float weight = maskData ? Detail::SampleBlendTexture(mask, u, v, {})[0] : amount;
+					std::array<std::array<float, 4>, 2> samples;
+					for (int side = 0; side < 2; ++side) {
+						const auto& material = side ? b : a;
+						const auto& textures = side ? second : first;
+						const double su = u * material.uvScale[0] + material.uvOffset[0], sv = v * material.uvScale[1] + material.uvOffset[1];
+						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+						auto value = Detail::SampleBlendTexture(textures[channel], su, sv, fallback, channel == 0);
+						if (channel == 0) {
+							value[0] *= material.baseColor.x; value[1] *= material.baseColor.y; value[2] *= material.baseColor.z;
+							value[3] *= Detail::BlendUnit(material.opacity);
+						}
+						else if (channel == 1) {
+							value[0] = (value[0] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale);
+							value[1] = (value[1] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale) * (material.flipNormalY ? -1.0f : 1.0f);
+							value[2] = value[2] * 2.0f - 1.0f;
+							const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+							if (length > 0.0f) for (int c = 0; c < 3; ++c) value[c] /= length;
+						}
+						else if (channel == 2) {
+							value[0] *= Detail::BlendUnit(material.roughness);
+							if (material.roughnessTexturePath.substr(0, 15) != "sapphire:blend:") value[1] = Detail::BlendUnit(material.metallic);
+						}
+						else if (channel == 3) value[0] = 1.0f + (value[0] - 1.0f) * Detail::BlendUnit(material.aoStrength);
+						else if (channel == 4) value[0] = result.displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * material.displacementScale * Detail::SampleBlendTexture(textures[5], su, sv, {1.0f, 1.0f, 1.0f, 1.0f})[0] / result.displacementScale : 0.5f;
+						samples[side] = value;
+					}
+					std::array<float, 4> value;
+					for (int c = 0; c < 4; ++c) value[c] = samples[0][c] + (samples[1][c] - samples[0][c]) * weight;
+					if (channel == 1) {
+						const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+						if (length > 0.000001f) for (int c = 0; c < 3; ++c) value[c] /= length;
+						else value = {0.0f, 0.0f, 1.0f, 1.0f};
+						for (int c = 0; c < 3; ++c) value[c] = value[c] * 0.5f + 0.5f;
+					}
+					const auto offset = (static_cast<std::size_t>(y) * image->width + x) * 4;
+					for (int c = 0; c < 4; ++c) {
+						if (channel == 0 && c < 3) value[c] = Detail::BlendSRGB(value[c]);
+						image->pixels[offset + c] = static_cast<std::uint8_t>(std::round(Detail::BlendUnit(value[c]) * 255.0f));
+					}
+				}
+				result.*paths[channel] = TextureAccess::Store(std::move(image));
+			}
+			cache.emplace(std::move(key), result);
+			return result;
+		}
+		catch (...) { return a; }
+	}
+
+	Material BlendAngled(const Material& a, const Material& b, Vector3 direction, float startAngle, float endAngle, float amount) {
+		amount = Detail::BlendUnit(amount);
+		if (amount == 0.0f) return a;
+		if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z) || !std::isfinite(startAngle) || !std::isfinite(endAngle)) return a;
+		const double length = std::hypot(static_cast<double>(direction.x), static_cast<double>(direction.y), static_cast<double>(direction.z));
+		if (length == 0.0 || startAngle < 0.0f || endAngle > 180.0f || startAngle > endAngle) return a;
+		direction = {static_cast<float>(direction.x / length), static_cast<float>(direction.y / length), static_cast<float>(direction.z / length)};
+		try {
+			struct Node {
+				bool leaf = true;
+				std::size_t first = 0, second = 0, layer = 0;
+				Vector3 direction;
+				float start = 0.0f, end = 0.0f, amount = 1.0f;
+			};
+			struct Graph {
+				std::vector<Material> leaves;
+				std::vector<Node> nodes;
+			};
+			using Key = std::tuple<Material, Material, float, float, float, float, float, float>;
+			static std::map<Key, Material> cache;
+			static std::map<std::string, Graph> graphs;
+			Key key{a, b, direction.x, direction.y, direction.z, startAngle, endAngle, amount};
+			if (auto found = cache.find(key); found != cache.end()) return found->second;
+			Graph graph;
+			std::map<Material, std::size_t> leafIndices;
+			auto addLeaf = [&](const Material& material) {
+				auto [entry, inserted] = leafIndices.emplace(material, graph.leaves.size());
+				if (inserted) graph.leaves.push_back(material);
+				return entry->second;
+			};
+			auto append = [&](const Material& material) {
+				if (auto found = graphs.find(material.baseTexturePath); found != graphs.end()) {
+					const auto offset = graph.nodes.size();
+					std::vector<std::size_t> layers;
+					for (const auto& leaf : found->second.leaves) layers.push_back(addLeaf(leaf));
+					for (auto node : found->second.nodes) {
+						if (node.leaf) node.layer = layers[node.layer];
+						else { node.first += offset; node.second += offset; }
+						graph.nodes.push_back(node);
+					}
+				}
+				else { Node node; node.layer = addLeaf(material); graph.nodes.push_back(node); }
+				return graph.nodes.size() - 1;
+			};
+			Node root;
+			root.leaf = false;
+			root.first = append(a);
+			root.second = append(b);
+			root.direction = direction;
+			root.amount = amount;
+			root.start = std::cos(startAngle * Math::degreesToRadians);
+			root.end = std::cos(endAngle * Math::degreesToRadians);
+			graph.nodes.push_back(root);
+			auto number = [](float value) { std::ostringstream text; text.imbue(std::locale::classic()); text << std::scientific << std::setprecision(std::numeric_limits<float>::max_digits10) << value; return text.str(); };
+			std::string shader = "float4 SampleMaterial(MaterialTexture image, MaterialSampler imageSampler, float2 uv, float3 worldNormal, float2 dx, float2 dy, bool normalMap) {\n";
+			for (std::size_t i = 0; i < graph.nodes.size(); ++i) {
+				const auto& node = graph.nodes[i];
+				const auto name = "v" + std::to_string(i);
+				if (node.leaf) shader += "float4 " + name + " = MATERIAL_SAMPLE(image, imageSampler, uv, " + std::to_string(node.layer) + ", dx, dy);\n";
+				else {
+					const auto& d = node.direction;
+					const std::string alignment = "dot(worldNormal,float3(" + number(d.x) + "," + number(d.y) + "," + number(d.z) + "))";
+					const std::string angleWeight = node.start == node.end ? "step(" + number(node.start) + "," + alignment + ")" : "smoothstep(" + number(node.end) + "," + number(node.start) + "," + alignment + ")";
+					const std::string weight = "(" + angleWeight + ") * " + number(node.amount);
+					shader += "float4 " + name + " = MATERIAL_MIX(v" + std::to_string(node.first) + ",v" + std::to_string(node.second) + "," + weight + ");\n";
+					shader += "if(normalMap) { float3 n = " + name + ".xyz * 2.0 - 1.0; float n2 = dot(n,n); " + name + ".xyz = (n2 > 1e-12 ? n * rsqrt(max(n2,1e-12)) : float3(0.0,0.0,1.0)) * 0.5 + 0.5; }\n";
+				}
+			}
+			shader += "return v" + std::to_string(graph.nodes.size() - 1) + ";\n}\n";
+			constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
+			std::vector<Material> baked;
+			float displacementScale = 0.0f;
+			for (const auto& leaf : graph.leaves) { baked.push_back(Blend(leaf, leaf, 0.5f)); displacementScale = std::max(displacementScale, std::abs(baked.back().displacementScale)); }
+			Material result = a;
+			result.baseColor = {1.0f, 1.0f, 1.0f};
+			result.roughness = result.normalScale = result.aoStrength = result.opacity = 1.0f;
+			result.flipNormalY = false;
+			result.transparent = a.transparent || b.transparent;
+			result.uvScale[0] = result.uvScale[1] = 1.0f;
+			result.uvOffset[0] = result.uvOffset[1] = 0.0f;
+			result.displacementScale = displacementScale;
+			for (std::size_t channel = 0; channel < paths.size(); ++channel) {
+				std::vector<Texture> sources;
+				auto image = std::make_shared<TextureAccess::Resource>();
+				image->width = image->height = 1;
+				image->layers = baked.size();
+				image->blendSource = shader;
+				for (const auto& leaf : baked) sources.emplace_back(leaf.*paths[channel]);
+				for (const auto& source : sources) { image->width = std::max(image->width, source.Width()); image->height = std::max(image->height, source.Height()); }
+				if (static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height / image->layers) return a;
+				const auto layerBytes = static_cast<std::size_t>(image->width) * image->height * 4;
+				image->pixels.resize(layerBytes * image->layers);
+				for (std::size_t layer = 0; layer < image->layers; ++layer) {
+					for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
+						const double u = (x + 0.5) / image->width, v = (y + 0.5) / image->height;
+						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+						auto value = Detail::SampleBlendTexture(sources[layer], u, v, fallback, channel == 0);
+						if (channel == 4) value[0] = displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * baked[layer].displacementScale / displacementScale : 0.5f;
+						const auto offset = layer * layerBytes + (static_cast<std::size_t>(y) * image->width + x) * 4;
+						for (int c = 0; c < 4; ++c) {
+							if (channel == 0 && c < 3) value[c] = Detail::BlendSRGB(value[c]);
+							image->pixels[offset + c] = static_cast<std::uint8_t>(std::round(Detail::BlendUnit(value[c]) * 255.0f));
+						}
+					}
+				}
+				result.*paths[channel] = TextureAccess::Store(std::move(image), true);
+			}
+			graphs.emplace(result.baseTexturePath, std::move(graph));
+			cache.emplace(std::move(key), result);
+			return result;
+		}
+		catch (...) { return a; }
+	}
 
 	struct MeshSection {
 		std::uint32_t firstIndex = 0;
@@ -2934,6 +3065,7 @@ namespace Sapphire {
 			auto& record = records[index];
 			Object* object = index ? &scene->CreateObject<>(record.name) : this;
 			object->name = record.name;
+			object->transform.importedScale = {1.0f, 1.0f, 1.0f};
 			const auto& hierarchy = record.parameters.front();
 			Object* parent = hierarchy.first == "parent" ? created.at(hierarchy.second) : nullptr;
 			object->SetParent(parent, false);
@@ -2985,6 +3117,20 @@ namespace Sapphire {
 				if (light->type == Light::Type::Directional) object->spatiallyLoaded = false;
 			}
 			created.emplace(record.name, object);
+		}
+		for (const auto& [name, object] : created) {
+			object->transform.importedScale = object->transform.scale;
+			object->transform.scale = {1.0f, 1.0f, 1.0f};
+			object->transform.localScale = {1.0f, 1.0f, 1.0f};
+		}
+		for (const auto& [name, object] : created) {
+			if (object->parent) {
+				Vector3 axes[3];
+				Math::GetRotationAxes(object->parent->transform.rotation, axes);
+				const auto offset = Math::Subtract(object->transform.position, object->parent->transform.position);
+				object->transform.localPosition = {Math::Dot(offset, axes[0]), Math::Dot(offset, axes[1]), Math::Dot(offset, axes[2])};
+			}
+			else object->transform.localPosition = object->transform.position;
 		}
 		if (scene) scene->UpdateWorldPartition();
 		return true;

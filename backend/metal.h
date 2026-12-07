@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL_gpu.h>
 #include <cstring>
+#include <string>
 
 namespace Sapphire::Graphics {
 	struct GPUBackend { const char* driver; SDL_GPUShaderFormat shaderFormat; };
@@ -18,9 +19,45 @@ namespace Sapphire::Graphics {
 	}
 }
 
-#include <string>
 
 namespace Sapphire::Graphics::Shaders {
+	inline const std::string materialBlendPreamble = R"(#include <metal_stdlib>
+	using namespace metal;
+
+	#define ALIGNED_BLEND 1
+	#undef MaterialTexture
+	#undef SAMPLE_SURFACE
+	#define MaterialTexture texture2d_array<float>
+	#define MaterialSampler sampler
+	#define MATERIAL_MIX mix
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) SampleMaterial(map, s, uv, n, dx, dy, isNormal)
+	#ifdef MATERIAL_VERTEX
+	#define MATERIAL_SAMPLE(map, s, uv, layer, dx, dy) map.sample(s, uv, uint(layer), level(0.0))
+	#else
+	#define MATERIAL_SAMPLE(map, s, uv, layer, dx, dy) map.sample(s, uv, uint(layer), gradient2d(dx, dy))
+	#endif
+	float3 MaterialWorldNormal(float3 n, float4x4 model) {
+		float3 x = model[0].xyz;
+		float3 y = model[1].xyz;
+		float3 z = model[2].xyz;
+		float3 value = cross(y,z) * n.x + cross(z,x) * n.y + cross(x,y) * n.z;
+		value *= dot(x,cross(y,z)) < 0.0 ? -1.0 : 1.0;
+		return value * rsqrt(max(dot(value,value),1e-20));
+	}
+	)";
+	inline const std::string materialShaderDefaults = R"(
+	#ifndef MaterialTexture
+	#define MaterialTexture texture2d<float>
+	#endif
+	#ifndef SAMPLE_SURFACE
+	#ifdef MATERIAL_VERTEX
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) map.sample(s, uv, level(0.0))
+	#else
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) map.sample(s, uv, gradient2d(dx, dy))
+	#endif
+	#endif
+	)";
+
 	inline const std::string particleVertexModifierSource = "void ModifyVertex(thread float3& position, thread float3& normal, thread float4& color, float4 instanceData, float time, float4x4 model) { color *= instanceData; }";
 
 	inline const std::string deformationShaderSource = R"(
@@ -47,8 +84,8 @@ namespace Sapphire::Graphics::Shaders {
 	}
 	float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) { return InstanceNormal(normal, scale, PrepareInstanceAxes(rotation)); }
 
-	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, texture2d<float> heightMap, sampler heightSampler, texture2d<float> maskMap, sampler maskSampler) {
-		if (parameters.x != 0.0) position += normal * ((heightMap.sample(heightSampler, uv, level(0.0)).r - 0.5) * maskMap.sample(maskSampler, uv, level(0.0)).r * parameters.x);
+	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, MaterialTexture heightMap, sampler heightSampler, MaterialTexture maskMap, sampler maskSampler) {
+		if (parameters.x != 0.0) position += normal * ((SAMPLE_SURFACE(heightMap, heightSampler, uv, MaterialWorldNormal(normal, model), float2(0.0), float2(0.0), false).r - 0.5) * SAMPLE_SURFACE(maskMap, maskSampler, uv, MaterialWorldNormal(normal, model), float2(0.0), float2(0.0), false).r * parameters.x);
 		return position;
 	}
 	#ifndef CUSTOM_MODIFIER
@@ -69,7 +106,7 @@ namespace Sapphire::Graphics::Shaders {
 	#if SKINNED
 	device const float4x4* boneMatrices,
 	#endif
-	texture2d<float> heightMap, sampler heightSampler, texture2d<float> maskMap, sampler maskSampler,
+	MaterialTexture heightMap, sampler heightSampler, MaterialTexture maskMap, sampler maskSampler,
 	thread float3& position, thread float3& normal, thread float2& uv, thread float4& color, thread float4& instanceData) {
 		uv = input.uv * uvTransform.xy + uvTransform.zw;
 		float3 localPosition = input.position;
@@ -118,7 +155,7 @@ namespace Sapphire::Graphics::Shaders {
 	#if SINGLE_LAYER
 	uint instanceID [[instance_id]],
 	#endif
-	texture2d<float> heightMap [[texture(0)]], sampler heightSampler [[sampler(0)]], texture2d<float> maskMap [[texture(1)]], sampler maskSampler [[sampler(1)]]) {
+	MaterialTexture heightMap [[texture(0)]], sampler heightSampler [[sampler(0)]], MaterialTexture maskMap [[texture(1)]], sampler maskSampler [[sampler(1)]]) {
 		VertexOutput output;
 		float2 uv;
 		float3 localNormal;
@@ -414,7 +451,7 @@ namespace Sapphire::Graphics::Shaders {
 	}
 
 
-	fragment float4 main0(FragmentInput input [[stage_in]], constant FragmentUniforms& uniforms [[buffer(0)]], constant FrameUniforms& frame [[buffer(1)]], texture2d<float> image [[texture(0)]], sampler imageSampler [[sampler(0)]], depth2d<float> detailMap [[texture(1)]], sampler detailSampler [[sampler(1)]], depth2d<float> fallbackMap [[texture(2)]], sampler fallbackSampler [[sampler(2)]], depth2d<float> dynamicMap [[texture(3)]], sampler dynamicSampler [[sampler(3)]], depth2d_array<float> pointShadowMap [[texture(4)]], sampler pointShadowSampler [[sampler(4)]], texture2d<float> normalMap [[texture(5)]], sampler normalSampler [[sampler(5)]], texture2d<float> roughnessMap [[texture(6)]], sampler roughnessSampler [[sampler(6)]], texture2d<float> aoMap [[texture(7)]], sampler aoSampler [[sampler(7)]], texture3d<float> fogVolumeMap [[texture(8)]], sampler fogVolumeSampler [[sampler(8)]]
+	fragment float4 main0(FragmentInput input [[stage_in]], constant FragmentUniforms& uniforms [[buffer(0)]], constant FrameUniforms& frame [[buffer(1)]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]], depth2d<float> detailMap [[texture(1)]], sampler detailSampler [[sampler(1)]], depth2d<float> fallbackMap [[texture(2)]], sampler fallbackSampler [[sampler(2)]], depth2d<float> dynamicMap [[texture(3)]], sampler dynamicSampler [[sampler(3)]], depth2d_array<float> pointShadowMap [[texture(4)]], sampler pointShadowSampler [[sampler(4)]], MaterialTexture normalMap [[texture(5)]], sampler normalSampler [[sampler(5)]], MaterialTexture roughnessMap [[texture(6)]], sampler roughnessSampler [[sampler(6)]], MaterialTexture aoMap [[texture(7)]], sampler aoSampler [[sampler(7)]], texture3d<float> fogVolumeMap [[texture(8)]], sampler fogVolumeSampler [[sampler(8)]]
 	, bool frontFacing [[front_facing]]
 	#if CUSTOM_DEPTH_SURFACE
 	, depth2d<float> sceneDepth [[texture(9)]]
@@ -443,7 +480,7 @@ namespace Sapphire::Graphics::Shaders {
 				tangent *= rsqrt(max(dot(tangent, tangent), 1e-20));
 				float3 bitangent = cross(normal, tangent);
 				if (dot(bitangent, uvBitangent) < 0.0) bitangent = -bitangent;
-				float3 mappedNormal = normalMap.sample(normalSampler, input.uv, gradient2d(duvdx, duvdy)).xyz * 2.0 - 1.0;
+				float3 mappedNormal = SAMPLE_SURFACE(normalMap, normalSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, true).xyz * 2.0 - 1.0;
 				mappedNormal.xy *= float2(uniforms.surfaceParameters.y, uniforms.surfaceParameters.y * uniforms.surfaceParameters.w);
 				normal = normalize(tangent * mappedNormal.x + bitangent * mappedNormal.y + normal * mappedNormal.z);
 			}
@@ -452,7 +489,7 @@ namespace Sapphire::Graphics::Shaders {
 		if ((materialFlags & 16u) == 0u) ModifyFragmentNormal(normal, input.baseWorldPosition, input.worldPosition, input.uv, frame.modifierTime.x);
 		normal = normalize(normal);
 		#endif
-		float4 texel = image.sample(imageSampler, input.uv);
+		float4 texel = SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false);
 		#if ALPHA_MASKED
 		if (texel.a < 0.5) discard_fragment();
 		#endif
@@ -486,7 +523,7 @@ namespace Sapphire::Graphics::Shaders {
 			return float4(EncodeColor(color, frame, input.position.xy), opacity);
 		}
 		float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
-		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? roughnessMap.sample(roughnessSampler, input.uv, gradient2d(duvdx, duvdy)).r : 1.0), 0.045, 1.0);
+		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r : 1.0), 0.045, 1.0);
 		float3 view = frame.cameraPosition.xyz - input.worldPosition;
 		view *= rsqrt(max(dot(view, view), 0.000001));
 		float3 surfaceRadiance = float3(0.0);
@@ -515,8 +552,8 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
 		float nDotV = max(dot(normal, view), 0.0001);
-		float ao = (materialFlags & 4u) != 0u ? mix(1.0, aoMap.sample(aoSampler, input.uv).r, uniforms.surfaceParameters.z) : 1.0;
-		float metallic = (materialFlags & 32u) != 0u ? roughnessMap.sample(roughnessSampler, input.uv, gradient2d(duvdx, duvdy)).g : uniforms.baseColor.w;
+		float ao = (materialFlags & 4u) != 0u ? mix(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
+		float metallic = (materialFlags & 64u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).g : uniforms.baseColor.w;
 		float alphaSquared = roughness * roughness * roughness * roughness;
 		Surface surface{normal, view, albedo, mix(float3(0.04), albedo, metallic), metallic, alphaSquared, nDotV, sqrt(nDotV * nDotV * (1.0 - alphaSquared) + alphaSquared)};
 		float diffuse = max(dot(normal, -frame.directionalDirection.xyz), 0.0);
@@ -567,13 +604,13 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string shadowVertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position [[position]]; float2 uv; };
+	struct VertexOutput { float4 position [[position]]; float2 uv; float3 worldNormal; };
 	struct ShadowUniforms { float4x4 mvp; float4x4 model; float4 displacementParameters; float4 uvTransform; float4 modifierTime; };
 	vertex VertexOutput main0(VertexInput input [[stage_in]], constant ShadowUniforms& uniforms [[buffer(0)]],
 	#if SKINNED
 	device const float4x4* boneMatrices [[buffer(1)]],
 	#endif
-	texture2d<float> heightMap [[texture(0)]], sampler heightSampler [[sampler(0)]], texture2d<float> maskMap [[texture(1)]], sampler maskSampler [[sampler(1)]]) {
+	MaterialTexture heightMap [[texture(0)]], sampler heightSampler [[sampler(0)]], MaterialTexture maskMap [[texture(1)]], sampler maskSampler [[sampler(1)]]) {
 		VertexOutput output;
 		float2 uv;
 		float3 localNormal;
@@ -593,6 +630,9 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		output.position = uniforms.mvp * float4(position, 1.0);
 		output.uv = uv;
+		#if ALIGNED_BLEND
+		output.worldNormal = MaterialWorldNormal(localNormal, uniforms.model);
+		#endif
 		return output;
 	}
 	)";
@@ -600,10 +640,10 @@ namespace Sapphire::Graphics::Shaders {
 	inline constexpr const char* shadowFragmentShaderSource = R"(
 	#include <metal_stdlib>
 	using namespace metal;
-	struct FragmentInput { float4 position [[position]]; float2 uv; };
+	struct FragmentInput { float4 position [[position]]; float2 uv; float3 worldNormal; };
 	#if ALPHA_MASKED
-	fragment void main0(FragmentInput input [[stage_in]], texture2d<float> image [[texture(0)]], sampler imageSampler [[sampler(0)]]) {
-		if (image.sample(imageSampler, input.uv).a < 0.5) discard_fragment();
+	fragment void main0(FragmentInput input [[stage_in]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]]) {
+		if (SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a < 0.5) discard_fragment();
 	}
 	#else
 	fragment void main0() {}
@@ -613,9 +653,9 @@ namespace Sapphire::Graphics::Shaders {
 	inline constexpr const char* layerDepthFragmentShaderSource = R"(
 	#include <metal_stdlib>
 	using namespace metal;
-	struct FragmentInput { float4 position [[position]]; float2 uv; float4 color; uint layerInstance [[flat]]; };
-	fragment uint2 main0(FragmentInput input [[stage_in]], constant float4& opacity [[buffer(0)]], texture2d<float> image [[texture(0)]], sampler imageSampler [[sampler(0)]], uint primitiveID [[primitive_id]]) {
-		if (input.color.a * image.sample(imageSampler, input.uv).a * opacity.x <= 0.0) discard_fragment();
+	struct FragmentInput { float4 position [[position]]; float2 uv; float4 color; float3 worldNormal; uint layerInstance [[flat]]; };
+	fragment uint2 main0(FragmentInput input [[stage_in]], constant float4& opacity [[buffer(0)]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]], uint primitiveID [[primitive_id]]) {
+		if (input.color.a * SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a * opacity.x <= 0.0) discard_fragment();
 		return uint2(input.layerInstance, primitiveID);
 	}
 	)";

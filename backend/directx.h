@@ -1,6 +1,7 @@
 #pragma once
 #include <SDL3/SDL_gpu.h>
 #include <cstring>
+#include <string>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -58,9 +59,43 @@ namespace Sapphire::Graphics {
 	}
 }
 
-#include <string>
 
 namespace Sapphire::Graphics::Shaders {
+	inline const std::string materialBlendPreamble = R"(
+	#define ALIGNED_BLEND 1
+	#undef MaterialTexture
+	#undef SAMPLE_SURFACE
+	#define MaterialTexture Texture2DArray<float4>
+	#define MaterialSampler SamplerState
+	#define MATERIAL_MIX lerp
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) SampleMaterial(map, s, uv, n, dx, dy, isNormal)
+	#ifdef MATERIAL_VERTEX
+	#define MATERIAL_SAMPLE(map, s, uv, layer, dx, dy) map.SampleLevel(s, float3(uv, layer), 0.0)
+	#else
+	#define MATERIAL_SAMPLE(map, s, uv, layer, dx, dy) map.SampleGrad(s, float3(uv, layer), dx, dy)
+	#endif
+	float3 MaterialWorldNormal(float3 n, float4x4 model) {
+		float3 x = mul(model, float4(1.0,0.0,0.0,0.0)).xyz;
+		float3 y = mul(model, float4(0.0,1.0,0.0,0.0)).xyz;
+		float3 z = mul(model, float4(0.0,0.0,1.0,0.0)).xyz;
+		float3 value = cross(y,z) * n.x + cross(z,x) * n.y + cross(x,y) * n.z;
+		value *= dot(x,cross(y,z)) < 0.0 ? -1.0 : 1.0;
+		return value * rsqrt(max(dot(value,value),1e-20));
+	}
+	)";
+	inline const std::string materialShaderDefaults = R"(
+	#ifndef MaterialTexture
+	#define MaterialTexture Texture2D<float4>
+	#endif
+	#ifndef SAMPLE_SURFACE
+	#ifdef MATERIAL_VERTEX
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) map.SampleLevel(s, uv, 0.0)
+	#else
+	#define SAMPLE_SURFACE(map, s, uv, n, dx, dy, isNormal) map.SampleGrad(s, uv, dx, dy)
+	#endif
+	#endif
+	)";
+
 	inline const std::string particleVertexModifierSource = "void ModifyVertex(inout float3 position, inout float3 normal, inout float4 color, float4 instanceData, float time, float4x4 model) { color *= instanceData; }";
 	inline const std::string deformationShaderSource = R"(
 	struct InstanceAxes { float3 x; float3 y; float3 z; };
@@ -84,8 +119,8 @@ namespace Sapphire::Graphics::Shaders {
 	}
 	float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) { return InstanceNormal(normal, scale, PrepareInstanceAxes(rotation)); }
 
-	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, Texture2D<float4> heightMap, SamplerState heightSampler, Texture2D<float4> maskMap, SamplerState maskSampler) {
-		if (parameters.x != 0.0) position += normal * ((heightMap.SampleLevel(heightSampler, uv, 0.0).r - 0.5) * maskMap.SampleLevel(maskSampler, uv, 0.0).r * parameters.x);
+	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, MaterialTexture heightMap, SamplerState heightSampler, MaterialTexture maskMap, SamplerState maskSampler) {
+		if (parameters.x != 0.0) position += normal * ((SAMPLE_SURFACE(heightMap, heightSampler, uv, MaterialWorldNormal(normal, model), float2(0.0,0.0), float2(0.0,0.0), false).r - 0.5) * SAMPLE_SURFACE(maskMap, maskSampler, uv, MaterialWorldNormal(normal, model), float2(0.0,0.0), float2(0.0,0.0), false).r * parameters.x);
 		return position;
 	}
 	#ifndef CUSTOM_MODIFIER
@@ -106,7 +141,7 @@ namespace Sapphire::Graphics::Shaders {
 	#if SKINNED
 	StructuredBuffer<float4x4> boneMatrices,
 	#endif
-	Texture2D<float4> heightMap, SamplerState heightSampler, Texture2D<float4> maskMap, SamplerState maskSampler,
+	MaterialTexture heightMap, SamplerState heightSampler, MaterialTexture maskMap, SamplerState maskSampler,
 	inout float3 position, inout float3 normal, inout float2 uv, inout float4 color, inout float4 instanceData) {
 		uv = input.uv * uvTransform.xy + uvTransform.zw;
 		float3 localPosition = input.position;
@@ -150,9 +185,9 @@ namespace Sapphire::Graphics::Shaders {
 	struct ObjectUniforms { float4x4 mvp; float4x4 model; float4x4 normal; float4 displacementParameters; float4 uvTransform; float4 modifierTime; uint4 layerParameters; };
 	ConstantBuffer<ObjectUniforms> uniforms : register(b0, space1);
 	cbuffer ShadowBasis : register(b1, space1) { float4 shadowBasis[3]; };
-	Texture2D<float4> heightMap : register(t0, space0);
+	MaterialTexture heightMap : register(t0, space0);
 	SamplerState heightSampler : register(s0, space0);
-	Texture2D<float4> maskMap : register(t1, space0);
+	MaterialTexture maskMap : register(t1, space0);
 	SamplerState maskSampler : register(s1, space0);
 	#if SKINNED
 	StructuredBuffer<float4x4> boneMatrices : register(t2, space0);
@@ -463,7 +498,7 @@ namespace Sapphire::Graphics::Shaders {
 
 	ConstantBuffer<FragmentUniforms> uniforms : register(b0, space3);
 	ConstantBuffer<FrameUniforms> frame : register(b1, space3);
-	Texture2D<float4> image : register(t0, space2);
+	MaterialTexture image : register(t0, space2);
 	SamplerState imageSampler : register(s0, space2);
 	Texture2D<float> detailMap : register(t1, space2);
 	SamplerComparisonState detailSampler : register(s1, space2);
@@ -473,11 +508,11 @@ namespace Sapphire::Graphics::Shaders {
 	SamplerComparisonState dynamicSampler : register(s3, space2);
 	Texture2DArray<float> pointShadowMap : register(t4, space2);
 	SamplerComparisonState pointShadowSampler : register(s4, space2);
-	Texture2D<float4> normalMap : register(t5, space2);
+	MaterialTexture normalMap : register(t5, space2);
 	SamplerState normalSampler : register(s5, space2);
-	Texture2D<float4> roughnessMap : register(t6, space2);
+	MaterialTexture roughnessMap : register(t6, space2);
 	SamplerState roughnessSampler : register(s6, space2);
-	Texture2D<float4> aoMap : register(t7, space2);
+	MaterialTexture aoMap : register(t7, space2);
 	SamplerState aoSampler : register(s7, space2);
 	Texture3D<float4> fogVolumeMap : register(t8, space2);
 	SamplerState fogVolumeSampler : register(s8, space2);
@@ -514,7 +549,7 @@ namespace Sapphire::Graphics::Shaders {
 				tangent *= rsqrt(max(dot(tangent, tangent), 1e-20));
 				float3 bitangent = cross(normal, tangent);
 				if (dot(bitangent, uvBitangent) < 0.0) bitangent = -bitangent;
-				float3 mappedNormal = normalMap.SampleGrad(normalSampler, input.uv, duvdx, duvdy).xyz * 2.0 - 1.0;
+				float3 mappedNormal = SAMPLE_SURFACE(normalMap, normalSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, true).xyz * 2.0 - 1.0;
 				mappedNormal.xy *= float2(uniforms.surfaceParameters.y, uniforms.surfaceParameters.y * uniforms.surfaceParameters.w);
 				normal = normalize(tangent * mappedNormal.x + bitangent * mappedNormal.y + normal * mappedNormal.z);
 			}
@@ -523,7 +558,7 @@ namespace Sapphire::Graphics::Shaders {
 		if ((materialFlags & 16u) == 0u) ModifyFragmentNormal(normal, input.baseWorldPosition, input.worldPosition, input.uv, frame.modifierTime.x);
 		normal = normalize(normal);
 		#endif
-		float4 texel = image.Sample(imageSampler, input.uv);
+		float4 texel = SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false);
 		#if ALPHA_MASKED
 		if (texel.a < 0.5) discard;
 		#endif
@@ -557,7 +592,7 @@ namespace Sapphire::Graphics::Shaders {
 			return float4(EncodeColor(color, frame, input.position.xy), opacity);
 		}
 		float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
-		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? roughnessMap.SampleGrad(roughnessSampler, input.uv, duvdx, duvdy).r : 1.0), 0.045, 1.0);
+		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r : 1.0), 0.045, 1.0);
 		float3 view = frame.cameraPosition.xyz - input.worldPosition;
 		view *= rsqrt(max(dot(view, view), 0.000001));
 		float3 surfaceRadiance = (0.0).xxx;
@@ -585,8 +620,8 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
 		float nDotV = max(dot(normal, view), 0.0001);
-		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, aoMap.Sample(aoSampler, input.uv).r, uniforms.surfaceParameters.z) : 1.0;
-		float metallic = (materialFlags & 32u) != 0u ? roughnessMap.SampleGrad(roughnessSampler, input.uv, duvdx, duvdy).g : uniforms.baseColor.w;
+		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
+		float metallic = (materialFlags & 64u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).g : uniforms.baseColor.w;
 		float alphaSquared = roughness * roughness * roughness * roughness;
 		Surface surface = {normal, view, albedo, lerp((0.04).xxx, albedo, metallic), metallic, alphaSquared, nDotV, sqrt(nDotV * nDotV * (1.0 - alphaSquared) + alphaSquared)};
 		float diffuse = max(dot(normal, -frame.directionalDirection.xyz), 0.0);
@@ -637,12 +672,12 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string shadowVertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; };
+	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float3 worldNormal : TEXCOORD1; };
 	struct ShadowUniforms { float4x4 mvp; float4x4 model; float4 displacementParameters; float4 uvTransform; float4 modifierTime; };
 	ConstantBuffer<ShadowUniforms> uniforms : register(b0, space1);
-	Texture2D<float4> heightMap : register(t0, space0);
+	MaterialTexture heightMap : register(t0, space0);
 	SamplerState heightSampler : register(s0, space0);
-	Texture2D<float4> maskMap : register(t1, space0);
+	MaterialTexture maskMap : register(t1, space0);
 	SamplerState maskSampler : register(s1, space0);
 	#if SKINNED
 	StructuredBuffer<float4x4> boneMatrices : register(t2, space0);
@@ -667,17 +702,20 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		output.position = mul(uniforms.mvp, float4(position, 1.0));
 		output.uv = uv;
+		#if ALIGNED_BLEND
+		output.worldNormal = MaterialWorldNormal(localNormal, uniforms.model);
+		#endif
 		return output;
 	}
 	)";
 
 	inline constexpr const char* shadowFragmentShaderSource = R"(
-	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; };
+	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float3 worldNormal : TEXCOORD1; };
 	#if ALPHA_MASKED
-	Texture2D<float4> image : register(t0, space2);
+	MaterialTexture image : register(t0, space2);
 	SamplerState imageSampler : register(s0, space2);
 	void main0(FragmentInput input) {
-		if (image.Sample(imageSampler, input.uv).a < 0.5) discard;
+		if (SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a < 0.5) discard;
 	}
 	#else
 	void main0() {}
@@ -696,10 +734,10 @@ namespace Sapphire::Graphics::Shaders {
 		nointerpolation uint layerInstance : TEXCOORD9;
 	};
 	cbuffer opacityBuffer : register(b0, space3) { float4 opacity; };
-	Texture2D<float4> image : register(t0, space2);
+	MaterialTexture image : register(t0, space2);
 	SamplerState imageSampler : register(s0, space2);
 	uint2 main0(FragmentInput input, uint primitiveID : SV_PrimitiveID) : SV_Target0 {
-		if (input.color.a * image.Sample(imageSampler, input.uv).a * opacity.x <= 0.0) discard;
+		if (input.color.a * SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a * opacity.x <= 0.0) discard;
 		return uint2(input.layerInstance, primitiveID);
 	}
 	)";
