@@ -63,21 +63,27 @@ namespace Sapphire::Graphics {
 namespace Sapphire::Graphics::Shaders {
 	inline const std::string particleVertexModifierSource = "void ModifyVertex(inout float3 position, inout float3 normal, inout float4 color, float4 instanceData, float time, float4x4 model) { color *= instanceData; }";
 	inline const std::string deformationShaderSource = R"(
-		float3 InstanceRotate(float3 localPoint, float3 degrees) {
+		struct InstanceAxes { float3 x; float3 y; float3 z; };
+		InstanceAxes PrepareInstanceAxes(float3 degrees) {
 			float3 angle = degrees * 0.01745329252;
 			float3 cosine = cos(angle);
 			float3 sine = sin(angle);
 			float3 axisX = float3(cosine.z * cosine.y, sine.z * cosine.y, -sine.y);
 			float3 axisY = float3(cosine.z * sine.y * sine.x - sine.z * cosine.x, sine.z * sine.y * sine.x + cosine.z * cosine.x, cosine.y * sine.x);
 			float3 axisZ = float3(cosine.z * sine.y * cosine.x + sine.z * sine.x, sine.z * sine.y * cosine.x - cosine.z * sine.x, cosine.y * cosine.x);
-			return axisX * localPoint.x + axisY * localPoint.y + axisZ * localPoint.z;
+			InstanceAxes axes = {axisX, axisY, axisZ};
+			return axes;
 		}
-		float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) {
+		float3 InstanceRotate(float3 point, InstanceAxes axes) { return axes.x * point.x + axes.y * point.y + axes.z * point.z; }
+		float3 InstanceRotate(float3 point, float3 degrees) { return InstanceRotate(point, PrepareInstanceAxes(degrees)); }
+		float3 InstanceNormal(float3 normal, float3 scale, InstanceAxes axes) {
 			float3 inverseScale = select(abs(scale) > 0.0001, 1.0 / scale, 0.0);
-			float3 result = InstanceRotate(normal * inverseScale, rotation);
+			float3 result = InstanceRotate(normal * inverseScale, axes);
 			float lengthSquared = dot(result, result);
 			return lengthSquared > 0.0 ? result * rsqrt(lengthSquared) : (0.0).xxx;
 		}
+		float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) { return InstanceNormal(normal, scale, PrepareInstanceAxes(rotation)); }
+
 		float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, Texture2D<float4> heightMap, SamplerState heightSampler, Texture2D<float4> maskMap, SamplerState maskSampler) {
 			if (parameters.x != 0.0) position += normal * ((heightMap.SampleLevel(heightSampler, uv, 0.0).r - 0.5) * maskMap.SampleLevel(maskSampler, uv, 0.0).r * parameters.x);
 			return position;
@@ -118,8 +124,9 @@ namespace Sapphire::Graphics::Shaders {
 			normal = normalize(skinnedNormal);
 			#endif
 			#if INSTANCED
-			localPosition = input.instancePosition + InstanceRotate(localPosition * input.instanceScale, input.instanceRotation);
-			normal = InstanceNormal(normal, input.instanceScale, input.instanceRotation);
+			InstanceAxes instanceAxes = PrepareInstanceAxes(input.instanceRotation);
+			localPosition = input.instancePosition + InstanceRotate(localPosition * input.instanceScale, instanceAxes);
+			normal = InstanceNormal(normal, input.instanceScale, instanceAxes);
 			instanceData = input.instanceData;
 			#else
 			instanceData = 0.0;
@@ -199,11 +206,8 @@ namespace Sapphire::Graphics::Shaders {
 			float4 pointLightPositionRange[16]; float4 pointLightColorIntensity[16];
 			float4 pointLightShadowInfo[16]; float4 pointLightShadowBias[16];
 		};
-		float HeightFogProfile(float3 position, FrameUniforms frame, float4 profile) {
-			float3 ray = position - frame.cameraPosition.xyz;
-			float rayLength = length(ray);
+		float HeightFogProfileRay(float verticalDirection, float rayLength, FrameUniforms frame, float4 profile) {
 			float endDistance = min(rayLength, profile.w);
-			float verticalDirection = ray.z / max(rayLength, 0.000001);
 			float startHeight = frame.cameraPosition.z;
 			float endHeight = frame.cameraPosition.z + verticalDirection * endDistance;
 			float falloff = profile.y;
@@ -216,6 +220,12 @@ namespace Sapphire::Graphics::Shaders {
 			float opticalDepth = min(density * endDistance * integral + 4.6 * distanceFourth * distanceFourth, 80.0);
 			return 1.0 - exp2(-opticalDepth * 1.44269504089);
 		}
+		float HeightFogProfile(float3 position, FrameUniforms frame, float4 profile) {
+			float3 ray = position - frame.cameraPosition.xyz;
+			float rayLength = length(ray);
+			return HeightFogProfileRay(ray.z / max(rayLength, 0.000001), rayLength, frame, profile);
+		}
+
 		float HeightFog(float3 position, FrameUniforms frame) {
 			if (frame.fogParameters.z < 0.5) return 0.0;
 			return HeightFogProfile(position, frame, float4(frame.fogHeightParameters.x, frame.fogHeightParameters.y, frame.fogHeightParameters.z, frame.fogParameters.y));
@@ -235,7 +245,7 @@ namespace Sapphire::Graphics::Shaders {
 
 	inline const std::string fogComputeShaderSource = fogCommonShaderSource + R"(
 		struct FogDensityInputUniforms { float4 boundsMinimum; float4 boundsMaximum; float4 parameters; float4 grid; };
-		struct FogComputeUniforms { FrameUniforms frame; uint4 densityInputCount; FogDensityInputUniforms densityInputs[5]; };
+		struct FogComputeUniforms { FrameUniforms frame; uint4 densityInputCount; FogDensityInputUniforms densityInputs[5]; uint4 sliceMasks[64]; float4 sliceDistances[64]; };
 		ConstantBuffer<FogComputeUniforms> uniforms : register(b0, space2);
 		Texture3D<float4> densityMap0 : register(t0, space0);
 		SamplerState densitySampler0 : register(s0, space0);
@@ -258,24 +268,22 @@ namespace Sapphire::Graphics::Shaders {
 			float nearClip = frame.fogViewParameters.z;
 			float farClip = frame.fogViewParameters.w;
 			uint sliceCount = max(uint(frame.fogSliceParameters.x), 1u);
-			float logRange = log(farClip / nearClip);
 			float previousDistance = nearClip;
 			float previousFog[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
 			float transmittance = 1.0;
 			float3 scattering = (0.0).xxx;
-			uint lightCount = min(uint(frame.fogParameters.x), 16u);
 			float3 baseLighting = frame.ambientLight.rgb * frame.ambientLight.a;
 			float directionalIntensity = frame.directionalDirection.w;
 			if (directionalIntensity > 0.0) baseLighting += frame.directionalColor.rgb * directionalIntensity;
 			for (uint slice = 0; slice < sliceCount; ++slice) {
-				float distance = nearClip * exp(logRange * (float(slice) + 0.5) / float(sliceCount));
+				float distance = uniforms.sliceDistances[slice / 4][slice % 4];
 				float3 position = frame.cameraPosition.xyz + ray * distance;
 				float segmentTransmittance = 1.0;
 				for (uint sourceIndex = 0; sourceIndex <= uniforms.densityInputCount.x; ++sourceIndex) {
 					if (sourceIndex == 0 && frame.fogParameters.z < 0.5) continue;
 					FogDensityInputUniforms source = uniforms.densityInputs[sourceIndex];
 					if (source.parameters.x < 0.5) {
-						float fog = HeightFogProfile(position, frame, float4(source.parameters.y, source.parameters.z, source.parameters.w, source.grid.w));
+						float fog = HeightFogProfileRay(ray.z, distance, frame, float4(source.parameters.y, source.parameters.z, source.parameters.w, source.grid.w));
 						float previousTransmittance = 1.0 - previousFog[sourceIndex];
 						segmentTransmittance *= clamp((1.0 - fog) / max(previousTransmittance, 0.000001), 0.0, 1.0);
 						previousFog[sourceIndex] = fog;
@@ -296,7 +304,10 @@ namespace Sapphire::Graphics::Shaders {
 				segmentTransmittance = clamp(segmentTransmittance, 0.0, 1.0);
 				float segmentScattering = transmittance * (1.0 - segmentTransmittance) * frame.fogVolumeParameters.y;
 				float3 lighting = baseLighting;
-				for (uint light = 0; light < lightCount; ++light) {
+				uint mask = uniforms.sliceMasks[slice / 4][slice % 4];
+				while (mask != 0u) {
+					uint light = firstbitlow(mask);
+					mask &= mask - 1u;
 					float4 positionRange = frame.pointLightPositionRange[light];
 					float4 colorIntensity = frame.pointLightColorIntensity[light];
 					if (positionRange.w <= 0.0 || colorIntensity.w <= 0.0) continue;
@@ -381,7 +392,7 @@ namespace Sapphire::Graphics::Shaders {
 			if (ShadowProjection(position, scale, offset, parameters, uv, depth) == 0.0) return 0.0;
 			return ShadowTaps(depth, uv, shadowMap, shadowSampler, parameters);
 		}
-		float PointShadowVisibility(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, uint faceMask, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler) {
+		float2 PointShadowVisibility(float3 direction, float receiverDistance, float range, float bias, float4 shadowInfo, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler) {
 			float faceDepth = max(max(abs(direction.x), abs(direction.y)), abs(direction.z)) * receiverDistance;
 			float nearClip = min(0.1, range * 0.01);
 			float compareDistance = max(faceDepth - bias, nearClip);
@@ -401,22 +412,25 @@ namespace Sapphire::Graphics::Shaders {
 				face = direction.z > 0.0 ? 4u : 5u;
 				uv = float2(direction.z > 0.0 ? direction.x : -direction.x, -direction.y) / magnitude.z;
 			}
-			if ((faceMask & (1u << face)) == 0u) return 1.0;
-			return shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv * 0.5 + 0.5, cubeIndex * 6u + face), compareDepth);
+			uv = uv * 0.5 + 0.5;
+			float staticVisibility = (uint(shadowInfo.z) & (1u << face)) != 0u ? shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv, uint(shadowInfo.x) * 6u + face), compareDepth) : 1.0;
+			float dynamicVisibility = (uint(shadowInfo.w) & (1u << face)) != 0u ? shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv, uint(shadowInfo.y) * 6u + face), compareDepth) : 1.0;
+			return float2(staticVisibility, dynamicVisibility);
 		}
-		float PointShadowAmount(float3 direction, float receiverDistance, float range, float bias, uint cubeIndex, uint faceMask, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler, float texelSize) {
+		float PointShadowAmount(float3 direction, float receiverDistance, float range, float bias, float4 shadowInfo, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler, float texelSize) {
 			if (receiverDistance <= 0.0001 || receiverDistance >= range) return 0.0;
 			float3 normalizedDirection = direction / receiverDistance;
 			float3 axis = abs(normalizedDirection.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
 			float3 tangent = normalize(cross(normalizedDirection, axis));
 			float3 bitangent = cross(normalizedDirection, tangent);
 			float filterSize = texelSize * 2.0;
-			float visibility = 0.0;
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, cubeIndex, faceMask, shadowMap, shadowSampler);
-			return 1.0 - visibility * 0.25;
+			float2 visibility = float2(0.0, 0.0);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
+			float2 averageVisibility = visibility * 0.25;
+			return 1.0 - averageVisibility.x * averageVisibility.y;
 		}
 
 		struct Surface {
@@ -429,8 +443,7 @@ namespace Sapphire::Graphics::Shaders {
 			float nDotV;
 			float viewVisibility;
 		};
-		float3 EvaluateLight(Surface surface, float3 light, bool twoSided) {
-			float nDotL = max(twoSided ? abs(dot(surface.normal, light)) : dot(surface.normal, light), 0.0);
+		float3 EvaluateLight(Surface surface, float3 light, bool twoSided, float nDotL) {
 			if (nDotL <= 0.0) return (0.0).xxx;
 			float3 halfVector = surface.view + light;
 			halfVector *= rsqrt(max(dot(halfVector, halfVector), 0.000001));
@@ -574,8 +587,8 @@ namespace Sapphire::Graphics::Shaders {
 			float metallic = uniforms.baseColor.w;
 			float alphaSquared = roughness * roughness * roughness * roughness;
 			Surface surface = {normal, view, albedo, lerp((0.04).xxx, albedo, metallic), metallic, alphaSquared, nDotV, sqrt(nDotV * nDotV * (1.0 - alphaSquared) + alphaSquared)};
-			float diffuse = max(twoSided ? abs(dot(normal, -frame.directionalDirection.xyz)) : dot(normal, -frame.directionalDirection.xyz), 0.0) * frame.directionalDirection.w;
-			bool directionalShadow = uniforms.lightingParameters.z > 0.5 && diffuse > 0.0;
+			float diffuse = max(twoSided ? abs(dot(normal, -frame.directionalDirection.xyz)) : dot(normal, -frame.directionalDirection.xyz), 0.0);
+			bool directionalShadow = uniforms.lightingParameters.z > 0.5 && diffuse > 0.0 && frame.directionalDirection.w > 0.0;
 			float staticShadow = 0.0;
 			if (directionalShadow) {
 				float2 detailUV;
@@ -586,7 +599,7 @@ namespace Sapphire::Graphics::Shaders {
 			}
 			float dynamicShadow = 0.0;
 			if (directionalShadow) dynamicShadow = ShadowAmount(input.shadowPosition, uniforms.shadowScale[2], uniforms.shadowOffset[2], dynamicMap, dynamicSampler, uniforms.shadowParameters[2]);
-			float3 direct = frame.directionalDirection.w > 0.0 ? EvaluateLight(surface, -frame.directionalDirection.xyz, twoSided) * frame.directionalColor.rgb * frame.directionalDirection.w * (1.0 - staticShadow) * (1.0 - dynamicShadow) : (0.0).xxx;
+			float3 direct = frame.directionalDirection.w > 0.0 ? EvaluateLight(surface, -frame.directionalDirection.xyz, twoSided, diffuse) * frame.directionalColor.rgb * frame.directionalDirection.w * (1.0 - staticShadow) * (1.0 - dynamicShadow) : (0.0).xxx;
 			float3 pointLighting = (0.0).xxx;
 			uint lightMask = uniforms.pointLightMask;
 			while (lightMask != 0u) {
@@ -608,9 +621,9 @@ namespace Sapphire::Graphics::Shaders {
 					float shadowBias = frame.pointLightShadowBias[index].x;
 					bool staticShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.z > 0.5;
 					bool dynamicShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.w > 0.5;
-					float staticPointShadow = staticShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, uint(shadowInfo.x), uint(shadowInfo.z), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
-					float dynamicPointShadow = dynamicShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, uint(shadowInfo.y), uint(shadowInfo.w), pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
-					pointLighting += EvaluateLight(surface, lightDirection, twoSided) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - staticPointShadow) * (1.0 - dynamicPointShadow);
+					float4 activeShadowInfo = float4(shadowInfo.xy, staticShadowValid ? shadowInfo.z : 0.0, dynamicShadowValid ? shadowInfo.w : 0.0);
+					float pointShadow = staticShadowValid || dynamicShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, activeShadowInfo, pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
+					pointLighting += EvaluateLight(surface, lightDirection, twoSided, pointDiffuse) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - pointShadow);
 				}
 			}
 			float3 ambient = frame.ambientLight.a > 0.5 ? frame.ambientLight.rgb : (0.0).xxx;
@@ -721,18 +734,23 @@ namespace Sapphire::Graphics::Shaders {
 
 	inline const std::string waterSpectrumSource = R"(
 		#define SAMPLED_MODIFIER 1
-		float3 OceanSample(Texture2D<float4> atlas, SamplerState linearSampler, float4 data, int plane, float lod) {
-						uint first = uint(floor(data.z)) % 64u;
+		struct OceanCoordinates { float2 first; float2 next; float fraction; };
+		OceanCoordinates PrepareOceanSample(float4 data) {
+			uint first = uint(floor(data.z)) % 64u;
 			uint next = (first + 1u) % 64u;
 			float2 inside = frac(data.xy) * 128.0 + 1.5;
-			float2 a = float2(first % 8u + uint(plane * 8), first / 8u);
-			float2 b = float2(next % 8u + uint(plane * 8), next / 8u);
-			uint width, height;
-			atlas.GetDimensions(width, height);
-			float2 dimensions = float2(width, height);
-			float3 left = atlas.SampleLevel(linearSampler, (130.0 * a + inside) / dimensions, lod).rgb;
-			float3 right = atlas.SampleLevel(linearSampler, (130.0 * b + inside) / dimensions, lod).rgb;
-			return lerp(left, right, frac(data.z)) * 2.0 - 1.0;
+			float2 inverseDimensions = float2(1.0 / 3120.0, 1.0 / 1040.0);
+			OceanCoordinates coordinates;
+			coordinates.first = (130.0 * float2(first % 8u, first / 8u) + inside) * inverseDimensions;
+			coordinates.next = (130.0 * float2(next % 8u, next / 8u) + inside) * inverseDimensions;
+			coordinates.fraction = frac(data.z);
+			return coordinates;
+		}
+		float3 OceanSample(Texture2D<float4> atlas, SamplerState linearSampler, OceanCoordinates coordinates, int plane, float lod) {
+			float2 offset = float2(float(plane) * 8.0 * 130.0 * (1.0 / 3120.0), 0.0);
+			float3 left = atlas.SampleLevel(linearSampler, coordinates.first + offset, lod).rgb;
+			float3 right = atlas.SampleLevel(linearSampler, coordinates.next + offset, lod).rgb;
+			return lerp(left, right, coordinates.fraction) * 2.0 - 1.0;
 		}
 	)";
 
@@ -744,10 +762,13 @@ namespace Sapphire::Graphics::Shaders {
 			float height = length(transpose(model)[2].xyz) * 0.5;
 			data = float4(float2(dot(world, wind), dot(world, across)) / PATCH_METRES,
 				frac(time * sqrt(160.0 / PATCH_METRES) / 16.0) * 64.0, height / PATCH_METRES);
-			position.z += 0.5 * OceanSample(atlas, atlasSampler, data, 0, 0.0).r;
-			float2 horizontal = height * CHOP * (wind * OceanSample(atlas, atlasSampler, data, 1, 0.0).r + across * OceanSample(atlas, atlasSampler, data, 2, 0.0).r);
+			OceanCoordinates coordinates = PrepareOceanSample(data);
+			position.z += 0.5 * OceanSample(atlas, atlasSampler, coordinates, 0, 0.0).r;
+			if (CHOP != 0.0) {
+			float2 horizontal = height * CHOP * (wind * OceanSample(atlas, atlasSampler, coordinates, 1, 0.0).r + across * OceanSample(atlas, atlasSampler, coordinates, 2, 0.0).r);
 			position.x += dot(horizontal, transpose(model)[0].xy) / max(dot(transpose(model)[0].xyz, transpose(model)[0].xyz), 1e-12);
 			position.y += dot(horizontal, transpose(model)[1].xy) / max(dot(transpose(model)[1].xyz, transpose(model)[1].xyz), 1e-12);
+			}
 		}
 	)";
 
@@ -759,9 +780,13 @@ namespace Sapphire::Graphics::Shaders {
 			float footprint = max(length(ddx(data.xy)), length(ddy(data.xy))) * 128.0;
 			float lod = clamp(log2(max(footprint, 1.0)), 0.0, 1.0);
 			float scale = 64.0 * data.w;
-			float2 dz = OceanSample(atlas, atlasSampler, data, 0, lod).gb * scale;
-			float2 dx = OceanSample(atlas, atlasSampler, data, 1, lod).gb * scale * parameters[1].z;
-			float2 dy = OceanSample(atlas, atlasSampler, data, 2, lod).gb * scale * parameters[1].z;
+			OceanCoordinates coordinates = PrepareOceanSample(data);
+			float2 dz = OceanSample(atlas, atlasSampler, coordinates, 0, lod).gb * scale;
+			float2 dx = float2(0.0, 0.0), dy = float2(0.0, 0.0);
+			if (parameters[1].z != 0.0) {
+				dx = OceanSample(atlas, atlasSampler, coordinates, 1, lod).gb * scale * parameters[1].z;
+				dy = OceanSample(atlas, atlasSampler, coordinates, 2, lod).gb * scale * parameters[1].z;
+			}
 			float3 waveNormal = cross(float3(1.0 + dx.x, dy.x, dz.x), float3(dx.y, 1.0 + dy.y, dz.y));
 			float2 wind = parameters[1].xy;
 			float2 xy = wind * waveNormal.x + float2(-wind.y, wind.x) * waveNormal.y;
@@ -785,7 +810,8 @@ namespace Sapphire::Graphics::Shaders {
 			albedo = lerp(albedo, lerp(waterColor, (1.0).xxx, 0.48), foam);
 			roughness = lerp(roughness, 0.65, foam);
 			float grazing = 1.0 - saturate(dot(normal, view));
-			float fresnel = 0.02 + 0.98 * pow(grazing, 5.0);
+			float grazingSquared = grazing * grazing;
+			float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
 			float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
 			float3 daylight = frame.directionalColor.rgb * frame.directionalDirection.w * saturate(-frame.directionalDirection.z);
 			float3 scatter = waterColor * (ambient + daylight) * (0.35 + 0.45 * shallows);

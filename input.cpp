@@ -10,6 +10,10 @@ namespace Sapphire::Input {
 	static std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> gamepadPressed{};
 	static std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> gamepadReleased{};
 	static SDL_Gamepad* gamepad = nullptr;
+	static SDL_JoystickID gamepadID = 0;
+	static const bool* keyboardState = nullptr;
+	static bool heldGamepadButton = false;
+	static bool gamepadButtonEvent = false;
 	static std::array<bool, SDL_GAMEPAD_BUTTON_COUNT> previousGamepadButtons{};
 	static float mouseDeltaX = 0.0f;
 	static float mouseDeltaY = 0.0f;
@@ -20,21 +24,30 @@ namespace Sapphire::Input {
 	static void OpenFirstGamepad() {
 		int count = 0;
 		SDL_JoystickID* gamepads = SDL_GetGamepads(&count);
-		for (int index = 0; index < count && !gamepad; ++index) gamepad = SDL_OpenGamepad(gamepads[index]);
+		for (int index = 0; index < count && !gamepad; ++index) {
+			gamepad = SDL_OpenGamepad(gamepads[index]);
+			if (gamepad) gamepadID = gamepads[index];
+		}
 		SDL_free(gamepads);
 	}
 
 	void Initialize() {
 		previousGamepadButtons.fill(false);
+		heldGamepadButton = false;
+		gamepadButtonEvent = false;
+		keyboardState = SDL_GetKeyboardState(nullptr);
 		OpenFirstGamepad();
 	}
 
 	void Shutdown() {
 		if (gamepad) SDL_CloseGamepad(gamepad);
 		gamepad = nullptr;
+		gamepadID = 0;
+		keyboardState = nullptr;
 	}
 
 	void BeginFrame() {
+		gamepadButtonEvent = false;
 		pressed.fill(false);
 		released.fill(false);
 		gamepadPressed.fill(false);
@@ -55,19 +68,25 @@ namespace Sapphire::Input {
 			mouseDeltaY += event.motion.yrel;
 			break;
 		case SDL_EVENT_GAMEPAD_ADDED:
-			if (!gamepad) gamepad = SDL_OpenGamepad(event.gdevice.which);
+			if (!gamepad) {
+				gamepad = SDL_OpenGamepad(event.gdevice.which);
+				if (gamepad) gamepadID = event.gdevice.which;
+			}
 			break;
 		case SDL_EVENT_GAMEPAD_REMOVED:
-			if (gamepad && SDL_GetGamepadID(gamepad) == event.gdevice.which) {
+			if (gamepad && gamepadID == event.gdevice.which) {
 				SDL_CloseGamepad(gamepad);
 				gamepad = nullptr;
+				gamepadID = 0;
 				OpenFirstGamepad();
 			}
 			break;
 		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
 		case SDL_EVENT_GAMEPAD_BUTTON_UP:
-			if (gamepad && SDL_GetGamepadID(gamepad) == event.gbutton.which && ValidGamepadButton(event.gbutton.button))
+			if (gamepad && gamepadID == event.gbutton.which && ValidGamepadButton(event.gbutton.button)) {
+				gamepadButtonEvent = true;
 				(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? gamepadPressed : gamepadReleased)[event.gbutton.button] = true;
+			}
 			break;
 		default:
 			break;
@@ -75,11 +94,14 @@ namespace Sapphire::Input {
 	}
 
 	void EndEvents() {
+		if (!gamepad && !heldGamepadButton && !gamepadButtonEvent) return;
+		heldGamepadButton = false;
 		for (int button = 0; button < SDL_GAMEPAD_BUTTON_COUNT; ++button) {
 			const bool held = gamepad && SDL_GetGamepadButton(gamepad, static_cast<SDL_GamepadButton>(button));
 			gamepadPressed[button] = !previousGamepadButtons[button] && (gamepadPressed[button] || held);
 			gamepadReleased[button] = !held && (gamepadReleased[button] || previousGamepadButtons[button]);
 			previousGamepadButtons[button] = held;
+			heldGamepadButton = heldGamepadButton || held;
 		}
 	}
 
@@ -91,7 +113,7 @@ namespace Sapphire::Input {
 
 	bool GetKey(SDL_Scancode code) {
 		if (!ValidScancode(code)) return false;
-		return SDL_GetKeyboardState(nullptr)[code];
+		return (keyboardState ? keyboardState : SDL_GetKeyboardState(nullptr))[code];
 	}
 
 	bool GetKey(const char* key) {

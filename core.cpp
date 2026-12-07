@@ -33,11 +33,11 @@ namespace Sapphire {
 	std::filesystem::path ResourceDirectory() {
 		const char* base = SDL_GetBasePath();
 		if (!base) return {};
-#if defined(SDL_PLATFORM_IOS)
-		return std::filesystem::path(base) / "assets";
-#else
-		return std::filesystem::path(base) / ".." / "resources";
-#endif
+		#if defined(SDL_PLATFORM_IOS)
+			return std::filesystem::path(base) / "assets";
+		#else
+			return std::filesystem::path(base) / ".." / "resources";
+		#endif
 	}
 
 	namespace Screen {
@@ -162,10 +162,10 @@ namespace Sapphire {
 		}
 
 		Vector3 ComposeRotation(const Vector3& parent, const Vector3& local, const Vector3* preparedParentAxes = nullptr) {
-			Vector3 parentAxes[3];
+			Vector3 computedParentAxes[3];
 			Vector3 localAxes[3];
-			if (preparedParentAxes) std::copy_n(preparedParentAxes, 3, parentAxes);
-			else GetRotationAxes(parent, parentAxes);
+			if (!preparedParentAxes) GetRotationAxes(parent, computedParentAxes);
+			const Vector3* parentAxes = preparedParentAxes ? preparedParentAxes : computedParentAxes;
 			GetRotationAxes(local, localAxes);
 			Vector3 axes[3];
 			for (int index = 0; index < 3; ++index) axes[index] = Add(Scale(parentAxes[0], localAxes[index].x), Add(Scale(parentAxes[1], localAxes[index].y), Scale(parentAxes[2], localAxes[index].z)));
@@ -173,25 +173,17 @@ namespace Sapphire {
 		}
 
 		Vector3 RelativeRotation(const Vector3& parent, const Vector3& world, const Vector3* preparedParentAxes) {
-			Vector3 parentAxes[3];
+			Vector3 computedParentAxes[3];
 			Vector3 worldAxes[3];
-			if (preparedParentAxes) std::copy_n(preparedParentAxes, 3, parentAxes);
-			else GetRotationAxes(parent, parentAxes);
+			if (!preparedParentAxes) GetRotationAxes(parent, computedParentAxes);
+			const Vector3* parentAxes = preparedParentAxes ? preparedParentAxes : computedParentAxes;
 			GetRotationAxes(world, worldAxes);
 			Vector3 localAxes[3];
 			for (int index = 0; index < 3; ++index) localAxes[index] = {Dot(parentAxes[0], worldAxes[index]), Dot(parentAxes[1], worldAxes[index]), Dot(parentAxes[2], worldAxes[index])};
 			return RotationFromAxes(localAxes);
 		}
 
-		Vector3 RelativeRotation(const Vector3& parent, const Vector3& world) {
-			Vector3 parentAxes[3];
-			Vector3 worldAxes[3];
-			GetRotationAxes(parent, parentAxes);
-			GetRotationAxes(world, worldAxes);
-			Vector3 localAxes[3];
-			for (int index = 0; index < 3; ++index) localAxes[index] = {Dot(parentAxes[0], worldAxes[index]), Dot(parentAxes[1], worldAxes[index]), Dot(parentAxes[2], worldAxes[index])};
-			return RotationFromAxes(localAxes);
-		}
+		Vector3 RelativeRotation(const Vector3& parent, const Vector3& world) { return RelativeRotation(parent, world, nullptr); }
 
 		Matrix4 Identity() {
 			Matrix4 matrix{};
@@ -209,6 +201,18 @@ namespace Sapphire {
 					for (int index = 0; index < 4; ++index) result.values[column * 4 + row] += left.values[index * 4 + row] * right.values[column * 4 + index];
 				}
 			}
+			return result;
+		}
+
+		static Matrix4 MultiplyAffine(const Matrix4& left, const Matrix4& right) {
+			Matrix4 result{};
+			for (int column = 0; column < 4; ++column) {
+				for (int row = 0; row < 3; ++row) {
+					result.values[column * 4 + row] = left.values[row] * right.values[column * 4] + left.values[4 + row] * right.values[column * 4 + 1] + left.values[8 + row] * right.values[column * 4 + 2];
+					if (column == 3) result.values[12 + row] += left.values[12 + row];
+				}
+			}
+			result.values[15] = 1.0f;
 			return result;
 		}
 
@@ -355,6 +359,14 @@ namespace Sapphire {
 		}
 	}
 
+	namespace Math {
+		static std::tuple<int, int, int> TriangleCell(const Vector3& a, const Vector3& b, const Vector3& c, int cellSize) {
+			if (cellSize <= 0) return {};
+			const Vector3 center = Scale(Add(Add(a, b), c), 1.0f / 3.0f);
+			return {static_cast<int>(std::floor(center.x / cellSize)), static_cast<int>(std::floor(center.y / cellSize)), static_cast<int>(std::floor(center.z / cellSize))};
+		}
+	}
+
 	class Component {
 		public:
 			Object* owner = nullptr;
@@ -392,6 +404,8 @@ namespace Sapphire {
 		BonePose animatedPose;
 		bool animated = false;
 	};
+
+	namespace Detail { struct SkeletonAccess; }
 
 	class Skeleton : public Component {
 		public:
@@ -431,6 +445,7 @@ namespace Sapphire {
 
 			void InitializePose() {
 				for (auto& bone : bones) { bone.poseTransform = bone.bindTransform; bone.animated = false; }
+				bindValid = globalValid = paletteValid = false;
 				inverseBindMatrices.clear();
 				poseGlobalMatrices.clear();
 				poseMatrices.clear();
@@ -447,54 +462,113 @@ namespace Sapphire {
 			void SetPoseTransform(std::size_t boneIndex, const Transform& transform) { auto& bone = bones.at(boneIndex); bone.poseTransform = transform; bone.animated = false; MarkPoseDirty(); }
 
 			const std::vector<Math::Matrix4>& PoseMatrices() {
-				if (cachedPoseRevision == poseRevision) return poseMatrices;
-				Validate();
-				auto buildMatrices = [&](bool bindPose, std::vector<Math::Matrix4>& matrices, std::vector<std::uint8_t>& complete, std::vector<std::size_t>& path) {
-					matrices.resize(bones.size());
-					std::fill(complete.begin(), complete.end(), 0);
-					for (std::size_t index = 0; index < bones.size(); ++index) {
-						if (complete[index]) continue;
-						path.clear();
-						std::size_t current = index;
-						while (!complete[current]) {
-							path.push_back(current);
-							const std::int32_t parentIndex = bones[current].parentIndex;
-							if (parentIndex < 0) break;
-							current = static_cast<std::size_t>(parentIndex);
-						}
-						for (auto boneIndex = path.rbegin(); boneIndex != path.rend(); ++boneIndex) {
-							const Bone& bone = bones[*boneIndex];
-							const Transform& transform = bindPose ? bone.bindTransform : bone.poseTransform;
-							const Math::Matrix4 local = !bindPose && bone.animated ? Math::Model(bone.animatedPose) : Math::Model(transform);
-							matrices[*boneIndex] = bone.parentIndex < 0 ? local : Math::Multiply(matrices[bone.parentIndex], local);
-							complete[*boneIndex] = 1;
-						}
-					}
-				};
-				std::vector<std::uint8_t> complete(bones.size());
-				std::vector<std::size_t> path;
-				if (inverseBindMatrices.size() != bones.size()) {
-					std::vector<Math::Matrix4> bindMatrices(bones.size());
-					buildMatrices(true, bindMatrices, complete, path);
-					std::vector<Math::Matrix4> inverseBindMatricesNext(bones.size());
-					for (std::size_t index = 0; index < bones.size(); ++index) inverseBindMatricesNext[index] = InverseAffine(bindMatrices[index]);
-					inverseBindMatrices = std::move(inverseBindMatricesNext);
-				}
-				buildMatrices(false, poseGlobalMatrices, complete, path);
+				PoseGlobalMatrices();
+				InverseBindMatrices();
+				if (paletteValid && paletteGlobalVersion == globalVersion && paletteBindVersion == bindVersion) return poseMatrices;
 				poseMatrices.resize(bones.size());
-				for (std::size_t index = 0; index < bones.size(); ++index) poseMatrices[index] = Math::Multiply(poseGlobalMatrices[index], inverseBindMatrices[index]);
-				cachedPoseRevision = poseRevision;
+				for (std::size_t index = 0; index < bones.size(); ++index) poseMatrices[index] = Math::MultiplyAffine(poseGlobalMatrices[index], inverseBindMatrices[index]);
+				paletteGlobalVersion = globalVersion;
+				paletteBindVersion = bindVersion;
+				paletteValid = true;
 				return poseMatrices;
 			}
 
-			const std::vector<Math::Matrix4>& InverseBindMatrices() { PoseMatrices(); return inverseBindMatrices; }
-			const std::vector<Math::Matrix4>& PoseGlobalMatrices() { PoseMatrices(); return poseGlobalMatrices; }
+			const std::vector<Math::Matrix4>& InverseBindMatrices() {
+				EnsureTopology();
+				bool changed = !bindValid || bindTopologyVersion != topologyVersion || bindSnapshot.size() != bones.size();
+				for (std::size_t index = 0; !changed && index < bones.size(); ++index) changed = !SameTRS(bindSnapshot[index], bones[index].bindTransform);
+				if (!changed) return inverseBindMatrices;
+				for (const auto& bone : bones) ValidateTransform(bone.bindTransform);
+				BuildMatrices(true, bindGlobals);
+				inverseBindNext.resize(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) inverseBindNext[index] = InverseAffine(bindGlobals[index]);
+				bindSnapshot.resize(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) bindSnapshot[index] = bones[index].bindTransform;
+				inverseBindMatrices.swap(inverseBindNext);
+				bindTopologyVersion = topologyVersion;
+				bindValid = true;
+				++bindVersion;
+				return inverseBindMatrices;
+			}
+
+			const std::vector<Math::Matrix4>& PoseGlobalMatrices() {
+				EnsureTopology();
+				if (globalValid && cachedPoseRevision == poseRevision && globalTopologyVersion == topologyVersion) return poseGlobalMatrices;
+				for (const auto& bone : bones) {
+					ValidateTransform(bone.bindTransform);
+					ValidateTransform(bone.poseTransform);
+				}
+				globalValid = false;
+				BuildMatrices(false, poseGlobalMatrices);
+				cachedPoseRevision = poseRevision;
+				globalTopologyVersion = topologyVersion;
+				globalValid = true;
+				++globalVersion;
+				return poseGlobalMatrices;
+			}
 
 		private:
-			std::vector<Math::Matrix4> inverseBindMatrices;
-			std::vector<Math::Matrix4> poseGlobalMatrices;
-			std::vector<Math::Matrix4> poseMatrices;
-			std::uint64_t cachedPoseRevision = 0;
+			friend class Animator;
+			friend struct Detail::SkeletonAccess;
+			std::vector<Math::Matrix4> inverseBindMatrices, inverseBindNext, bindGlobals;
+			std::vector<Math::Matrix4> poseGlobalMatrices, poseMatrices;
+			std::vector<Transform> bindSnapshot;
+			std::vector<std::int32_t> topologySnapshot;
+			std::vector<std::size_t> parentFirst, topologyNext, hierarchyPath;
+			std::vector<std::uint8_t> hierarchyStates;
+			std::uint64_t cachedPoseRevision = 0, topologyVersion = 0, globalTopologyVersion = 0, bindTopologyVersion = 0;
+			std::uint64_t globalVersion = 0, bindVersion = 0, paletteGlobalVersion = 0, paletteBindVersion = 0;
+			bool topologyValid = false, globalValid = false, bindValid = false, paletteValid = false;
+
+			static bool SameVector(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+			static bool SameTRS(const Transform& a, const Transform& b) { return SameVector(a.position, b.position) && SameVector(a.rotation, b.rotation) && SameVector(a.scale, b.scale); }
+			static void ValidateTransform(const Transform& transform) {
+				if (!std::isfinite(transform.position.x) || !std::isfinite(transform.position.y) || !std::isfinite(transform.position.z) || !std::isfinite(transform.rotation.x) || !std::isfinite(transform.rotation.y) || !std::isfinite(transform.rotation.z) || !std::isfinite(transform.scale.x) || !std::isfinite(transform.scale.y) || !std::isfinite(transform.scale.z)) throw std::invalid_argument("Skeleton transform must be finite");
+			}
+
+			void EnsureTopology() {
+				bool changed = !topologyValid || topologySnapshot.size() != bones.size();
+				for (std::size_t index = 0; !changed && index < bones.size(); ++index) changed = topologySnapshot[index] != bones[index].parentIndex;
+				if (!changed) return;
+				if (bones.size() > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max()) + 1) throw std::length_error("Skeleton bone count exceeds supported range");
+				for (std::size_t index = 0; index < bones.size(); ++index) {
+					const auto parent = bones[index].parentIndex;
+					if (parent < -1 || parent >= static_cast<std::int32_t>(bones.size()) || parent == static_cast<std::int32_t>(index)) throw std::out_of_range("Skeleton bone parent index is invalid");
+				}
+				hierarchyStates.assign(bones.size(), 0);
+				topologyNext.clear();
+				topologyNext.reserve(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) {
+					if (hierarchyStates[index] == 2) continue;
+					hierarchyPath.clear();
+					std::int32_t current = static_cast<std::int32_t>(index);
+					while (current >= 0 && hierarchyStates[current] == 0) {
+						hierarchyStates[current] = 1;
+						hierarchyPath.push_back(static_cast<std::size_t>(current));
+						current = bones[current].parentIndex;
+					}
+					if (current >= 0 && hierarchyStates[current] == 1) throw std::invalid_argument("Skeleton hierarchy contains a cycle");
+					for (auto entry = hierarchyPath.rbegin(); entry != hierarchyPath.rend(); ++entry) {
+						hierarchyStates[*entry] = 2;
+						topologyNext.push_back(*entry);
+					}
+				}
+				topologySnapshot.resize(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) topologySnapshot[index] = bones[index].parentIndex;
+				parentFirst.swap(topologyNext);
+				topologyValid = true;
+				++topologyVersion;
+			}
+
+			void BuildMatrices(bool bindPose, std::vector<Math::Matrix4>& matrices) {
+				matrices.resize(bones.size());
+				for (const auto index : parentFirst) {
+					const auto& bone = bones[index];
+					const auto& transform = bindPose ? bone.bindTransform : bone.poseTransform;
+					const auto local = !bindPose && bone.animated ? Math::Model(bone.animatedPose) : Math::Model(transform);
+					matrices[index] = bone.parentIndex < 0 ? local : Math::MultiplyAffine(matrices[bone.parentIndex], local);
+				}
+			}
 
 			static Math::Matrix4 InverseAffine(const Math::Matrix4& matrix) {
 				const float a00 = matrix.values[0], a01 = matrix.values[4], a02 = matrix.values[8];
@@ -521,6 +595,12 @@ namespace Sapphire {
 			}
 	};
 
+	struct Detail::SkeletonAccess {
+		static std::pair<std::uint64_t, std::uint64_t> PaletteVersions(const Skeleton& skeleton) { return {skeleton.paletteGlobalVersion, skeleton.paletteBindVersion}; }
+		static std::uint64_t BindVersion(const Skeleton& skeleton) { return skeleton.bindVersion; }
+		static std::uint64_t GlobalVersion(const Skeleton& skeleton) { return skeleton.globalVersion; }
+	};
+
 	struct SkinInfluence {
 		std::uint16_t boneIndices[4]{};
 		std::uint16_t weights[4]{};
@@ -532,6 +612,9 @@ namespace Sapphire {
 		float uv[2];
 		float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
 	};
+
+	struct MeshData;
+	namespace Detail { void ValidateSkeletonIndices(const MeshData& data, const Skeleton& skeleton); }
 
 	struct MeshData {
 		std::vector<MeshVertex> vertices;
@@ -552,10 +635,36 @@ namespace Sapphire {
 		void ValidateSkeleton(const Skeleton& skeleton) const {
 			if (skinWeights.empty()) return;
 			skeleton.Validate();
-			if (skeleton.bones.empty()) throw std::invalid_argument("Skinned meshes require a skeleton with bones");
-			for (const auto& skin : skinWeights) for (const auto boneIndex : skin.boneIndices) if (boneIndex >= skeleton.bones.size()) throw std::out_of_range("Mesh skin weight references an invalid bone");
+			Detail::ValidateSkeletonIndices(*this, skeleton);
 		}
 	};
+
+	void Detail::ValidateSkeletonIndices(const MeshData& data, const Skeleton& skeleton) {
+		if (data.skinWeights.empty()) return;
+		if (skeleton.bones.empty()) throw std::invalid_argument("Skinned meshes require a skeleton with bones");
+		for (const auto& skin : data.skinWeights) for (const auto boneIndex : skin.boneIndices) if (boneIndex >= skeleton.bones.size()) throw std::out_of_range("Mesh skin weight references an invalid bone");
+	}
+
+	namespace Detail {
+		MeshData RectangularPlane(int columns, int rows, float alpha) {
+			MeshData mesh;
+			const int rowSize = columns + 1;
+			mesh.vertices.reserve(static_cast<std::size_t>(rowSize) * (rows + 1));
+			mesh.indices.reserve(static_cast<std::size_t>(columns) * rows * 6);
+			for (int y = 0; y <= rows; ++y) {
+				const float v = static_cast<float>(y) / rows;
+				for (int x = 0; x <= columns; ++x) {
+					const float u = static_cast<float>(x) / columns;
+					mesh.vertices.push_back({{u - 0.5f, v - 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {u, v}, {1.0f, 1.0f, 1.0f, alpha}});
+				}
+			}
+			for (int y = 0; y < rows; ++y) for (int x = 0; x < columns; ++x) {
+				const std::uint32_t first = y * rowSize + x, next = first + rowSize;
+				mesh.indices.insert(mesh.indices.end(), {first, next + 1, next, first, first + 1, next + 1});
+			}
+			return mesh;
+		}
+	}
 
 	struct Primitive {
 		enum class Shape { Cube, Capsule, Plane, Polygon };
@@ -593,30 +702,12 @@ namespace Sapphire {
 			return mesh;
 		}
 		if (shape != Shape::Plane) throw std::invalid_argument("Only planes support subdivisions");
-		MeshData mesh;
 		subdivisions = std::max(subdivisions, 1);
 		const std::uint64_t rowCount = static_cast<std::uint64_t>(subdivisions) + 1;
 		const std::uint64_t vertexCount = rowCount * rowCount;
 		const std::uint64_t quadCount = static_cast<std::uint64_t>(subdivisions) * subdivisions;
 		if (vertexCount > std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) || quadCount > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) / 6) throw std::length_error("Plane exceeds GPU buffer size");
-		const int rowSize = static_cast<int>(rowCount);
-		mesh.vertices.reserve(static_cast<std::size_t>(vertexCount));
-		mesh.indices.reserve(static_cast<std::size_t>(quadCount * 6));
-		for (int y = 0; y <= subdivisions; ++y) {
-			for (int x = 0; x <= subdivisions; ++x) {
-				const float u = static_cast<float>(x) / subdivisions;
-				const float v = static_cast<float>(y) / subdivisions;
-				mesh.vertices.push_back({{u - 0.5f, v - 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {u, v}});
-			}
-		}
-		for (int y = 0; y < subdivisions; ++y) {
-			for (int x = 0; x < subdivisions; ++x) {
-				const std::uint32_t first = y * rowSize + x;
-				const std::uint32_t nextRow = first + rowSize;
-				mesh.indices.insert(mesh.indices.end(), {first, nextRow + 1, nextRow, first, first + 1, nextRow + 1});
-			}
-		}
-		return mesh;
+		return Detail::RectangularPlane(subdivisions, subdivisions, 1.0f);
 	}
 
 	inline MeshData Primitive::Mesh(Vector3 size) const {
@@ -676,11 +767,12 @@ namespace Sapphire {
 			const float sineAngle = std::sin(angle);
 			const float ringRadius = radius * cosineAngle;
 			const float z = centerZ + radius * sineAngle;
+			const float v = size.z > 0.0f ? z / size.z + 0.5f : 0.5f;
 			for (int side = 0; side <= sides; ++side) {
 				const float u = static_cast<float>(side) / sides;
 				const float cosine = azimuths[side][0];
 				const float sine = azimuths[side][1];
-				mesh.vertices.push_back({{ringRadius * cosine, ringRadius * sine, z}, {cosineAngle * cosine, cosineAngle * sine, sineAngle}, {u, size.z > 0.0f ? z / size.z + 0.5f : 0.5f}});
+				mesh.vertices.push_back({{ringRadius * cosine, ringRadius * sine, z}, {cosineAngle * cosine, cosineAngle * sine, sineAngle}, {u, v}});
 			}
 		};
 		for (int ring = 0; ring <= hemisphereRings; ++ring) addRing(-pi * 0.5f + static_cast<float>(ring) / hemisphereRings * pi * 0.5f, -halfStraight);
@@ -850,10 +942,15 @@ namespace Sapphire {
 					transform.localScale = transform.scale;
 					return;
 				}
-				Vector3 axes[3];
-				Math::GetAxes(parent->transform, axes);
+				const auto& axes = parent->RotationAxes();
 				transform.position = Math::Add(parent->transform.position, Math::Add(Math::Scale(axes[0], transform.localPosition.x * parent->transform.scale.x), Math::Add(Math::Scale(axes[1], transform.localPosition.y * parent->transform.scale.y), Math::Scale(axes[2], transform.localPosition.z * parent->transform.scale.z))));
-				transform.rotation = Math::ComposeRotation(parent->transform.rotation, transform.localRotation, axes);
+				if (!composedRotationValid || !SameRotation(composedParentRotation, parent->transform.rotation) || !SameRotation(composedLocalRotation, transform.localRotation)) {
+					composedRotation = Math::ComposeRotation(parent->transform.rotation, transform.localRotation, axes);
+					composedParentRotation = parent->transform.rotation;
+					composedLocalRotation = transform.localRotation;
+					composedRotationValid = true;
+				}
+				transform.rotation = composedRotation;
 				transform.scale = {parent->transform.scale.x * transform.localScale.x, parent->transform.scale.y * transform.localScale.y, parent->transform.scale.z * transform.localScale.z};
 			}
 
@@ -878,20 +975,18 @@ namespace Sapphire {
 					return;
 				}
 				parent->UpdateWorldTransform();
-				Vector3 axes[3];
-				Math::GetAxes(parent->transform, axes);
+				const auto& axes = parent->RotationAxes();
 				transform.localPosition = LocalPosition(position, parent->transform, axes);
 				UpdateDescendantWorldTransforms();
 			}
 
 			void SetWorldRotation(const Vector3& rotation) {
 				transform.rotation = rotation;
-				Vector3 axes[3];
 				if (parent) {
 					parent->UpdateWorldTransform();
-					Math::GetAxes(parent->transform, axes);
+					transform.localRotation = Math::RelativeRotation(parent->transform.rotation, rotation, parent->RotationAxes());
 				}
-				transform.localRotation = parent ? Math::RelativeRotation(parent->transform.rotation, rotation, axes) : rotation;
+				else transform.localRotation = rotation;
 				UpdateDescendantWorldTransforms();
 			}
 
@@ -908,25 +1003,25 @@ namespace Sapphire {
 				const Vector3 worldPosition = transform.position;
 				const Vector3 worldRotation = transform.rotation;
 				const Vector3 worldScale = transform.scale;
+				if (nextParent) nextParent->children.push_back(this);
 				if (parent) {
 					auto& siblings = parent->children;
 					siblings.erase(std::remove(siblings.begin(), siblings.end(), this), siblings.end());
 				}
 				parent = nextParent;
-				if (parent) parent->children.push_back(this);
 				if (worldPositionStays) {
 					transform.position = worldPosition;
 					transform.rotation = worldRotation;
 					transform.scale = worldScale;
 					if (parent) {
 						parent->UpdateWorldTransform();
-						Vector3 axes[3];
-						Math::GetAxes(parent->transform, axes);
+						const auto& axes = parent->RotationAxes();
 						transform.localPosition = LocalPosition(worldPosition, parent->transform, axes);
 						transform.localRotation = Math::RelativeRotation(parent->transform.rotation, worldRotation, axes);
 						transform.localScale = RelativeScale(worldScale, parent->transform.scale);
 					}
 					else {
+						transform.localPosition = worldPosition;
 						transform.localRotation = worldRotation;
 						transform.localScale = worldScale;
 					}
@@ -976,6 +1071,21 @@ namespace Sapphire {
 			}
 		
 		private:
+			friend class WorldPartitioner;
+			std::uint64_t partitionVisit = 0;
+			bool rotationAxesValid = false, composedRotationValid = false;
+			Vector3 axesRotation, cachedRotationAxes[3];
+			Vector3 composedParentRotation, composedLocalRotation, composedRotation;
+			static bool SameRotation(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+			const Vector3 (&RotationAxes())[3] {
+				if (!rotationAxesValid || !SameRotation(axesRotation, transform.rotation)) {
+					Math::GetRotationAxes(transform.rotation, cachedRotationAxes);
+					axesRotation = transform.rotation;
+					rotationAxesValid = true;
+				}
+				return cachedRotationAxes;
+			}
+
 			static Vector3 LocalPosition(const Vector3& position, const Transform& parentTransform, const Vector3 (&axes)[3]) {
 				const Vector3 offset = Math::Subtract(position, parentTransform.position);
 				return {std::abs(parentTransform.scale.x) > 0.0001f ? Math::Dot(offset, axes[0]) / parentTransform.scale.x : 0.0f, std::abs(parentTransform.scale.y) > 0.0001f ? Math::Dot(offset, axes[1]) / parentTransform.scale.y : 0.0f, std::abs(parentTransform.scale.z) > 0.0001f ? Math::Dot(offset, axes[2]) / parentTransform.scale.z : 0.0f};
@@ -1018,6 +1128,8 @@ namespace Sapphire {
 			std::vector<float> mono;
 			std::size_t position = 0;
 			float left = 0.0f, right = 0.0f;
+			float appliedSpeed = 0.0f;
+			bool speedApplied = false;
 			bool positional = true, looping = false, finished = false;
 			std::string path;
 			~Playback() { if (stream) SDL_DestroyAudioStream(stream); }
@@ -1025,24 +1137,41 @@ namespace Sapphire {
 		std::unique_ptr<Playback> playback;
 		static void SDLCALL Supply(void* userdata, SDL_AudioStream* stream, int additional, int) {
 			auto& sound = *static_cast<Playback*>(userdata);
-			std::array<float, 2048> buffer{};
-			int frames = (additional + 7) / 8;
+			std::array<float, 2048> buffer;
+			int frames = additional > 0 ? additional / 8 + (additional % 8 != 0) : 0;
 			while (frames > 0 && !sound.finished) {
 				int count = 0;
-				while (count < std::min(frames, 1024)) {
+				const int limit = std::min(frames, 1024);
+				while (count < limit) {
 					if (sound.position >= sound.mono.size()) {
 						if (!sound.looping) { sound.finished = true; break; }
 						sound.position = 0;
 					}
-					const std::size_t i = sound.position++;
-					buffer[count * 2] = (sound.positional ? sound.mono[i] : sound.stereo[i * 2]) * sound.left;
-					buffer[count * 2 + 1] = (sound.positional ? sound.mono[i] : sound.stereo[i * 2 + 1]) * sound.right;
-					++count;
+					const std::size_t run = std::min<std::size_t>(limit - count, sound.mono.size() - sound.position);
+					if (sound.positional) {
+						for (std::size_t index = 0; index < run; ++index) {
+							const float sample = sound.mono[sound.position + index];
+							buffer[(count + index) * 2] = sample * sound.left;
+							buffer[(count + index) * 2 + 1] = sample * sound.right;
+						}
+					}
+					else {
+						for (std::size_t index = 0; index < run; ++index) {
+							buffer[(count + index) * 2] = sound.stereo[(sound.position + index) * 2] * sound.left;
+							buffer[(count + index) * 2 + 1] = sound.stereo[(sound.position + index) * 2 + 1] * sound.right;
+						}
+					}
+					sound.position += run;
+					count += static_cast<int>(run);
 				}
 				if (!count || !SDL_PutAudioStreamData(stream, buffer.data(), count * 2 * sizeof(float))) break;
 				frames -= count;
 			}
 		}
+		struct Gains { float left, right; bool positional; };
+		Gains CalculateGains(const Object* listener) const;
+		float SanitizedSpeed() const { return std::isfinite(speed) ? std::clamp(speed, 0.01f, 100.0f) : 1.0f; }
+
 		bool Start(const std::string& path, bool loop);
 	public:
 		float range = 10.0f;
@@ -1072,6 +1201,8 @@ namespace Sapphire {
 		private:
 			std::unordered_map<std::string, AnimationClip> clips;
 			std::string currentPath;
+			AnimationClip* currentClip = nullptr;
+			AnimationClip* layerClip = nullptr;
 			std::string defaultPath;
 			bool looping = false;
 			double time = 0.0;
@@ -1093,9 +1224,20 @@ namespace Sapphire {
 			std::vector<float> layerMask;
 			std::vector<float> maskFrom;
 			std::vector<float> maskTarget;
+			std::vector<int> maskExcludedIndices, resolvedExcluded;
+			std::vector<std::uint8_t> maskIncluded, maskBlocked;
+			Skeleton* maskSkeleton = nullptr;
+			std::uint64_t maskTopologyVersion = 0;
+			int maskRootIndex = -1;
 			AnimationClip* Load(const std::string& path);
 			bool Start(const std::string& path, bool loop, float duration);
 			void UpdateBase(float deltaTime);
+			static BonePose SamplePose(const AnimationClip& clip, std::size_t first, std::size_t second, std::size_t index, float fraction) {
+				if (first != second) return Math::InterpolatePose(clip.samples[first + index], clip.samples[second + index], fraction);
+				BonePose pose = clip.samples[first + index];
+				pose.rotation = Math::NormalizeQuaternion(pose.rotation);
+				return pose;
+			}
 	};
 
 	class TwoBoneIK : public Component {
@@ -1105,15 +1247,14 @@ namespace Sapphire {
 		}
 		static Vector4 Inverse(Vector4 q) { return {-q.x, -q.y, -q.z, q.w}; }
 		static Vector4 WorldRotation(const Skeleton& skeleton, int index, const Object& object) {
-			Vector4 rotation = Math::Quaternion(object.transform.rotation);
-			std::vector<int> chain;
-			for (int i = index; i >= 0; i = skeleton.bones[i].parentIndex) chain.push_back(i);
-			for (auto i = chain.rbegin(); i != chain.rend(); ++i) {
-				const auto& bone = skeleton.bones[*i];
-				rotation = Multiply(rotation, bone.animated ? bone.animatedPose.rotation : Math::Quaternion(bone.poseTransform.rotation));
+			Vector4 rotation{0, 0, 0, 1};
+			for (int current = index; current >= 0; current = skeleton.bones[current].parentIndex) {
+				const auto& bone = skeleton.bones[current];
+				rotation = Multiply(bone.animated ? bone.animatedPose.rotation : Math::Quaternion(bone.poseTransform.rotation), rotation);
 			}
-			return Math::NormalizeQuaternion(rotation);
+			return Math::NormalizeQuaternion(Multiply(Math::Quaternion(object.transform.rotation), rotation));
 		}
+
 		static Vector4 Between(Vector3 from, Vector3 to) {
 			from = Math::Normalize(from); to = Math::Normalize(to);
 			const float dot = std::clamp(Math::Dot(from, to), -1.0f, 1.0f);
@@ -1165,7 +1306,7 @@ namespace Sapphire {
 	bool Skeleton::BoneWorldRotation(const std::string& name, Vector3& rotation) {
 		const int index = FindBone(name);
 		if (index < 0 || !owner) return false;
-		const auto matrix = Math::Multiply(Math::Model(owner->transform), PoseGlobalMatrices()[index]);
+		const auto matrix = Math::MultiplyAffine(Math::Model(owner->transform), PoseGlobalMatrices()[index]);
 		Vector3 axes[3];
 		for (int i = 0; i < 3; ++i) axes[i] = Math::Normalize({matrix.values[i*4], matrix.values[i*4+1], matrix.values[i*4+2]});
 		rotation = Math::RotationFromAxes(axes);
@@ -1182,8 +1323,14 @@ namespace Sapphire {
 		const float rotateWeight = std::isfinite(rotationWeight) ? std::clamp(rotationWeight, 0.0f, 1.0f) : 0.0f;
 		if (weight <= 0.0f && rotateWeight <= 0.0f) return;
 		if (weight > 0.0f && std::isfinite(targetPosition.x) && std::isfinite(targetPosition.y) && std::isfinite(targetPosition.z)) {
-			Vector3 a, b, c;
-			skeleton->BoneWorldPosition(rootName, a); skeleton->BoneWorldPosition(middleName, b); skeleton->BoneWorldPosition(tipName, c);
+			const auto model = Math::Model(owner->transform);
+			auto position = [&](const std::vector<Math::Matrix4>& globals, int index) {
+				const auto& matrix = globals[index];
+				return Math::TransformPoint(model, {matrix.values[12], matrix.values[13], matrix.values[14]});
+			};
+			const auto& initialGlobals = skeleton->PoseGlobalMatrices();
+			const Vector3 a = position(initialGlobals, root);
+			Vector3 b = position(initialGlobals, middle), c = position(initialGlobals, tip);
 			const float upper = std::sqrt(Math::Dot(Math::Subtract(b,a), Math::Subtract(b,a)));
 			const float lower = std::sqrt(Math::Dot(Math::Subtract(c,b), Math::Subtract(c,b)));
 			const Vector3 blendedTarget = Math::Add(c, Math::Scale(Math::Subtract(targetPosition, c), weight));
@@ -1206,7 +1353,8 @@ namespace Sapphire {
 				const Vector3 desiredMiddle = Math::Add(a, Math::Add(Math::Scale(direction,along), Math::Scale(bend,side)));
 				const Vector3 reachableTarget = Math::Add(a, Math::Scale(direction, reach));
 				RotateBone(*skeleton, root, *owner, Between(Math::Subtract(b,a), Math::Subtract(desiredMiddle,a)), 1.0f);
-				skeleton->BoneWorldPosition(middleName,b); skeleton->BoneWorldPosition(tipName,c);
+				const auto& updatedGlobals = skeleton->PoseGlobalMatrices();
+				b = position(updatedGlobals, middle); c = position(updatedGlobals, tip);
 				RotateBone(*skeleton, middle, *owner, Between(Math::Subtract(c,b), Math::Subtract(reachableTarget,b)), 1.0f);
 			}
 		}
@@ -1217,9 +1365,7 @@ namespace Sapphire {
 	}
 
 	void Object::PrepareIK() {
-		bool hasIK = false;
-		for (const auto& component : components) if (dynamic_cast<TwoBoneIK*>(component.get())) { hasIK = true; break; }
-		if (!hasIK) return;
+		if (!GetComponent<TwoBoneIK>()) return;
 		auto* skeleton = GetComponent<Skeleton>();
 		if (!skeleton) return;
 		if (ikPoseRevision && ikPoseRevision == skeleton->poseRevision && ikBasePoses.size() == skeleton->bones.size()) {
@@ -1239,6 +1385,7 @@ namespace Sapphire {
 	}
 
 	void Object::SolveIK() {
+		if (!GetComponent<TwoBoneIK>()) return;
 		for (auto& component : components) if (auto* ik = dynamic_cast<TwoBoneIK*>(component.get())) ik->Solve();
 		if (auto* skeleton = GetComponent<Skeleton>(); skeleton && !ikBasePoses.empty()) ikPoseRevision = skeleton->poseRevision;
 	}
@@ -1266,8 +1413,12 @@ namespace Sapphire {
 
 	class WorldPartitioner {
 		using CellKey = std::tuple<int, int, int>;
-		std::map<CellKey, std::vector<Object*>> cells;
-		std::map<CellKey, Math::Bounds> cellBounds;
+		struct Cell { Math::Bounds bounds = Math::EmptyBounds(); std::vector<Object*> members; };
+		std::map<CellKey, Cell> cells;
+		std::vector<Vector3> sourcePositions;
+		std::vector<std::uint8_t> sourcePositionReady;
+		inline static std::uint64_t nextVisit = 0;
+		inline static bool useVisitSet = false;
 		std::vector<Object*> alwaysResidentObjects;
 		struct DynamicObject { Object* object; bool resident = false; };
 		std::vector<DynamicObject> dynamicObjects;
@@ -1293,6 +1444,8 @@ namespace Sapphire {
 			bool castShadows;
 			Vector3 padding;
 			bool animated;
+			std::size_t firstCell = 0, cellCount = 0;
+			bool materialDirty = false;
 		};
 		std::vector<SourceSnapshot> sources;
 		int partitionSize = 0;
@@ -1310,17 +1463,12 @@ namespace Sapphire {
 			return {static_cast<int>(std::floor(position.x / size)), static_cast<int>(std::floor(position.y / size)), static_cast<int>(std::floor(position.z / size))};
 		}
 
-		static void IncludeBounds(std::map<CellKey, Math::Bounds>& boundsByCell, const CellKey& key, const Vector3& point) {
-			auto [entry, inserted] = boundsByCell.try_emplace(key, Math::Bounds{point, point});
-			if (inserted) return;
-			Math::Include(entry->second, point);
-		}
+		void IncludeBounds(const CellKey& key, const Vector3& point) { Math::Include(cells[key].bounds, point); }
 
 		void Rebuild(const std::vector<std::unique_ptr<Object>>& objects, int size) {
 			const auto previousResidentCells = residentCells;
 			const bool hadSelection = hasCellSelection;
 			cells.clear();
-			cellBounds.clear();
 			alwaysResidentObjects.clear();
 			dynamicObjects.clear();
 			residentObjects.clear();
@@ -1336,7 +1484,7 @@ namespace Sapphire {
 				if (!object->initializedForApp) continue;
 				object->worldPartitionedMesh = false;
 				Mesh* mesh = object->GetComponent<Mesh>();
-				SourceSnapshot snapshot{object.get(), object->transform, mesh, {}, mesh ? mesh->material : Material{}, mesh ? mesh->materials : std::vector<Material>{}, mesh ? mesh->sections : std::vector<MeshSection>{}, object->renderStatic, object->spatiallyLoaded, mesh && mesh->instanced, mesh && mesh->cullBackfaces, mesh && mesh->castShadows, mesh ? mesh->vertexBoundsPadding : Vector3{}, mesh && mesh->vertexAnimated};
+				SourceSnapshot snapshot{object.get(), object->transform, mesh, {}, Material{}, {}, mesh ? mesh->sections : std::vector<MeshSection>{}, object->renderStatic, object->spatiallyLoaded, mesh && mesh->instanced, mesh && mesh->cullBackfaces, mesh && mesh->castShadows, mesh ? mesh->vertexBoundsPadding : Vector3{}, mesh && mesh->vertexAnimated};
 				if (mesh) {
 					mesh->Validate();
 					if (mesh->IsSkinned()) {
@@ -1357,8 +1505,8 @@ namespace Sapphire {
 				}
 				if (!mesh || mesh->instanced || mesh->IsSkinned() || mesh->data.indices.size() < 3 || mesh->data.vertices.empty()) {
 					const CellKey key = Key(object->transform.position, size);
-					cells[key].push_back(object.get());
-					IncludeBounds(cellBounds, key, object->transform.position);
+					cells[key].members.push_back(object.get());
+					IncludeBounds(key, object->transform.position);
 					continue;
 				}
 				using VertexMap = std::unordered_map<std::uint32_t, std::uint32_t>;
@@ -1370,29 +1518,37 @@ namespace Sapphire {
 				};
 				std::map<CellKey, CellMesh> cellMeshes;
 				const Math::Matrix4 model = Math::Model(object->transform);
-				const std::size_t sectionCount = mesh->sections.empty() ? 1 : mesh->sections.size();
+				sourcePositions.resize(mesh->data.vertices.size());
+				sourcePositionReady.assign(mesh->data.vertices.size(), 0);
+				auto position = [&](std::uint32_t index) -> const Vector3& {
+					if (!sourcePositionReady[index]) {
+						sourcePositions[index] = Math::TransformPoint(model, mesh->data.vertices[index].position);
+						sourcePositionReady[index] = 1;
+					}
+					return sourcePositions[index];
+				};
+				const std::size_t sectionCount = mesh->SectionCount();
 				for (std::size_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
-					const MeshSection section = mesh->sections.empty() ? MeshSection{0, static_cast<std::uint32_t>(mesh->data.indices.size()), 0} : mesh->GetSection(sectionIndex);
+					const MeshSection section = mesh->GetSection(sectionIndex);
 					for (std::size_t index = section.firstIndex; index + 2 < static_cast<std::size_t>(section.firstIndex) + section.indexCount; index += 3) {
 					const std::uint32_t sourceIndices[3] = {mesh->data.indices[index], mesh->data.indices[index + 1], mesh->data.indices[index + 2]};
-					const Vector3 a = Math::TransformPoint(model, mesh->data.vertices[sourceIndices[0]].position);
-					const Vector3 b = Math::TransformPoint(model, mesh->data.vertices[sourceIndices[1]].position);
-					const Vector3 c = Math::TransformPoint(model, mesh->data.vertices[sourceIndices[2]].position);
-					const CellKey key = Key(Math::Scale(Math::Add(Math::Add(a, b), c), 1.0f / 3.0f), size);
+					const Vector3& a = position(sourceIndices[0]);
+					const Vector3& b = position(sourceIndices[1]);
+					const Vector3& c = position(sourceIndices[2]);
+					const CellKey key = Math::TriangleCell(a, b, c, size);
 					auto [cellEntry, insertedCell] = cellMeshes.try_emplace(key);
 					CellMesh& cell = cellEntry->second;
-					if (insertedCell) cell.bounds = {a, a};
-					else Math::Include(cell.bounds, a);
-					Math::Include(cell.bounds, b);
-					Math::Include(cell.bounds, c);
-					MeshData& cellMesh = cell.data;
+										MeshData& cellMesh = cell.data;
 					const std::uint32_t materialIndex = section.materialIndex;
 					auto& sections = cell.sections;
 					if (sections.empty() || sections.back().materialIndex != materialIndex) sections.push_back({static_cast<std::uint32_t>(cellMesh.indices.size()), 0, materialIndex});
 					VertexMap& vertices = cell.vertices;
 					for (const auto sourceIndex : sourceIndices) {
 						auto [entry, inserted] = vertices.try_emplace(sourceIndex, static_cast<std::uint32_t>(cellMesh.vertices.size()));
-						if (inserted) cellMesh.vertices.push_back(mesh->data.vertices[sourceIndex]);
+						if (inserted) {
+							cellMesh.vertices.push_back(mesh->data.vertices[sourceIndex]);
+							Math::Include(cell.bounds, position(sourceIndex));
+						}
 						cellMesh.indices.push_back(entry->second);
 					}
 					sections.back().indexCount += 3;
@@ -1400,11 +1556,16 @@ namespace Sapphire {
 				}
 				if (cellMeshes.empty()) {
 					const CellKey key = Key(object->transform.position, size);
-					cells[key].push_back(object.get());
-					IncludeBounds(cellBounds, key, object->transform.position);
+					cells[key].members.push_back(object.get());
+					IncludeBounds(key, object->transform.position);
 					continue;
 				}
 				object->worldPartitionedMesh = true;
+				auto& splitSource = sources.back();
+				splitSource.firstCell = cellsData.size();
+				splitSource.cellCount = cellMeshes.size();
+				splitSource.material = mesh->material;
+				splitSource.materials = mesh->materials;
 				for (auto& [key, cellData] : cellMeshes) {
 					auto cellObject = std::make_unique<Object>(object->name);
 					cellObject->scene = object->scene;
@@ -1421,11 +1582,11 @@ namespace Sapphire {
 					cellMesh.castShadows = mesh->castShadows;
 					cellMesh.vertexBoundsPadding = mesh->vertexBoundsPadding;
 					cellMesh.vertexAnimated = mesh->vertexAnimated;
-					cells[key].push_back(object.get());
-					cells[key].push_back(cellObject.get());
+					cells[key].members.push_back(object.get());
+					cells[key].members.push_back(cellObject.get());
 					const Math::Bounds cellMeshBoundsValue = cellData.bounds;
-					IncludeBounds(cellBounds, key, cellMeshBoundsValue.minimum);
-					IncludeBounds(cellBounds, key, cellMeshBoundsValue.maximum);
+					IncludeBounds(key, cellMeshBoundsValue.minimum);
+					IncludeBounds(key, cellMeshBoundsValue.maximum);
 					cellsData.push_back(std::move(cellObject));
 				}
 			}
@@ -1444,7 +1605,6 @@ namespace Sapphire {
 		void Update(const std::vector<std::unique_ptr<Object>>& objects, const Camera* camera, int size, float range) {
 			if (!camera || !camera->owner || size <= 0) {
 				cells.clear();
-				cellBounds.clear();
 				alwaysResidentObjects.clear();
 				dynamicObjects.clear();
 				residentObjects.clear();
@@ -1469,11 +1629,11 @@ namespace Sapphire {
 				return;
 			}
 			Vector3 sourcePosition = camera->owner->transform.position;
-			const Vector3 forward = camera->owner->transform.Forward();
+			Vector3 forward{};
 			const CellKey nextSource = Key(sourcePosition, size);
 			std::size_t sourceIndex = 0;
-			bool materialChanged = false;
-			for (const auto& object : objects) {
+			const bool needsRebuild = !initialized || dirty || partitionSize != size;
+			if (!needsRebuild) for (const auto& object : objects) {
 				if (!object->initializedForApp) continue;
 				if (sourceIndex >= sources.size() || sources[sourceIndex].object != object.get()) { dirty = true; break; }
 				auto& source = sources[sourceIndex++];
@@ -1486,30 +1646,35 @@ namespace Sapphire {
 					bool sectionsChanged = source.sections.size() != mesh->sections.size();
 					for (std::size_t index = 0; !sectionsChanged && index < source.sections.size(); ++index) sectionsChanged = std::tie(source.sections[index].firstIndex, source.sections[index].indexCount, source.sections[index].materialIndex) != std::tie(mesh->sections[index].firstIndex, mesh->sections[index].indexCount, mesh->sections[index].materialIndex);
 					if (sectionsChanged) { dirty = true; break; }
+					if (!source.cellCount) continue;
 					bool materialsChanged = source.material.Key() != mesh->material.Key() || source.materials.size() != mesh->materials.size();
 					for (std::size_t index = 0; !materialsChanged && index < source.materials.size(); ++index) materialsChanged = source.materials[index].Key() != mesh->materials[index].Key();
-					if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.castShadows != mesh->castShadows || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) materialChanged = true;
+					if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.castShadows != mesh->castShadows || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
 				}
 			}
-			if (sourceIndex != sources.size()) dirty = true;
-			if (materialChanged && !dirty) {
-				for (auto& cell : cellsData) {
-					Mesh* sourceMesh = cell->worldPartitionSourceObject->GetComponent<Mesh>();
-					Mesh* cellMesh = cell->GetComponent<Mesh>();
-					cellMesh->material = sourceMesh->material;
-					cellMesh->materials = sourceMesh->materials;
-					cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
-					cellMesh->castShadows = sourceMesh->castShadows;
-					cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
-					cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
+			if (!needsRebuild && sourceIndex != sources.size()) dirty = true;
+			if (!needsRebuild && !dirty) {
+				for (auto& source : sources) if (source.materialDirty) {
+					Mesh* sourceMesh = source.mesh;
+					for (std::size_t index = source.firstCell; index < source.firstCell + source.cellCount; ++index) {
+						Mesh* cellMesh = cellsData[index]->GetComponent<Mesh>();
+						cellMesh->material = sourceMesh->material;
+						cellMesh->materials = sourceMesh->materials;
+						cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
+						cellMesh->castShadows = sourceMesh->castShadows;
+						cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
+						cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
+					}
+					source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.castShadows = sourceMesh->castShadows; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
+					source.materialDirty = false;
 				}
-				for (auto& source : sources) if (source.mesh) { source.material = source.mesh->material; source.materials = source.mesh->materials; source.cullBackfaces = source.mesh->cullBackfaces; source.castShadows = source.mesh->castShadows; source.padding = source.mesh->vertexBoundsPadding; source.animated = source.mesh->vertexAnimated; }
 			}
 			if (!initialized || dirty || partitionSize != size) Rebuild(objects, size);
 			const float loadRange = std::max(range, 0.0f);
 			const float unloadRange = loadRange + size;
 			const float loadRangeSquared = loadRange * loadRange;
 			const float unloadRangeSquared = unloadRange * unloadRange;
+			if (!pendingCellLoads.empty() || !hasCellSelection || sourceCell != nextSource || loadingRange != range) forward = camera->owner->transform.Forward();
 			const bool directionChanged = !pendingCellLoads.empty() && Math::Dot(sourceForward, forward) < 0.9659258f;
 			const bool refreshCells = !hasCellSelection || sourceCell != nextSource || loadingRange != range || directionChanged;
 			if (refreshCells) {
@@ -1524,15 +1689,14 @@ namespace Sapphire {
 					if (delta) *delta = difference;
 					return Math::Dot(difference, difference);
 				};
-				for (const auto& [key, members] : cells) {
-					if (!residentCellKeys.count(key)) continue;
-					const float distanceSquared = distanceSquaredToBounds(cellBounds.at(key), nullptr);
-					if (key != nextSource && distanceSquared > loadRangeSquared && distanceSquared > unloadRangeSquared) pendingCellUnloads.push_back(key);
-				}
-				for (const auto& [key, members] : cells) {
-					const auto& bounds = cellBounds.at(key);
+				std::vector<std::pair<float, CellKey>> unloads;
+				for (const auto& [key, cell] : cells) {
 					Vector3 difference;
-					const float distanceSquared = distanceSquaredToBounds(bounds, key == nextSource ? nullptr : &difference);
+					const float distanceSquared = distanceSquaredToBounds(cell.bounds, &difference);
+					if (residentCellKeys.count(key)) {
+						if (key != nextSource && distanceSquared > loadRangeSquared && distanceSquared > unloadRangeSquared) unloads.emplace_back(distanceSquared, key);
+						continue;
+					}
 					if (key == nextSource || distanceSquared <= loadRangeSquared) {
 						int priority = -1;
 						if (key != nextSource) {
@@ -1552,11 +1716,8 @@ namespace Sapphire {
 					const CellKey& key = std::get<2>(entry);
 					if (!residentCellKeys.count(key)) pendingCellLoads.push_back(key);
 				}
-				std::sort(pendingCellUnloads.begin(), pendingCellUnloads.end(), [&](const CellKey& left, const CellKey& right) {
-					const float leftDistance = distanceSquaredToBounds(cellBounds.at(left), nullptr);
-					const float rightDistance = distanceSquaredToBounds(cellBounds.at(right), nullptr);
-					return leftDistance > rightDistance;
-				});
+				std::sort(unloads.begin(), unloads.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+				for (const auto& entry : unloads) pendingCellUnloads.push_back(entry.second);
 				if (!initialCellLoadComplete) {
 					if (cells.count(nextSource) && residentCellKeys.insert(nextSource).second) residentCells.push_back(nextSource);
 					pendingCellLoads.erase(std::remove(pendingCellLoads.begin(), pendingCellLoads.end(), nextSource), pendingCellLoads.end());
@@ -1568,6 +1729,7 @@ namespace Sapphire {
 				loadingRange = range;
 				hasCellSelection = true;
 			}
+			if (!pendingCellLoads.empty() || !pendingCellUnloads.empty()) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= nextCellStreamTime) {
 				const bool canLoad = !pendingCellLoads.empty();
@@ -1590,16 +1752,23 @@ namespace Sapphire {
 					nextCellStreamTime = now + std::chrono::milliseconds(8);
 				}
 			}
+			}
 			residentObjects.clear();
 			residentRenderObjects.clear();
+			if (nextVisit == std::numeric_limits<std::uint64_t>::max()) useVisitSet = true;
+			const std::uint64_t visit = useVisitSet ? 0 : ++nextVisit;
 			std::unordered_set<Object*> residentSet;
 			auto addResident = [&](Object* object) {
-				if (!residentSet.insert(object).second) return;
+				if (visit) {
+					if (object->partitionVisit == visit) return;
+					object->partitionVisit = visit;
+				}
+				else if (!residentSet.insert(object).second) return;
 				residentObjects.push_back(object);
 				if (!object->worldPartitionedMesh || object->worldPartitionCell) residentRenderObjects.push_back(object);
 			};
 			for (const auto& key : residentCells) {
-				for (auto* object : cells.at(key)) addResident(object);
+				for (auto* object : cells.at(key).members) addResident(object);
 			}
 			for (auto& entry : dynamicObjects) {
 				auto* object = entry.object;
@@ -1702,19 +1871,31 @@ namespace Sapphire {
 			}
 
 			void CollectDeleted() {
+				std::size_t deletedCount = 0;
 				for (auto& object : objects) if (object->deleteRequested) {
+					++deletedCount;
 					if (activeCamera && activeCamera->owner == object.get()) activeCamera = nullptr;
 					if (soundListener == object.get()) soundListener = nullptr;
 					if (object->parent) object->SetParent(nullptr);
 				}
-				for (auto object = objects.begin(); object != objects.end();) {
-					if ((*object)->deleteRequested) {
-						retiredObjects.push_back(std::move(*object));
-						object = objects.erase(object);
-						worldPartitioner.MarkDirty();
+				if (!deletedCount) return;
+				if (deletedCount > retiredObjects.max_size() - retiredObjects.size()) throw std::length_error("Retired object count exceeds supported range");
+				retiredObjects.reserve(retiredObjects.size() + deletedCount);
+				std::size_t destination = 0;
+				for (std::size_t index = 0; index < objects.size(); ++index) {
+					if (objects[index]->deleteRequested) retiredObjects.push_back(std::move(objects[index]));
+					else {
+						if (destination != index) objects[destination] = std::move(objects[index]);
+						++destination;
 					}
-					else ++object;
 				}
+				objects.resize(destination);
+				worldPartitioner.MarkDirty();
+			}
+			Object* ResolveSoundListener() const {
+				if (!soundListener) return nullptr;
+				for (const auto& object : objects) if (object.get() == soundListener) return object.get();
+				return nullptr;
 			}
 			const std::vector<std::unique_ptr<Object>>& RetiredObjects() const { return retiredObjects; }
 			void ReleaseDeleted() { retiredObjects.clear(); }
@@ -1760,24 +1941,21 @@ namespace Sapphire {
 		for (std::size_t i = 0; i < next->mono.size(); ++i) next->mono[i] = (next->stereo[i * 2] + next->stereo[i * 2 + 1]) * 0.5f;
 		next->looping = loop;
 		next->path = path;
+		const Object* listener = owner && owner->scene ? owner->scene->ResolveSoundListener() : nullptr;
+		const Gains gains = CalculateGains(listener);
+		next->left = gains.left; next->right = gains.right; next->positional = gains.positional;
 		next->stream = SDL_CreateAudioStream(&format, nullptr);
-		if (!next->stream || !SDL_SetAudioStreamFrequencyRatio(next->stream, std::isfinite(speed) ? std::clamp(speed, 0.01f, 100.0f) : 1.0f) || !SDL_SetAudioStreamGetCallback(next->stream, Supply, next.get()) || !SDL_BindAudioStream(Audio::device, next->stream)) {
+		next->appliedSpeed = SanitizedSpeed();
+		if (!next->stream || !SDL_SetAudioStreamFrequencyRatio(next->stream, next->appliedSpeed) || !SDL_SetAudioStreamGetCallback(next->stream, Supply, next.get()) || !SDL_BindAudioStream(Audio::device, next->stream)) {
 			SDL_Log("Could not start sound %s: %s", path.c_str(), SDL_GetError());
 			return false;
 		}
+		next->speedApplied = true;
 		playback = std::move(next);
-		const Object* listener = nullptr;
-		if (owner && owner->scene) {
-			auto& objects = owner->scene->Objects();
-			for (const auto& object : objects) if (object.get() == owner->scene->soundListener) { listener = object.get(); break; }
-		}
-		UpdateSound(listener);
 		return true;
 	}
 
-	void SoundEmitter::UpdateSound(const Object* listener) {
-		if (!playback) return;
-		SDL_SetAudioStreamFrequencyRatio(playback->stream, std::isfinite(speed) ? std::clamp(speed, 0.01f, 100.0f) : 1.0f);
+	SoundEmitter::Gains SoundEmitter::CalculateGains(const Object* listener) const {
 		float gain = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 0.0f;
 		float pan = 0.0f;
 		const bool positional = range > 0.0f;
@@ -1787,15 +1965,29 @@ namespace Sapphire {
 				const Vector3 offset = Math::Subtract(owner->transform.position, listener->transform.position);
 				const float distance = std::sqrt(Math::Dot(offset, offset));
 				gain *= std::clamp(1.0f - distance / range, 0.0f, 1.0f);
-				Vector3 axes[3];
-				Math::GetAxes(listener->transform, axes);
-				if (distance > 0.0001f) pan = std::clamp(Math::Dot(offset, axes[0]) / distance, -1.0f, 1.0f);
+				if (gain > 0.0f && distance > 0.0001f) {
+					const float y = listener->transform.rotation.y * Math::degreesToRadians, z = listener->transform.rotation.z * Math::degreesToRadians;
+					const float cy = std::cos(y);
+					const Vector3 right{std::cos(z) * cy, std::sin(z) * cy, -std::sin(y)};
+					pan = std::clamp(Math::Dot(offset, right) / distance, -1.0f, 1.0f);
+				}
 			}
 		}
+		return {gain * (pan > 0.0f ? 1.0f - pan : 1.0f), gain * (pan < 0.0f ? 1.0f + pan : 1.0f), positional};
+	}
+
+	void SoundEmitter::UpdateSound(const Object* listener) {
+		if (!playback) return;
+		const float requestedSpeed = SanitizedSpeed();
+		if (!playback->speedApplied || playback->appliedSpeed != requestedSpeed) {
+			playback->speedApplied = SDL_SetAudioStreamFrequencyRatio(playback->stream, requestedSpeed);
+			if (playback->speedApplied) playback->appliedSpeed = requestedSpeed;
+		}
+		const Gains gains = CalculateGains(listener);
 		SDL_LockAudioStream(playback->stream);
-		playback->positional = positional;
-		playback->left = gain * (pan > 0.0f ? 1.0f - pan : 1.0f);
-		playback->right = gain * (pan < 0.0f ? 1.0f + pan : 1.0f);
+		playback->positional = gains.positional;
+		playback->left = gains.left;
+		playback->right = gains.right;
 		SDL_UnlockAudioStream(playback->stream);
 	}
 
@@ -1810,6 +2002,9 @@ namespace Sapphire {
 		};
 	
 		std::vector<Particle> particles;
+		std::vector<Particle> sortedParticles;
+		std::vector<MeshInstance> sortedInstances;
+		std::vector<std::pair<float, std::size_t>> order;
 		std::mt19937 random;
 		float emissionRemainder = 0.0f;
 		std::size_t pendingBurst = 0;
@@ -1851,6 +2046,13 @@ namespace Sapphire {
 				auto& mesh = *GetComponent<Mesh>();
 				const float deltaTime = Time::deltaTime;
 				const Vector3 axis = Math::Normalize(direction);
+				const bool orbitActive = orbitSpeed != 0.0f && Math::Dot(axis, axis) > 0.0f;
+				const float orbitAngle = orbitSpeed * deltaTime;
+				const float cosine = orbitActive ? std::cos(orbitAngle) : 1.0f, sine = orbitActive ? std::sin(orbitAngle) : 0.0f;
+				const float oneMinusCosine = 1.0f - cosine;
+				const float sizeDelta = sizeEnd - sizeStart;
+				const Vector4 targetColor = colorEnd.x >= 0.0f ? colorEnd : colorStart;
+				const Vector4 colorDelta{targetColor.x - colorStart.x, targetColor.y - colorStart.y, targetColor.z - colorStart.z, targetColor.w - colorStart.w};
 				bool changed = !particles.empty();
 				for (std::size_t index = 0; index < particles.size();) {
 					Particle& particle = particles[index];
@@ -1863,27 +2065,23 @@ namespace Sapphire {
 						continue;
 					}
 					auto& position = mesh.instances[index].position;
-					if (orbitSpeed != 0.0f && Math::Length(axis) > 0.0f) {
-						const float angle = orbitSpeed * deltaTime;
-						const float cosine = std::cos(angle);
-						const float sine = std::sin(angle);
+					if (orbitActive) {
 						auto rotate = [&](Vector3 value) {
-							return Math::Add(Math::Add(Math::Scale(value, cosine), Math::Scale(Math::Cross(axis, value), sine)), Math::Scale(axis, Math::Dot(axis, value) * (1.0f - cosine)));
+							return Math::Add(Math::Add(Math::Scale(value, cosine), Math::Scale(Math::Cross(axis, value), sine)), Math::Scale(axis, Math::Dot(axis, value) * oneMinusCosine));
 						};
 						position = rotate(position);
 						particle.velocity = rotate(particle.velocity);
 					}
 					position += particle.velocity * deltaTime;
 					const float age = particle.age / lifetime;
-					const float particleSize = sizeStart + (sizeEnd - sizeStart) * age;
+					const float particleSize = sizeStart + sizeDelta * age;
 					mesh.instances[index].scale.x = particleSize;
 					mesh.instances[index].scale.y = particleSize;
-					const Vector4 target = colorEnd.x >= 0.0f ? colorEnd : colorStart;
 					auto& data = mesh.instances[index].customData;
-					data[0] = colorStart.x + (target.x - colorStart.x) * age;
-					data[1] = colorStart.y + (target.y - colorStart.y) * age;
-					data[2] = colorStart.z + (target.z - colorStart.z) * age;
-					data[3] = colorStart.w + (target.w - colorStart.w) * age;
+					data[0] = colorStart.x + colorDelta.x * age;
+					data[1] = colorStart.y + colorDelta.y * age;
+					data[2] = colorStart.z + colorDelta.z * age;
+					data[3] = colorStart.w + colorDelta.w * age;
 					++index;
 				}
 				emissionRemainder += std::max(rate, 0.0f) * deltaTime;
@@ -1893,12 +2091,15 @@ namespace Sapphire {
 				const std::size_t count = std::min(available, scheduled + pendingBurst);
 				pendingBurst = 0;
 				if (count) {
-					const Vector3 launchDirection = Math::Normalize(direction);
+					const Vector3 launchDirection = axis;
 					std::uniform_real_distribution<float> deviation(-spread, spread);
 					std::uniform_real_distribution<float> angle(0.0f, 6.2831853f);
-					const Vector3 reference = std::abs(axis.z) < 0.9f ? Vector3{0, 0, 1} : Vector3{0, 1, 0};
-					const Vector3 orbitRight = Math::Normalize(Math::Cross(reference, axis));
-					const Vector3 orbitUp = Math::Cross(axis, orbitRight);
+					Vector3 orbitRight, orbitUp;
+					if (orbitRadius > 0.0f) {
+						const Vector3 reference = std::abs(axis.z) < 0.9f ? Vector3{0, 0, 1} : Vector3{0, 1, 0};
+						orbitRight = Math::Normalize(Math::Cross(reference, axis));
+						orbitUp = Math::Cross(axis, orbitRight);
+					}
 					for (std::size_t index = 0; index < count; ++index) {
 						Vector3 travel = launchDirection;
 						if (spread > 0.0f) travel = Math::Normalize(Math::Add(travel, {deviation(random), deviation(random), deviation(random)}));
@@ -1920,7 +2121,7 @@ namespace Sapphire {
 					changed = true;
 				}
 				if (!changed) return;
-				if (billboard && scene->activeCamera && scene->activeCamera->owner) {
+				if (billboard && scene && scene->activeCamera && scene->activeCamera->owner) {
 					Vector3 facing = scene->activeCamera->owner->transform.rotation;
 					facing.x -= 90.0f;
 					const Vector3 rotation = Math::RelativeRotation(transform.rotation, facing);
@@ -1931,15 +2132,20 @@ namespace Sapphire {
 					const auto& camera = scene->activeCamera->owner->transform;
 					const auto model = Math::Model(transform);
 					const Vector3 forward = camera.Forward();
-					std::vector<std::pair<float, std::size_t>> order;
+					order.clear();
 					order.reserve(particles.size());
 					for (std::size_t i = 0; i < particles.size(); ++i) {
 						const Vector3 position = Math::TransformPoint(model, mesh.instances[i].position);
 						order.emplace_back(Math::Dot(Math::Subtract(position, camera.position), forward), i);
 					}
-					std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-					std::vector<Particle> sortedParticles;
-					std::vector<MeshInstance> sortedInstances;
+					std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+						const bool finiteA = std::isfinite(a.first), finiteB = std::isfinite(b.first);
+						if (finiteA != finiteB) return finiteA;
+						if (finiteA && a.first != b.first) return a.first > b.first;
+						return a.second < b.second;
+					});
+					sortedParticles.clear();
+					sortedInstances.clear();
 					sortedParticles.reserve(particles.size());
 					sortedInstances.reserve(mesh.instances.size());
 					for (const auto& [depth, index] : order) {
@@ -1976,22 +2182,26 @@ namespace Sapphire {
 			const float cp = omega(peakK) / peakK;
 			const float friction = 0.41f * wind / std::log(10.0f / (0.000037f * wind * wind / 9.81f * std::pow(wind / cp, 0.9f)));
 			const float sigma = 0.08f * (1.0f + 4.0f / (age * age * age));
+			const float capillaryCoefficient = 0.005f * (1 + (friction >= 0.23f ? 3 : 1) * std::log(friction / 0.23f));
+			const float spreadLog = std::log(2.0f) / 4;
 			struct Mode { Complex seed; int rate; float x, y; };
+			std::vector<int> opposite(count);
+			for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) opposite[y * n + x] = (n - y) % n * n + (n - x) % n;
 			std::vector<Mode> modes(count);
 			std::mt19937 random(48271);
 			std::uniform_real_distribution<float> phase(0.0f, tau);
 			for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
 				if ((!x && !y) || x == n / 2 || y == n / 2) continue;
 				const float kx = (x < n / 2 ? x : x - n) * dk, ky = (y < n / 2 ? y : y - n) * dk;
-				const float k = std::hypot(kx, ky), c = omega(k) / k, ratio = std::sqrt(k / peakK) - 1.0f;
+				const float k = std::hypot(kx, ky), dispersion = omega(k), c = dispersion / k, ratio = std::sqrt(k / peakK) - 1.0f;
 				const float cutoff = std::exp(-1.25f * peakK * peakK / (k * k));
 				const float peakShape = std::pow(1.7f, std::exp(-0.5f * ratio * ratio * sigma * sigma));
 				const float gravity = 0.003f * std::sqrt(age) * cp / c * cutoff * peakShape * std::exp(-age * ratio / std::sqrt(10.0f));
-				const float capillary = 0.005f * (1 + (friction >= 0.23f ? 3 : 1) * std::log(friction / 0.23f)) *
-					0.23f / c * std::exp(-0.25f * std::pow(k / 370.0f - 1, 2.0f)) * cutoff;
-				const float spread = std::tanh(std::log(2.0f) / 4 + 4 * std::pow(c / cp, 2.5f) + 0.13f * friction / 0.23f * std::pow(0.23f / c, 2.5f));
+				const float capillaryOffset = k / 370.0f - 1;
+				const float capillary = capillaryCoefficient * 0.23f / c * std::exp(-0.25f * (capillaryOffset * capillaryOffset)) * cutoff;
+				const float spread = std::tanh(spreadLog + 4 * std::pow(c / cp, 2.5f) + 0.13f * friction / 0.23f * std::pow(0.23f / c, 2.5f));
 				const float density = (gravity + capillary) * (1 + spread * (2 * kx * kx / (k * k) - 1)) / (tau * k * k * k * k);
-				modes[y * n + x] = {std::polar(std::sqrt(density * 0.5f) * dk, phase(random)), static_cast<int>(std::round(omega(k) * 16 / tau)), kx / k, ky / k};
+				modes[y * n + x] = {std::polar(std::sqrt(density * 0.5f) * dk, phase(random)), static_cast<int>(std::round(dispersion * 16 / tau)), kx / k, ky / k};
 			}
 
 			std::array<Complex, n> roots;
@@ -2017,8 +2227,7 @@ namespace Sapphire {
 			float peak = 0.0f;
 			for (int frame = 0; frame < frames; ++frame) {
 				for (int i = 0; i < count; ++i) evolved[i] = modes[i].seed * std::conj(roots[(modes[i].rate * frame % frames) * (n / frames)]);
-				for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x)
-					height[y * n + x] = evolved[y * n + x] + std::conj(evolved[(n - y) % n * n + (n - x) % n]);
+				for (int i = 0; i < count; ++i) height[i] = evolved[i] + std::conj(evolved[opposite[i]]);
 				for (int plane = 0; plane < 3; ++plane) {
 					for (int i = 0; i < count; ++i) field[i] = plane == 0 ? height[i] : height[i] * Complex(0, plane == 1 ? modes[i].x : modes[i].y);
 					for (int row = 0; row < n; ++row) inverse(field.data() + row * n, 1);
@@ -2032,15 +2241,21 @@ namespace Sapphire {
 			}
 			const float scale = 127.5f / peak;
 			auto encode = [scale](float value) { return static_cast<std::uint8_t>(std::clamp(value * scale + 128.0f, 0.0f, 255.0f)); };
+			std::array<int, tile> wrapped, next, previous;
+			for (int i = 0; i < tile; ++i) {
+				wrapped[i] = (i + n - 1) % n;
+				next[i] = (wrapped[i] + 1) % n;
+				previous[i] = (wrapped[i] + n - 1) % n;
+			}
 			std::vector<std::uint8_t> pixels(tile * 24 * tile * 8 * 4);
 			for (int frame = 0; frame < frames; ++frame) for (int plane = 0; plane < 3; ++plane) {
 				const float* values = samples.data() + (frame * 3 + plane) * count;
 				for (int y = 0; y < tile; ++y) for (int x = 0; x < tile; ++x) {
-					const int col = (x + n - 1) % n, row = (y + n - 1) % n;
+					const int col = wrapped[x], row = wrapped[y];
 					const int pixel = ((frame / 8 * tile + y) * tile * 24 + (plane * 8 + frame % 8) * tile + x) * 4;
 					pixels[pixel] = encode(values[row * n + col]);
-					pixels[pixel + 1] = encode(values[row * n + (col + 1) % n] - values[row * n + (col + n - 1) % n]);
-					pixels[pixel + 2] = encode(values[(row + 1) % n * n + col] - values[(row + n - 1) % n * n + col]);
+					pixels[pixel + 1] = encode(values[row * n + next[x]] - values[row * n + previous[x]]);
+					pixels[pixel + 2] = encode(values[next[y] * n + col] - values[previous[y] * n + col]);
 					pixels[pixel + 3] = 255;
 				}
 			}
@@ -2068,24 +2283,7 @@ namespace Sapphire {
 				const int columns = divisions(transform.scale.x);
 				const int rows = divisions(transform.scale.y);
 				const float surfaceOpacity = std::clamp(color.w, 0.0f, 1.0f);
-				const int rowSize = columns + 1;
-				MeshData data;
-				data.vertices.reserve(static_cast<std::size_t>(rowSize) * (rows + 1));
-				data.indices.reserve(static_cast<std::size_t>(columns) * rows * 6);
-				for (int y = 0; y <= rows; ++y) {
-					for (int x = 0; x <= columns; ++x) {
-						const float u = static_cast<float>(x) / columns;
-						const float v = static_cast<float>(y) / rows;
-						data.vertices.push_back({{u - 0.5f, v - 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {u, v}, {1.0f, 1.0f, 1.0f, surfaceOpacity}});
-					}
-				}
-				for (int y = 0; y < rows; ++y) {
-					for (int x = 0; x < columns; ++x) {
-						const std::uint32_t first = y * rowSize + x;
-						const std::uint32_t next = first + rowSize;
-						data.indices.insert(data.indices.end(), {first, next + 1, next, first, first + 1, next + 1});
-					}
-				}
+				MeshData data = Detail::RectangularPlane(columns, rows, surfaceOpacity);
 				auto& mesh = AddComponent<Mesh>();
 				mesh.data = std::move(data);
 				mesh.material.transparent = surfaceOpacity < 1.0f;
@@ -2169,7 +2367,6 @@ namespace Sapphire {
 			}
 
 			template <typename T> T Read() {
-				if (sizeof(T) > data.size() - offset) throw std::runtime_error("Truncated asset file");
 				if constexpr (std::is_floating_point_v<T>) {
 					static_assert(sizeof(T) == sizeof(std::uint32_t));
 					const std::uint32_t bits = Read<std::uint32_t>();
@@ -2179,6 +2376,7 @@ namespace Sapphire {
 					return value;
 				}
 				else {
+					if (sizeof(T) > data.size() - offset) throw std::runtime_error("Truncated asset file");
 					using Unsigned = std::make_unsigned_t<T>;
 					Unsigned value = 0;
 					for (std::size_t index = 0; index < sizeof(T); ++index) value |= static_cast<Unsigned>(data[offset++]) << (index * 8);
@@ -2351,6 +2549,7 @@ namespace Sapphire {
 			blendFrom.push_back(!layerPath.empty() && basePoses.size() == skeleton->bones.size() ? basePoses[index] : bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
 		}
 		currentPath = path;
+		currentClip = clip;
 		looping = loop;
 		time = 0.0;
 		blendTime = 0.0f;
@@ -2374,6 +2573,7 @@ namespace Sapphire {
 		layerFrom.clear();
 		for (const auto& bone : skeleton->bones) layerFrom.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
 		layerPath = path;
+		layerClip = clip;
 		layerTime = 0.0;
 		layerBlendTime = 0.0f;
 		layerFading = false;
@@ -2390,27 +2590,30 @@ namespace Sapphire {
 		if (!skeleton || layerPath.empty()) return false;
 		const int root = rootBone.empty() ? -1 : skeleton->FindBone(rootBone);
 		if (!rootBone.empty() && root < 0) return false;
-		std::vector<int> excluded;
+		resolvedExcluded.clear();
 		for (const auto& name : excludedBones) {
 			const int index = skeleton->FindBone(name);
 			if (index < 0) return false;
-			excluded.push_back(index);
+			resolvedExcluded.push_back(index);
 		}
+		skeleton->EnsureTopology();
 		weight = std::isfinite(weight) ? std::clamp(weight, 0.0f, 1.0f) : 0.0f;
-		if (layerRoot == rootBone && layerWeight == weight && layerExcludedBones == excludedBones && maskTarget.size() == skeleton->bones.size()) return true;
+		if (layerRoot == rootBone && layerWeight == weight && layerExcludedBones == excludedBones && maskTarget.size() == skeleton->bones.size() && maskSkeleton == skeleton && maskTopologyVersion == skeleton->topologyVersion && maskRootIndex == root && maskExcludedIndices == resolvedExcluded) return true;
 		maskFrom = layerMask;
 		maskTarget.assign(skeleton->bones.size(), 0.0f);
-		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
-			int bone = static_cast<int>(index);
-			bool blocked = false;
-			bool included = root < 0;
-			while (bone >= 0) {
-				if (std::find(excluded.begin(), excluded.end(), bone) != excluded.end()) blocked = true;
-				if (bone == root) included = true;
-				bone = skeleton->bones[bone].parentIndex;
-			}
-			if (included && !blocked) maskTarget[index] = weight;
+		maskIncluded.assign(skeleton->bones.size(), 0);
+		maskBlocked.assign(skeleton->bones.size(), 0);
+		for (const int index : resolvedExcluded) maskBlocked[index] = 1;
+		for (const auto index : skeleton->parentFirst) {
+			const int parent = skeleton->bones[index].parentIndex;
+			maskIncluded[index] = root < 0 || static_cast<int>(index) == root || (parent >= 0 && maskIncluded[parent]);
+			maskBlocked[index] = maskBlocked[index] || (parent >= 0 && maskBlocked[parent]);
+			if (maskIncluded[index] && !maskBlocked[index]) maskTarget[index] = weight;
 		}
+		maskSkeleton = skeleton;
+		maskTopologyVersion = skeleton->topologyVersion;
+		maskRootIndex = root;
+		maskExcludedIndices = resolvedExcluded;
 		layerRoot = rootBone;
 		layerExcludedBones = excludedBones;
 		layerWeight = weight;
@@ -2428,21 +2631,20 @@ namespace Sapphire {
 				}
 				skeleton->MarkPoseDirty();
 			}
-			layerPath.clear();
+			layerPath.clear(); layerClip = nullptr;
 			return;
 		}
 		layerFading = true;
 		layerFadeTime = 0.0f;
 	}
 	bool Animator::LoopAnimation(const std::string& path, float duration) { return Start(path, true, duration); }
-	void Animator::StopAnimation() { if (!defaultPath.empty()) Start(defaultPath, true, -1.0f); else { currentPath.clear(); blendFrom.clear(); } }
+	void Animator::StopAnimation() { if (!defaultPath.empty()) Start(defaultPath, true, -1.0f); else { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); } }
 
 	void Animator::UpdateBase(float deltaTime) {
 		if (currentPath.empty() || !owner) return;
 		Skeleton* skeleton = owner->GetComponent<Skeleton>();
-		auto found = clips.find(currentPath);
-		if (!skeleton || found == clips.end() || found->second.boneCount != skeleton->bones.size()) return;
-		const AnimationClip& clip = found->second;
+		if (!skeleton || !currentClip || currentClip->boneCount != skeleton->bones.size()) return;
+		const AnimationClip& clip = *currentClip;
 		const double duration = static_cast<double>(clip.frameCount - 1) / clip.sampleRate;
 		const double playbackSpeed = std::isfinite(speed) ? std::max(0.0f, speed) : 1.0;
 		const double step = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) * playbackSpeed : 0.0;
@@ -2455,9 +2657,12 @@ namespace Sapphire {
 		const auto second = std::min(first + 1, clip.frameCount - 1);
 		blendTime += static_cast<float>(used);
 		const float blend = blendLength > 0.0f ? std::clamp(blendTime / blendLength, 0.0f, 1.0f) : 1.0f;
+		const std::size_t firstOffset = static_cast<std::size_t>(first) * clip.boneCount, secondOffset = static_cast<std::size_t>(second) * clip.boneCount;
+		const float fraction = static_cast<float>(frame - first);
+		const bool transitioning = blend < 1.0f && blendFrom.size() == skeleton->bones.size();
 		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
-			BonePose pose = Math::InterpolatePose(clip.samples[static_cast<std::size_t>(first)*clip.boneCount+index], clip.samples[static_cast<std::size_t>(second)*clip.boneCount+index], static_cast<float>(frame-first));
-			if (blend < 1.0f && blendFrom.size() == skeleton->bones.size()) pose = Math::InterpolatePose(blendFrom[index], pose, blend);
+			BonePose pose = SamplePose(clip, firstOffset, secondOffset, index, fraction);
+			if (transitioning) pose = Math::InterpolatePose(blendFrom[index], pose, blend);
 			skeleton->bones[index].animatedPose = pose;
 			skeleton->bones[index].animated = true;
 		}
@@ -2465,9 +2670,9 @@ namespace Sapphire {
 		if (finished) {
 			if (!defaultPath.empty()) {
 				if (Start(defaultPath, true, -1.0f)) UpdateBase(playbackSpeed > 0.0 ? static_cast<float>((step - used) / playbackSpeed) : 0.0f);
-				else { currentPath.clear(); blendFrom.clear(); }
+				else { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); }
 			}
-			else if (blend >= 1.0f) { currentPath.clear(); blendFrom.clear(); }
+			else if (blend >= 1.0f) { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); }
 		}
 	}
 
@@ -2485,9 +2690,8 @@ namespace Sapphire {
 		basePoses.clear();
 		for (const auto& bone : skeleton->bones) basePoses.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
 		if (layerPath.empty()) return;
-		auto found = clips.find(layerPath);
-		if (found == clips.end() || found->second.boneCount != skeleton->bones.size() || layerMask.size() != skeleton->bones.size()) { layerPath.clear(); return; }
-		const auto& clip = found->second;
+		if (!layerClip || layerClip->boneCount != skeleton->bones.size() || layerMask.size() != skeleton->bones.size()) { layerPath.clear(); layerClip = nullptr; return; }
+		const auto& clip = *layerClip;
 		const float dt = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) : 0.0f;
 		const float playback = std::isfinite(layerSpeed) ? std::max(0.0f, layerSpeed) : 1.0f;
 		const double duration = static_cast<double>(clip.frameCount - 1) / clip.sampleRate;
@@ -2502,15 +2706,22 @@ namespace Sapphire {
 		const double frame = std::min(layerTime * clip.sampleRate, static_cast<double>(clip.frameCount - 1));
 		const auto first = static_cast<std::uint32_t>(frame);
 		const auto second = std::min(first + 1, clip.frameCount - 1);
+		const std::size_t firstOffset = static_cast<std::size_t>(first) * clip.boneCount, secondOffset = static_cast<std::size_t>(second) * clip.boneCount;
+		const float fraction = static_cast<float>(frame - first);
+		const bool transitioning = blend < 1.0f && layerFrom.size() == skeleton->bones.size();
 		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
 			layerMask[index] = maskFrom[index] + (maskTarget[index] - maskFrom[index]) * maskBlend;
-			BonePose pose = Math::InterpolatePose(clip.samples[static_cast<std::size_t>(first) * clip.boneCount + index], clip.samples[static_cast<std::size_t>(second) * clip.boneCount + index], static_cast<float>(frame - first));
-			if (blend < 1.0f && layerFrom.size() == skeleton->bones.size()) pose = Math::InterpolatePose(layerFrom[index], pose, blend);
-			skeleton->bones[index].animatedPose = Math::InterpolatePose(basePoses[index], pose, layerMask[index] * fade);
+			const float effectiveWeight = layerMask[index] * fade;
+			if (effectiveWeight == 0.0f) skeleton->bones[index].animatedPose = basePoses[index];
+			else {
+				BonePose pose = SamplePose(clip, firstOffset, secondOffset, index, fraction);
+				if (transitioning) pose = Math::InterpolatePose(layerFrom[index], pose, blend);
+				skeleton->bones[index].animatedPose = Math::InterpolatePose(basePoses[index], pose, effectiveWeight);
+			}
 			skeleton->bones[index].animated = true;
 		}
 		skeleton->MarkPoseDirty();
-		if (layerFading && fade <= 0.0f) layerPath.clear();
+		if (layerFading && fade <= 0.0f) { layerPath.clear(); layerClip = nullptr; }
 		else if (!layerFading && layerTime >= duration) StopAnimationLayer();
 	}
 
@@ -2522,15 +2733,18 @@ namespace Sapphire {
 		std::unordered_map<std::string, S3DRecord> models;
 		try {
 			records = ReadS3D(fileName, sourcePath, models);
+			const auto parentPath = sourcePath.parent_path();
 			for (auto& [name, model] : models) for (auto& material : model.materials) {
 				for (const auto path : materialTexturePaths) {
 					auto& value = material.*path;
-					if (!value.empty() && std::filesystem::path(value).is_relative()) value = (sourcePath.parent_path() / value).lexically_normal().string();
+					if (!value.empty() && std::filesystem::path(value).is_relative()) value = (parentPath / value).lexically_normal().string();
 				}
 			}
 		}
 		catch (const std::exception&) { return false; }
 		if (records.size() > 1 && !scene) return false;
+		std::unordered_map<std::string, std::size_t> remainingReferences;
+		for (const auto& record : records) if (record.type == 0) ++remainingReferences[record.source];
 		std::unordered_map<std::string, Object*> created;
 		created.reserve(records.size());
 		for (std::size_t index = 0; index < records.size(); ++index) {
@@ -2553,19 +2767,24 @@ namespace Sapphire {
 			object->UpdateWorldTransform();
 			for (const auto& [key, value] : record.parameters) object->SetProperty<std::string>(key, value);
 			if (record.type == 0) {
-				const auto& model = models.at(record.source);
+				auto& model = models.at(record.source);
+				const bool lastReference = --remainingReferences.at(record.source) == 0;
 				Mesh* mesh = object->GetComponent<Mesh>();
 				if (!mesh) mesh = &object->AddComponent<Mesh>();
-				mesh->data = model.data;
+				if (lastReference) mesh->data = std::move(model.data);
+				else mesh->data = model.data;
 				mesh->material = Material{};
-				mesh->materials = model.materials;
-				mesh->sections = model.sections;
+				if (lastReference) mesh->materials = std::move(model.materials);
+				else mesh->materials = model.materials;
+				if (lastReference) mesh->sections = std::move(model.sections);
+				else mesh->sections = model.sections;
 				mesh->MarkDirty();
 				Physics::EnsureMeshCollider(*object);
 				if (!model.bones.empty()) {
 					Skeleton* skeleton = object->GetComponent<Skeleton>();
 					if (!skeleton) skeleton = &object->AddComponent<Skeleton>();
-					skeleton->bones = model.bones;
+					if (lastReference) skeleton->bones = std::move(model.bones);
+					else skeleton->bones = model.bones;
 					skeleton->InitializePose();
 				}
 			}

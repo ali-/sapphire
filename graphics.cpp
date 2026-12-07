@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -57,11 +58,24 @@ namespace Sapphire::Graphics {
 		using CellKey = std::tuple<int, int, int>;
 
 
+		template <typename Pass, auto End>
+		struct PassOwner {
+			Pass* pass;
+			explicit PassOwner(Pass* pass) : pass(pass) {}
+			PassOwner(const PassOwner&) = delete;
+			PassOwner& operator=(const PassOwner&) = delete;
+			~PassOwner() { if (pass) End(pass); }
+		};
+		using RenderPassOwner = PassOwner<SDL_GPURenderPass, SDL_EndGPURenderPass>;
+		using CopyPassOwner = PassOwner<SDL_GPUCopyPass, SDL_EndGPUCopyPass>;
+		using ComputePassOwner = PassOwner<SDL_GPUComputePass, SDL_EndGPUComputePass>;
+
 		struct GpuMesh;
+		struct GpuSkeleton;
 
 		struct StaticShadowMap;
 
-		struct RenderItem {
+		struct DrawState {
 			Mesh* mesh;
 			Skeleton* skeleton = nullptr;
 			Matrix4 model;
@@ -69,11 +83,10 @@ namespace Sapphire::Graphics {
 			int cellX = 0;
 			int cellY = 0;
 			int cellZ = 0;
-			Uint32 firstIndex = 0;
-			Uint32 indexCount = 0;
-			Uint32 materialIndex = 0;
 			Bounds bounds;
 			mutable GpuMesh* gpu = nullptr;
+			mutable GpuSkeleton* gpuSkeleton = nullptr;
+			mutable std::uint64_t gpuGeneration = 0;
 			mutable Uint32 lightMask = 0;
 			mutable StaticShadowMap* shadowDetail = nullptr;
 			mutable Vector3 shadowDirection{};
@@ -81,6 +94,24 @@ namespace Sapphire::Graphics {
 			mutable bool lightBoundsReady = false;
 			mutable float viewDepth = 0.0f;
 			mutable float depthBucket = 0.0f;
+			mutable std::uint64_t visibleGeneration = 0;
+			mutable bool visible = false;
+			mutable Matrix4 mvp;
+			mutable std::uint64_t mvpGeneration = 0;
+		};
+
+		struct RenderItem {
+			DrawState* state = nullptr;
+			Uint32 firstIndex = 0, indexCount = 0, materialIndex = 0;
+			mutable Uint32 layerBase = 0;
+		};
+		struct StaticBatch {
+			Mesh mesh;
+			CellKey cell;
+			const Object* owner = nullptr;
+			std::vector<const Object*> contributors;
+			DrawState state;
+			RenderItem draw;
 		};
 
 		struct ObjectUniforms {
@@ -138,12 +169,15 @@ namespace Sapphire::Graphics {
 			Uint32 densityInputCount[4];
 			FogDensityInputUniforms densityInputs[maxFogDensityInputs + 1];
 			Uint32 sliceMasks[64][4];
+			float sliceDistances[64][4];
 		};
 
 		static_assert(offsetof(FragmentUniforms, pointLightMask) == 156);
 		static_assert(offsetof(FragmentUniforms, baseColor) == 160);
 		static_assert(sizeof(FragmentUniforms) == 256);
 		static_assert(offsetof(FogComputeUniforms, sliceMasks) == sizeof(FrameUniforms) + 16 + sizeof(FogDensityInputUniforms) * (maxFogDensityInputs + 1));
+		static_assert(offsetof(FogComputeUniforms, sliceDistances) == offsetof(FogComputeUniforms, sliceMasks) + 64 * 4 * sizeof(Uint32));
+		static_assert(sizeof(FogComputeUniforms) == offsetof(FogComputeUniforms, sliceDistances) + 64 * 4 * sizeof(float));
 
 		struct CachedFogDensityTexture {
 			SDL_GPUTexture* texture = nullptr;
@@ -197,7 +231,11 @@ namespace Sapphire::Graphics {
 			std::vector<const RenderItem*> dynamicCasters;
 		};
 
+		struct PreparedShadowTerms { float scale[4]{}, offset[4]{}, parameters[4]{}; };
 		struct ShadowMapData {
+			PreparedShadowTerms terms;
+			float preparedBasis[3][4]{};
+			bool termsReady = false;
 			Matrix4 mvp;
 			float depthRange = 1.0f;
 			bool valid = false;
@@ -220,19 +258,30 @@ namespace Sapphire::Graphics {
 			bool masked = false;
 		};
 
+		struct BufferTransferSlot { SDL_GPUTransferBuffer* buffer = nullptr; Uint32 capacity = 0; };
+
 		struct GpuMeshMaterial {
 			GpuMaterial* material = nullptr;
-			Material cachedMaterial;
+			std::shared_ptr<const Material> cachedMaterial;
 			FragmentUniforms fragment{};
 			float uv[4]{};
 			float displacementScale = 0.0f;
 			bool uniformsReady = false;
+			int mode = -1;
+			bool preparedMasked = false, preparedTransparent = false, preparedLayer = false;
+			int sortKey = 0;
+			SDL_GPUShader* mainVertex = nullptr;
+			SDL_GPUShader* shadowVertex = nullptr;
+			SDL_GPUShader* mainFragment = nullptr;
+			SDL_GPUShader* shadowFragment = nullptr;
+			std::array<SDL_GPUGraphicsPipeline*, 2> mainPipelines{}, shadowPipelines{}, layerPipelines{};
 		};
 
 		struct GpuMesh {
 			SDL_GPUBuffer* vertexBuffer = nullptr;
 			SDL_GPUBuffer* indexBuffer = nullptr;
 			SDL_GPUBuffer* instanceBuffer = nullptr;
+			BufferTransferSlot instanceTransfer;
 			SDL_GPUBuffer* skinBuffer = nullptr;
 			std::vector<GpuMeshMaterial> materials;
 			Uint32 indexCount = 0;
@@ -247,50 +296,48 @@ namespace Sapphire::Graphics {
 			std::uint64_t instanceGeometryRevision = 0;
 			bool instanceSourceInstanced = false;
 			bool geometryDirty = false;
+			bool cpuGeometryDiscarded = false;
 			std::uint64_t renderGeneration = 0;
 		};
 
 		struct GpuSkeleton {
 			SDL_GPUBuffer* poseBuffer = nullptr;
+			BufferTransferSlot poseTransfer;
 			Uint32 poseCapacity = 0;
-			std::uint64_t poseRevision = 0;
+			std::pair<std::uint64_t, std::uint64_t> paletteVersions{};
 		};
 
+		struct GeometryBoundsCache { MeshRevision revision; Bounds bounds{}; float radius = 0.0f; bool ready = false; };
 		struct SkinBoundsCache {
-			std::uint64_t meshRevision = 0;
-			const MeshVertex* vertices = nullptr;
-			const SkinInfluence* weights = nullptr;
+			MeshRevision revision;
 			const Skeleton* skeleton = nullptr;
-			std::uint64_t poseRevision = 0;
+			std::size_t boneCount = 0;
+			bool pairingValid = false, bindReady = false, poseReady = false;
+			std::uint64_t bindVersion = 0, globalVersion = 0;
 			std::vector<Bounds> boneBounds;
 			Bounds posedBounds = EmptyBounds();
 		};
 
 		struct BufferBindings {
-			SDL_GPUBuffer* vertices = nullptr;
-			SDL_GPUBuffer* indices = nullptr;
-
-			void Bind(SDL_GPURenderPass* pass, const GpuMesh& mesh) {
+			SDL_GPUBuffer *vertices = nullptr, *indices = nullptr, *attributes = nullptr, *pose = nullptr;
+			void Bind(SDL_GPURenderPass* pass, const DrawState& state) {
+				const auto& mesh = *state.gpu;
 				if (vertices != mesh.vertexBuffer) {
-					SDL_GPUBufferBinding binding{mesh.vertexBuffer, 0};
-					SDL_BindGPUVertexBuffers(pass, 0, &binding, 1);
-					vertices = mesh.vertexBuffer;
+					const SDL_GPUBufferBinding binding{mesh.vertexBuffer, 0};
+					SDL_BindGPUVertexBuffers(pass, 0, &binding, 1); vertices = mesh.vertexBuffer;
 				}
 				if (indices != mesh.indexBuffer) {
-					SDL_GPUBufferBinding binding{mesh.indexBuffer, 0};
-					SDL_BindGPUIndexBuffer(pass, &binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-					indices = mesh.indexBuffer;
+					const SDL_GPUBufferBinding binding{mesh.indexBuffer, 0};
+					SDL_BindGPUIndexBuffer(pass, &binding, SDL_GPU_INDEXELEMENTSIZE_32BIT); indices = mesh.indexBuffer;
 				}
-			}
-		};
-
-		struct SkeletonBindings {
-			SDL_GPUBuffer* buffer = nullptr;
-
-			void Bind(SDL_GPURenderPass* pass, const GpuSkeleton& skeleton) {
-				if (buffer == skeleton.poseBuffer) return;
-				SDL_BindGPUVertexStorageBuffers(pass, 0, &skeleton.poseBuffer, 1);
-				buffer = skeleton.poseBuffer;
+				SDL_GPUBuffer* nextAttributes = state.skeleton ? mesh.skinBuffer : state.mesh->instanced ? mesh.instanceBuffer : nullptr;
+				if (nextAttributes && attributes != nextAttributes) {
+					const SDL_GPUBufferBinding binding{nextAttributes, 0};
+					SDL_BindGPUVertexBuffers(pass, 1, &binding, 1); attributes = nextAttributes;
+				}
+				if (state.gpuSkeleton && pose != state.gpuSkeleton->poseBuffer) {
+					SDL_BindGPUVertexStorageBuffers(pass, 0, &state.gpuSkeleton->poseBuffer, 1); pose = state.gpuSkeleton->poseBuffer;
+				}
 			}
 		};
 
@@ -322,15 +369,35 @@ namespace Sapphire::Graphics {
 		SDL_GPUGraphicsPipeline* colliderDebugPipeline = nullptr;
 		SDL_GPUBuffer* colliderDebugBuffer = nullptr;
 		Uint32 colliderDebugCapacity = 0;
-		struct MeshPipelines {
-			SDL_GPUGraphicsPipeline* main[3][2][2]{};
-			SDL_GPUGraphicsPipeline* transparent[3][2]{};
-			SDL_GPUGraphicsPipeline* layerDepth[3][2]{};
-			SDL_GPUGraphicsPipeline* shadow[3][2][2]{};
+		BufferTransferSlot colliderDebugTransfer;
+		enum class MeshPass { Opaque, Transparent, Shadow, Layer };
+		enum class StageKind { MainVertex, ShadowVertex, MainFragment, ShadowFragment, LayerFragment };
+		using StageKey = std::tuple<StageKind, int, bool, bool, bool, std::string, std::string, std::string>;
+		struct StageLess {
+			using is_transparent = void;
+			template <typename Key> static auto View(const Key& key) { return std::make_tuple(std::get<0>(key), std::get<1>(key), std::get<2>(key), std::get<3>(key), std::get<4>(key), std::string_view(std::get<5>(key)), std::string_view(std::get<6>(key)), std::string_view(std::get<7>(key))); }
+			template <typename A, typename B> bool operator()(const A& a, const B& b) const { return View(a) < View(b); }
 		};
-		MeshPipelines meshPipelines;
-		std::map<std::tuple<std::string, std::string, std::string, bool, bool>, MeshPipelines> modifierPipelines;
-		MeshPipelines& GetModifierPipelines(const Material& material, bool skinned = false);
+		using PipelineKey = std::tuple<SDL_GPUShader*, SDL_GPUShader*, int, MeshPass, bool>;
+		struct PipelineLess {
+			bool operator()(const PipelineKey& a, const PipelineKey& b) const {
+				if (std::get<0>(a) != std::get<0>(b)) return std::less<SDL_GPUShader*>{}(std::get<0>(a), std::get<0>(b));
+				if (std::get<1>(a) != std::get<1>(b)) return std::less<SDL_GPUShader*>{}(std::get<1>(a), std::get<1>(b));
+				return std::tie(std::get<2>(a), std::get<3>(a), std::get<4>(a)) < std::tie(std::get<2>(b), std::get<3>(b), std::get<4>(b));
+			}
+		};
+		std::map<StageKey, SDL_GPUShader*, StageLess> stageCache;
+		std::map<PipelineKey, SDL_GPUGraphicsPipeline*, PipelineLess> pipelineCache;
+		template <std::size_t Count> struct ShaderArrayOwner {
+			std::array<SDL_GPUShader*, Count> shaders{};
+			~ShaderArrayOwner() { for (auto* shader : shaders) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader); }
+		};
+		struct PipelineOwner {
+			SDL_GPUGraphicsPipeline* pipeline;
+			~PipelineOwner() { if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline); }
+		};
+		SDL_GPUGraphicsPipeline* ResolvePipeline(GpuMeshMaterial& material, MeshPass pass, bool cull);
+
 		SDL_GPUTexture* depthTexture = nullptr;
 		SDL_GPUTexture* sceneDepthTexture = nullptr;
 		SDL_GPUTexture* layerDepthTexture = nullptr;
@@ -348,8 +415,6 @@ namespace Sapphire::Graphics {
 		int batchCellSize = -1;
 		const Light* shadowLight = nullptr;
 		std::map<CellKey, StaticShadowMap> staticShadowMaps;
-		std::unordered_map<Mesh*, CellKey> staticBatchCells;
-		std::unordered_map<Mesh*, const Object*> staticBatchOwners;
 		Vector3 staticShadowDirection{};
 		SDL_GPUTexture* whiteTexture = nullptr;
 		SDL_GPUSampler* sampler = nullptr;
@@ -393,11 +458,12 @@ namespace Sapphire::Graphics {
 		std::unordered_map<Skeleton*, GpuSkeleton> gpuSkeletons;
 		std::map<MaterialTextures, GpuMaterial> gpuMaterials;
 		std::unordered_map<Mesh*, Bounds> meshBounds;
+		std::unordered_map<Mesh*, GeometryBoundsCache> geometryBounds;
 		std::unordered_map<Mesh*, SkinBoundsCache> skinBounds;
-				std::unordered_map<std::string, SDL_GPUTexture*> textures;
+				struct CachedTexture { SDL_GPUTexture* texture; std::size_t references; bool masked; const std::string* key; };
+		std::unordered_map<std::string, CachedTexture> textures;
 		std::deque<PendingGpuSubmission> pendingGpuSubmissions;
-		std::vector<std::unique_ptr<Mesh>> staticBatches;
-		std::vector<RenderItem> staticDraws;
+		std::vector<std::unique_ptr<StaticBatch>> staticBatches;
 		std::vector<const RenderItem*> renderItems;
 		std::vector<const RenderItem*> staticItems;
 		std::vector<const RenderItem*> dynamicItems;
@@ -408,11 +474,13 @@ namespace Sapphire::Graphics {
 		struct MeshSource {
 			Mesh* mesh = nullptr;
 			PhysicsBody* body = nullptr;
-			std::uint64_t signature = 0;
-			std::uint64_t geometrySignature = 0;
-			std::uint64_t spatialSignature = 0;
-			std::uint64_t boundsSignature = 0;
-			std::uint64_t shadowSignature = 0;
+			MeshRevision geometry;
+			Transform observedTransform;
+			std::vector<std::shared_ptr<const Material>> observedMaterials;
+			std::vector<MeshSection> observedSections;
+			bool observedStatic = false, observedInstanced = false, observedCull = false, observedCast = false, observedAnimated = false;
+			Vector3 observedPadding;
+			Skeleton* observedSkeleton = nullptr;
 			bool batched = false;
 			bool staticCaster = false;
 			bool seen = false;
@@ -422,7 +490,9 @@ namespace Sapphire::Graphics {
 			std::uint64_t instanceGeometryRevision = 0;
 			std::set<CellKey> cells;
 			std::vector<CellKey> triangleCells;
-			std::vector<Vector3> preparedPositions;
+			std::vector<Vector3> preparedPositions, preparedNormals;
+			std::vector<std::uint8_t> positionReady, normalReady;
+			DrawState state;
 			std::vector<RenderItem> draws;
 			bool drawReady = false;
 			Bounds shadowBounds{};
@@ -441,8 +511,7 @@ namespace Sapphire::Graphics {
 		std::set<CellKey> dirtyCells;
 		std::vector<Bounds> shadowChanges;
 
-		std::unordered_map<SDL_GPUTexture*, bool> maskedTextures;
-		std::unordered_map<SDL_GPUTexture*, std::size_t> textureReferences;
+		std::unordered_map<SDL_GPUTexture*, CachedTexture*> textureEntries;
 		SDL_GPUCommandBuffer* uploadCommandBuffer = nullptr;
 		SDL_GPUCopyPass* uploadPass = nullptr;
 		std::vector<SDL_GPUTransferBuffer*> uploadTransfers;
@@ -471,7 +540,8 @@ namespace Sapphire::Graphics {
 				const Uint32 layers = info.type == SDL_GPU_TEXTURETYPE_3D ? std::max(1u, info.layer_count_or_depth >> level) : info.layer_count_or_depth;
 				bytes += static_cast<std::uint64_t>(SDL_CalculateGPUTextureFormatSize(info.format, std::max(1u, info.width >> level), std::max(1u, info.height >> level), 1)) * layers;
 			}
-			TrackAllocation(texture, bytes * (1u << info.sample_count), true);
+			try { TrackAllocation(texture, bytes * (1u << info.sample_count), true); }
+			catch (...) { SDL_ReleaseGPUTexture(device, texture); throw; }
 			return texture;
 		}
 
@@ -484,6 +554,29 @@ namespace Sapphire::Graphics {
 				buffer = nullptr;
 			}
 		};
+
+		void CopyBufferUpload(SDL_GPUDevice* device, SDL_GPUCopyPass* pass, SDL_GPUBuffer* buffer, const void* data, Uint32 size, bool cycle, BufferTransferSlot* retained = nullptr) {
+			TransferBufferOwner temporary{device, nullptr};
+			SDL_GPUTransferBuffer* transfer;
+			if (retained) {
+				if (!retained->buffer || retained->capacity < size) {
+					auto* next = CreateTransferBuffer(device, size);
+					if (retained->buffer) ReleaseTransferBuffer(device, retained->buffer);
+					retained->buffer = next;
+					retained->capacity = size;
+				}
+				transfer = retained->buffer;
+			}
+			else { temporary.buffer = CreateTransferBuffer(device, size); transfer = temporary.buffer; }
+			void* mapped = SDL_MapGPUTransferBuffer(device, transfer, retained != nullptr);
+			if (!mapped) throw std::runtime_error(std::string("Map buffer transfer: ") + SDL_GetError());
+			std::memcpy(mapped, data, size);
+			SDL_UnmapGPUTransferBuffer(device, transfer);
+			SDL_GPUTransferBufferLocation source{transfer, 0};
+			SDL_GPUBufferRegion destination{buffer, 0, size};
+			SDL_UploadToGPUBuffer(pass, &source, &destination, cycle);
+			if (!retained) temporary.RetainForUpload();
+		}
 
 		void ReleaseUploadTransfers() {
 			for (auto* transfer : uploadTransfers) ReleaseTransferBuffer(gpuDevice, transfer);
@@ -601,34 +694,7 @@ namespace Sapphire::Graphics {
 			return texture;
 		}
 
-		std::uint64_t Hash(std::uint64_t hash, const void* data, std::size_t size) {
-			const auto* bytes = static_cast<const unsigned char*>(data);
-			for (std::size_t index = 0; index < size; ++index) hash = (hash ^ bytes[index]) * 1099511628211ull;
-			return hash;
-		}
-
-		template <typename T>
-		void AddHash(std::uint64_t& hash, const T& value) { hash = Hash(hash, &value, sizeof(value)); }
-
-		void AddHash(std::uint64_t& hash, const std::string& value) { hash = Hash(hash, value.c_str(), value.size() + 1); }
-
-		void AddMaterialHash(std::uint64_t& hash, const Material& material) {
-			std::apply([&](const auto&... values) { (AddHash(hash, values), ...); }, material.Key());
-		}
-
-		void AddMeshMaterialsHash(std::uint64_t& hash, const Mesh& mesh) {
-			AddMaterialHash(hash, mesh.material);
-			AddHash(hash, mesh.materials.size());
-			for (const auto& material : mesh.materials) AddMaterialHash(hash, material);
-			AddHash(hash, mesh.sections.size());
-			for (const auto& section : mesh.sections) {
-				AddHash(hash, section.firstIndex);
-				AddHash(hash, section.indexCount);
-				AddHash(hash, section.materialIndex);
-			}
-		}
-
-		bool IsBatchable(const Material& material) { return !material.transparent && material.displacementTexturePath.empty() && material.vertexModifierSource.empty(); }
+		bool IsBatchable(const Material& material) { return !material.transparent && material.displacementTexturePath.empty() && material.vertexModifierSource.empty() && material.fragmentNormalSource.empty() && material.depthSurfaceSource.empty(); }
 
 		bool IsBatchable(const Mesh& mesh) {
 			if (mesh.IsSkinned()) return false;
@@ -637,74 +703,25 @@ namespace Sapphire::Graphics {
 			return true;
 		}
 
-		std::uint64_t GeometrySignature(const Mesh& mesh) {
-			MeshRevision revision;
-			revision.Set(mesh);
-			std::uint64_t hash = 14695981039346656037ull;
-			AddHash(hash, revision.revision);
-			AddHash(hash, revision.vertexCount);
-			AddHash(hash, revision.indexCount);
-			AddHash(hash, revision.vertices);
-			AddHash(hash, revision.indices);
-			AddHash(hash, revision.skinWeights);
-			AddHash(hash, revision.skinWeightCount);
-			return hash;
+		bool SameVector(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+		bool SameTRS(const Transform& a, const Transform& b) { return SameVector(a.position, b.position) && SameVector(a.rotation, b.rotation) && SameVector(a.scale, b.scale); }
+		bool SameSections(const std::vector<MeshSection>& a, const std::vector<MeshSection>& b) {
+			if (a.size() != b.size()) return false;
+			for (std::size_t index = 0; index < a.size(); ++index) if (std::tie(a[index].firstIndex, a[index].indexCount, a[index].materialIndex) != std::tie(b[index].firstIndex, b[index].indexCount, b[index].materialIndex)) return false;
+			return true;
 		}
-
-		std::uint64_t MeshSignature(const Object& object, const Mesh& mesh) {
-			std::uint64_t hash = 14695981039346656037ull;
-			AddHash(hash, object.renderStatic);
-			if (object.renderStatic) {
-				AddHash(hash, object.transform.position);
-				AddHash(hash, object.transform.rotation);
-				AddHash(hash, object.transform.scale);
-			}
-			AddHash(hash, &mesh);
-			AddHash(hash, mesh.revision);
-			AddHash(hash, mesh.instanced);
-			AddHash(hash, mesh.vertexAnimated);
-			AddHash(hash, mesh.vertexBoundsPadding);
-			AddHash(hash, mesh.castShadows);
-			AddHash(hash, mesh.cullBackfaces);
-			AddMeshMaterialsHash(hash, mesh);
-			AddHash(hash, mesh.data.vertices.size());
-			AddHash(hash, mesh.data.indices.size());
-			AddHash(hash, mesh.data.vertices.data());
-			AddHash(hash, mesh.data.indices.data());
-			AddHash(hash, mesh.data.skinWeights.data());
-			AddHash(hash, mesh.data.skinWeights.size());
-			return hash;
+		bool SameShadowMaterial(const Material& a, const Material& b) {
+			if ((a.HasShaderModifiers() || b.HasShaderModifiers()) && a.Key() != b.Key()) return false;
+			return std::tie(a.baseTexturePath, a.displacementTexturePath, a.displacementMaskTexturePath, a.displacementScale, a.uvScale[0], a.uvScale[1], a.uvOffset[0], a.uvOffset[1], a.transparent, a.opacity) == std::tie(b.baseTexturePath, b.displacementTexturePath, b.displacementMaskTexturePath, b.displacementScale, b.uvScale[0], b.uvScale[1], b.uvOffset[0], b.uvOffset[1], b.transparent, b.opacity);
 		}
-
-		std::uint64_t BoundsSignature(const Mesh& mesh) {
-			std::uint64_t hash = GeometrySignature(mesh);
-			AddHash(hash, mesh.instanced);
-			AddHash(hash, mesh.instances.data());
-			AddHash(hash, mesh.instances.size());
-			AddHash(hash, mesh.instanceRevision);
-			AddHash(hash, mesh.vertexAnimated);
-			AddHash(hash, mesh.vertexBoundsPadding);
-			AddMeshMaterialsHash(hash, mesh);
-			return hash;
-		}
-
-		std::uint64_t SpatialSignature(const Object& object, const Mesh& mesh) {
-			std::uint64_t hash = GeometrySignature(mesh);
-			AddHash(hash, object.transform.position);
-			AddHash(hash, object.transform.rotation);
-			AddHash(hash, object.transform.scale);
-			return hash;
-		}
-
-		std::uint64_t ShadowSignature(const Object& object, const Mesh& mesh) {
-			std::uint64_t hash = SpatialSignature(object, mesh);
-			AddHash(hash, object.renderStatic);
-			AddHash(hash, mesh.castShadows);
-			AddHash(hash, mesh.vertexAnimated);
-			AddHash(hash, mesh.vertexBoundsPadding);
-			AddHash(hash, mesh.cullBackfaces);
-			AddMeshMaterialsHash(hash, mesh);
-			return hash;
+		Bounds ExpandBounds(const Mesh& mesh, Bounds bounds) {
+			bounds.minimum = Subtract(bounds.minimum, mesh.vertexBoundsPadding);
+			bounds.maximum = Add(bounds.maximum, mesh.vertexBoundsPadding);
+			float displacement = 0.0f;
+			for (std::size_t index = 0; index < mesh.MaterialCount(); ++index) if (!mesh.GetMaterial(index).displacementTexturePath.empty()) displacement = std::max(displacement, std::abs(mesh.GetMaterial(index).displacementScale));
+			bounds.minimum = Subtract(bounds.minimum, {displacement, displacement, displacement});
+			bounds.maximum = Add(bounds.maximum, {displacement, displacement, displacement});
+			return bounds;
 		}
 
 		std::string Milliseconds(double value) {
@@ -731,8 +748,8 @@ namespace Sapphire::Graphics {
 			return transform;
 		}
 
-		Matrix4 Perspective(float fieldOfView, float aspectRatio, float nearClip, float farClip) {
-			const float scale = 1.0f / std::tan(fieldOfView * Math::degreesToRadians * 0.5f);
+		Matrix4 PerspectiveFromTangent(float tanHalfFov, float aspectRatio, float nearClip, float farClip) {
+			const float scale = 1.0f / tanHalfFov;
 			Matrix4 matrix{};
 			matrix.values[0] = scale / aspectRatio;
 			matrix.values[5] = scale;
@@ -742,24 +759,20 @@ namespace Sapphire::Graphics {
 			return matrix;
 		}
 
+		Matrix4 Perspective(float fieldOfView, float aspectRatio, float nearClip, float farClip) { return PerspectiveFromTangent(std::tan(fieldOfView * Math::degreesToRadians * 0.5f), aspectRatio, nearClip, farClip); }
+		Matrix4 ViewAxes(const Vector3& position, const Vector3& right, const Vector3& up, const Vector3& forward) {
+			Matrix4 matrix = Identity();
+			matrix.values[0] = right.x; matrix.values[4] = right.y; matrix.values[8] = right.z; matrix.values[12] = -Dot(right, position);
+			matrix.values[1] = up.x; matrix.values[5] = up.y; matrix.values[9] = up.z; matrix.values[13] = -Dot(up, position);
+			matrix.values[2] = forward.x; matrix.values[6] = forward.y; matrix.values[10] = forward.z; matrix.values[14] = -Dot(forward, position);
+			return matrix;
+		}
+
 		Matrix4 ViewDirection(const Vector3& position, const Vector3& direction, const Vector3& upDirection) {
 			const Vector3 forward = Normalize(direction);
 			const Vector3 right = Normalize(Cross(upDirection, forward));
 			const Vector3 up = Cross(forward, right);
-			Matrix4 matrix = Identity();
-			matrix.values[0] = right.x;
-			matrix.values[4] = right.y;
-			matrix.values[8] = right.z;
-			matrix.values[12] = -Dot(right, position);
-			matrix.values[1] = up.x;
-			matrix.values[5] = up.y;
-			matrix.values[9] = up.z;
-			matrix.values[13] = -Dot(up, position);
-			matrix.values[2] = forward.x;
-			matrix.values[6] = forward.y;
-			matrix.values[10] = forward.z;
-			matrix.values[14] = -Dot(forward, position);
-			return matrix;
+			return ViewAxes(position, right, up, forward);
 		}
 
 		LightData CollectLights() {
@@ -794,6 +807,7 @@ namespace Sapphire::Graphics {
 				float farClip;
 				Vector3 planes[6]{};
 				float offsets[6]{};
+				Matrix4 view;
 			};
 
 			struct Basic {
@@ -828,52 +842,39 @@ namespace Sapphire::Graphics {
 					camera.far
 				};
 				PrepareFrustum(frustum);
+				frustum.view = ViewDirection(frustum.position, frustum.forward, frustum.up);
 				return frustum;
 			}
 
 			const Bounds& GetBounds(Mesh* mesh) {
+				auto& geometry = geometryBounds[mesh];
+				if (!geometry.ready || !geometry.revision.Matches(*mesh)) {
+					Bounds bounds{};
+					float maximumRadiusSquared = 0.0f;
+					if (!mesh->data.vertices.empty()) {
+						bounds = {mesh->data.vertices.front().position, mesh->data.vertices.front().position};
+						for (const auto& vertex : mesh->data.vertices) {
+							Include(bounds, vertex.position);
+							maximumRadiusSquared = std::max(maximumRadiusSquared, Dot(vertex.position, vertex.position));
+						}
+					}
+					geometry.bounds = bounds; geometry.radius = std::sqrt(maximumRadiusSquared);
+					geometry.revision.Set(*mesh); geometry.ready = true;
+					meshBounds.erase(mesh);
+				}
 				auto [entry, inserted] = meshBounds.try_emplace(mesh);
 				if (inserted) {
-					if (mesh->data.vertices.empty()) return entry->second;
-					entry->second.minimum = mesh->data.vertices.front().position;
-					entry->second.maximum = mesh->data.vertices.front().position;
-					float maximumRadiusSquared = 0.0f;
-					for (const auto& vertex : mesh->data.vertices) {
-						Include(entry->second, vertex.position);
-						if (mesh->instanced) maximumRadiusSquared = std::max(maximumRadiusSquared, Dot(vertex.position, vertex.position));
-					}
-				if (mesh->instanced) {
-					const float radius = std::sqrt(maximumRadiusSquared);
-					bool first = true;
-					for (const auto& instance : mesh->instances) {
-						const float extent = radius * std::max({std::abs(instance.scale.x), std::abs(instance.scale.y), std::abs(instance.scale.z)});
-						const Vector3 minimum = Subtract(instance.position, {extent, extent, extent});
-						const Vector3 maximum = Add(instance.position, {extent, extent, extent});
-						if (first) {
-							entry->second = {minimum, maximum};
-							first = false;
-						}
-						else {
-							Include(entry->second, minimum);
-							Include(entry->second, maximum);
+					Bounds bounds = geometry.bounds;
+					if (mesh->instanced && !mesh->data.vertices.empty()) {
+						bool first = true;
+						for (const auto& instance : mesh->instances) {
+							const float extent = geometry.radius * std::max({std::abs(instance.scale.x), std::abs(instance.scale.y), std::abs(instance.scale.z)});
+							const Vector3 minimum = Subtract(instance.position, {extent, extent, extent}), maximum = Add(instance.position, {extent, extent, extent});
+							if (first) { bounds = {minimum, maximum}; first = false; }
+							else { Include(bounds, minimum); Include(bounds, maximum); }
 						}
 					}
-				}
-					entry->second.minimum = Subtract(entry->second.minimum, mesh->vertexBoundsPadding);
-					entry->second.maximum = Add(entry->second.maximum, mesh->vertexBoundsPadding);
-					float displacementPadding = 0.0f;
-					for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) {
-						const auto& material = mesh->GetMaterial(index);
-						if (!material.displacementTexturePath.empty()) displacementPadding = std::max(displacementPadding, std::abs(material.displacementScale));
-					}
-					if (displacementPadding > 0.0f) {
-						entry->second.minimum.x -= displacementPadding;
-						entry->second.minimum.y -= displacementPadding;
-						entry->second.minimum.z -= displacementPadding;
-						entry->second.maximum.x += displacementPadding;
-						entry->second.maximum.y += displacementPadding;
-						entry->second.maximum.z += displacementPadding;
-					}
+					entry->second = mesh->data.vertices.empty() ? bounds : ExpandBounds(*mesh, bounds);
 				}
 				return entry->second;
 			}
@@ -891,15 +892,16 @@ namespace Sapphire::Graphics {
 
 		void PointShadowCasters(const std::vector<const RenderItem*>& items, const Vector3& position, float range, std::vector<const RenderItem*>& casters) {
 			casters.clear();
-			for (const auto* item : items) if (item->mesh->castShadows && IntersectsSphere(item->bounds, position, range)) casters.push_back(item);
+			for (const auto* item : items) if (item->state->mesh->castShadows && IntersectsSphere(item->state->bounds, position, range)) casters.push_back(item);
 		}
 
 		const Vector3 pointDirections[6] = {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}};
+		const Vector3 pointRights[6] = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}};
 		const Vector3 pointUps[6] = {{0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
 
 		ShadowMapData BuildPointShadowMap(const Vector3& position, float range, int face, const Matrix4& projection, float depthRange) {
 			ShadowMapData map{};
-			map.mvp = Multiply(projection, ViewDirection(position, pointDirections[face], pointUps[face]));
+			map.mvp = Multiply(projection, ViewAxes(position, pointRights[face], pointUps[face], pointDirections[face]));
 			map.depthRange = depthRange;
 			map.valid = true;
 			return map;
@@ -961,15 +963,15 @@ namespace Sapphire::Graphics {
 		}
 
 		const Bounds& LightBounds(const RenderItem& item, const Vector3& direction, const Vector3& right, const Vector3& up) {
-			if (!item.lightBoundsReady || item.shadowDirection.x != direction.x || item.shadowDirection.y != direction.y || item.shadowDirection.z != direction.z) {
-				const auto x = ProjectBounds(item.bounds, right);
-				const auto y = ProjectBounds(item.bounds, up);
-				const auto z = ProjectBounds(item.bounds, direction);
-				item.lightBounds = {{x.first, y.first, z.first}, {x.second, y.second, z.second}};
-				item.shadowDirection = direction;
-				item.lightBoundsReady = true;
+			if (!item.state->lightBoundsReady || item.state->shadowDirection.x != direction.x || item.state->shadowDirection.y != direction.y || item.state->shadowDirection.z != direction.z) {
+				const auto x = ProjectBounds(item.state->bounds, right);
+				const auto y = ProjectBounds(item.state->bounds, up);
+				const auto z = ProjectBounds(item.state->bounds, direction);
+				item.state->lightBounds = {{x.first, y.first, z.first}, {x.second, y.second, z.second}};
+				item.state->shadowDirection = direction;
+				item.state->lightBoundsReady = true;
 			}
-			return item.lightBounds;
+			return item.state->lightBounds;
 		}
 
 		Bounds EmptyShadowBounds() {
@@ -1027,7 +1029,7 @@ namespace Sapphire::Graphics {
 			const float centerY = std::round((receiver.minimum.y + receiver.maximum.y) * 0.5f / texel) * texel;
 			Bounds coverage{{centerX - radius, centerY - radius, receiver.minimum.z}, {centerX + radius, centerY + radius, receiver.maximum.z}};
 			for (const auto* item : items) {
-				if (!item->mesh->castShadows) continue;
+				if (!item->state->mesh->castShadows) continue;
 				const Bounds& projected = LightBounds(*item, basis.direction, basis.right, basis.up);
 				if (!ShadowCasterOverlaps(projected, coverage)) continue;
 				receiver.minimum.z = std::min(receiver.minimum.z, projected.minimum.z);
@@ -1050,7 +1052,7 @@ namespace Sapphire::Graphics {
 			Bounds cropped = EmptyShadowBounds();
 			cropped.maximum.z = receiver.maximum.z;
 			for (const auto* item : items) {
-				if (!item->mesh->castShadows) continue;
+				if (!item->state->mesh->castShadows) continue;
 				const Bounds& projected = LightBounds(*item, basis.direction, basis.right, basis.up);
 				if (!ShadowCasterOverlaps(projected, receiver)) continue;
 				Bounds overlap = projected;
@@ -1081,8 +1083,8 @@ namespace Sapphire::Graphics {
 					gpu.textures[index] = texture ? texture : whiteTexture;
 					if (texture && index > 0 && index < 5) gpu.flags |= 1u << (index - 1);
 				}
-				const auto opacity = maskedTextures.find(gpu.textures[0]);
-				gpu.masked = opacity != maskedTextures.end() && opacity->second;
+				const auto opacity = textureEntries.find(gpu.textures[0]);
+				gpu.masked = opacity != textureEntries.end() && opacity->second->masked;
 			}
 			++gpu.references;
 			return &gpu;
@@ -1096,46 +1098,51 @@ namespace Sapphire::Graphics {
 
 		GpuMesh& GetMesh(Mesh* mesh, std::uint64_t generation = 0);
 
+		SkinBoundsCache& ValidateSkinPairing(Mesh* mesh, Skeleton* skeleton) {
+			if (mesh->instanced) throw std::invalid_argument("Skinned meshes cannot be instanced");
+			if (!skeleton) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
+			auto& cache = skinBounds[mesh];
+			if (!cache.pairingValid || !cache.revision.Matches(*mesh) || cache.skeleton != skeleton || cache.boneCount != skeleton->bones.size()) {
+				mesh->data.Validate();
+				Detail::ValidateSkeletonIndices(mesh->data, *skeleton);
+				cache.revision.Set(*mesh); cache.skeleton = skeleton; cache.boneCount = skeleton->bones.size();
+				cache.pairingValid = true; cache.bindReady = false; cache.poseReady = false;
+			}
+			return cache;
+		}
+
 		const Bounds& GetSkinnedBounds(Mesh* mesh, Skeleton* skeleton) {
-			SkinBoundsCache& cache = skinBounds[mesh];
-			if (cache.meshRevision != mesh->revision || cache.vertices != mesh->data.vertices.data() || cache.weights != mesh->data.skinWeights.data() || cache.skeleton != skeleton || cache.boneBounds.size() != skeleton->bones.size()) {
-				mesh->ValidateSkeleton(*skeleton);
+			auto& cache = ValidateSkinPairing(mesh, skeleton);
+			const auto& inverseBind = skeleton->InverseBindMatrices();
+			const auto bindVersion = Detail::SkeletonAccess::BindVersion(*skeleton);
+			if (!cache.bindReady || cache.bindVersion != bindVersion) {
 				cache.boneBounds.assign(skeleton->bones.size(), EmptyBounds());
-				const auto& inverseBind = skeleton->InverseBindMatrices();
 				for (std::size_t vertexIndex = 0; vertexIndex < mesh->data.vertices.size(); ++vertexIndex) {
 					const auto& vertex = mesh->data.vertices[vertexIndex];
 					const auto& skin = mesh->data.skinWeights[vertexIndex];
-					for (int influence = 0; influence < 4; ++influence) {
-						if (!skin.weights[influence]) continue;
-						const std::size_t boneIndex = skin.boneIndices[influence];
-						Include(cache.boneBounds[boneIndex], TransformPoint(inverseBind[boneIndex], vertex.position));
-					}
+					for (int influence = 0; influence < 4; ++influence) if (skin.weights[influence]) Include(cache.boneBounds[skin.boneIndices[influence]], TransformPoint(inverseBind[skin.boneIndices[influence]], vertex.position));
 				}
-				cache.meshRevision = mesh->revision;
-				cache.vertices = mesh->data.vertices.data();
-				cache.weights = mesh->data.skinWeights.data();
-				cache.skeleton = skeleton;
-				cache.poseRevision = 0;
+				cache.bindVersion = bindVersion; cache.bindReady = true; cache.poseReady = false;
 			}
-			if (cache.poseRevision != skeleton->poseRevision) {
+			const auto& globals = skeleton->PoseGlobalMatrices();
+			const auto globalVersion = Detail::SkeletonAccess::GlobalVersion(*skeleton);
+			if (!cache.poseReady || cache.globalVersion != globalVersion) {
 				cache.posedBounds = EmptyBounds();
-				const auto& poseGlobals = skeleton->PoseGlobalMatrices();
 				for (std::size_t index = 0; index < cache.boneBounds.size(); ++index) {
-					const Bounds& boneBounds = cache.boneBounds[index];
-					if (boneBounds.minimum.x > boneBounds.maximum.x) continue;
-					const Bounds posedBoneBounds = TransformBounds(boneBounds, poseGlobals[index]);
-					Include(cache.posedBounds, posedBoneBounds.minimum);
-					Include(cache.posedBounds, posedBoneBounds.maximum);
+					const auto& bounds = cache.boneBounds[index];
+					if (bounds.minimum.x > bounds.maximum.x) continue;
+					const Bounds posed = TransformBounds(bounds, globals[index]);
+					Include(cache.posedBounds, posed.minimum); Include(cache.posedBounds, posed.maximum);
 				}
-				cache.poseRevision = skeleton->poseRevision;
+				cache.globalVersion = globalVersion; cache.poseReady = true;
 			}
 			return cache.posedBounds;
 		}
 
-		RenderItem PrepareDraw(Mesh* mesh, const Transform& transform, const CellKey& cell) {
+		DrawState PrepareDraw(Mesh* mesh, const Transform& transform, const CellKey& cell) {
 			Vector3 axes[3];
 			GetAxes(transform, axes);
-			RenderItem item{};
+			DrawState item{};
 			item.mesh = mesh;
 			item.skeleton = mesh->IsSkinned() && mesh->owner ? mesh->owner->GetComponent<Skeleton>() : nullptr;
 			item.model = Model(transform, axes);
@@ -1144,14 +1151,7 @@ namespace Sapphire::Graphics {
 			item.cellY = std::get<1>(cell);
 			item.cellZ = std::get<2>(cell);
 			Bounds localBounds = item.skeleton ? GetSkinnedBounds(mesh, item.skeleton) : Culling::GetBounds(mesh);
-			if (item.skeleton) {
-				localBounds.minimum = Subtract(localBounds.minimum, mesh->vertexBoundsPadding);
-				localBounds.maximum = Add(localBounds.maximum, mesh->vertexBoundsPadding);
-				float displacementPadding = 0.0f;
-				for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) if (!mesh->GetMaterial(index).displacementTexturePath.empty()) displacementPadding = std::max(displacementPadding, std::abs(mesh->GetMaterial(index).displacementScale));
-				localBounds.minimum = Subtract(localBounds.minimum, {displacementPadding, displacementPadding, displacementPadding});
-				localBounds.maximum = Add(localBounds.maximum, {displacementPadding, displacementPadding, displacementPadding});
-			}
+			if (item.skeleton) localBounds = ExpandBounds(*mesh, localBounds);
 			item.bounds = TransformBounds(localBounds, item.model);
 			const auto gpu = gpuMeshes.find(mesh);
 			item.gpu = gpu == gpuMeshes.end() ? nullptr : &gpu->second;
@@ -1162,22 +1162,24 @@ namespace Sapphire::Graphics {
 			item.firstIndex = section.firstIndex;
 			item.indexCount = section.indexCount;
 			item.materialIndex = section.materialIndex;
-			item.materialIndex = section.materialIndex;
 		}
 
 		void ReleaseMesh(Mesh* mesh, bool geometryOnly = false) {
 			meshBounds.erase(mesh);
+			geometryBounds.erase(mesh);
 			skinBounds.erase(mesh);
 			const auto entry = gpuMeshes.find(mesh);
 			if (entry == gpuMeshes.end()) return;
 			auto& gpuMesh = entry->second;
 			if (geometryOnly) {
 				gpuMesh.geometryDirty = true;
+				if (!gpuMesh.cpuGeometryDiscarded && (mesh->data.vertices.empty() || mesh->data.indices.empty())) gpuMesh.indexCount = 0;
 				return;
 			}
 			ReleaseBuffer(gpuDevice, gpuMesh.vertexBuffer);
 			ReleaseBuffer(gpuDevice, gpuMesh.indexBuffer);
 			ReleaseBuffer(gpuDevice, gpuMesh.instanceBuffer);
+			if (gpuMesh.instanceTransfer.buffer) ReleaseTransferBuffer(gpuDevice, gpuMesh.instanceTransfer.buffer);
 			ReleaseBuffer(gpuDevice, gpuMesh.skinBuffer);
 			gpuMesh.vertexBuffer = nullptr;
 			gpuMesh.indexBuffer = nullptr;
@@ -1187,24 +1189,27 @@ namespace Sapphire::Graphics {
 			gpuMeshes.erase(entry);
 		}
 
-		CellKey TriangleCell(const Vector3& a, const Vector3& b, const Vector3& c, int cellSize) {
-			if (cellSize <= 0) return {};
-			const Vector3 center = Scale(Add(Add(a, b), c), 1.0f / 3.0f);
-			return {static_cast<int>(std::floor(center.x / cellSize)), static_cast<int>(std::floor(center.y / cellSize)), static_cast<int>(std::floor(center.z / cellSize))};
+
+		const Vector3& SourcePosition(MeshSource& source, const Matrix4& model, std::uint32_t index) {
+			if (!source.positionReady[index]) {
+				source.preparedPositions[index] = TransformPoint(model, source.mesh->data.vertices[index].position);
+				source.positionReady[index] = 1;
+			}
+			return source.preparedPositions[index];
 		}
 
 		void PrepareSourceCells(MeshSource& source, const Object& object, int cellSize) {
 			const auto& data = source.mesh->data;
-			source.preparedPositions.clear();
+			source.preparedPositions.resize(data.vertices.size());
+			source.positionReady.assign(data.vertices.size(), 0);
 			source.triangleCells.clear();
 			source.cells.clear();
+			if (data.indices.empty()) return;
+			if (cellSize <= 0) { source.cells.insert(CellKey{}); return; }
 			const Matrix4 model = Model(object.transform);
-			source.preparedPositions.reserve(data.vertices.size());
-			for (const auto& vertex : data.vertices) source.preparedPositions.push_back(TransformPoint(model, vertex.position));
 			source.triangleCells.reserve(data.indices.size() / 3);
 			for (std::size_t index = 0; index + 2 < data.indices.size(); index += 3) {
-				const auto& positions = source.preparedPositions;
-				const CellKey cell = TriangleCell(positions[data.indices[index]], positions[data.indices[index + 1]], positions[data.indices[index + 2]], cellSize);
+				const CellKey cell = TriangleCell(SourcePosition(source, model, data.indices[index]), SourcePosition(source, model, data.indices[index + 1]), SourcePosition(source, model, data.indices[index + 2]), cellSize);
 				source.triangleCells.push_back(cell);
 				source.cells.insert(cell);
 			}
@@ -1213,142 +1218,123 @@ namespace Sapphire::Graphics {
 		void BuildStaticBatches(Scene& scene, bool rebuildAll) {
 			++meshRebuildCount;
 			std::vector<GpuMaterial*> retainedMaterials;
-			for (auto batch = staticBatches.begin(); batch != staticBatches.end();) {
-				Mesh* mesh = batch->get();
-				if (rebuildAll || dirtyCells.count(staticBatchCells.at(mesh))) {
-					const auto gpu = gpuMeshes.find(mesh);
-					if (gpu != gpuMeshes.end()) {
-						for (auto& material : gpu->second.materials) if (material.material) {
-							++material.material->references;
-							retainedMaterials.push_back(material.material);
-						}
+			struct RetainedMaterials {
+				std::vector<GpuMaterial*>& materials;
+				~RetainedMaterials() { for (auto* material : materials) ReleaseMaterial(material); }
+			} retained{retainedMaterials};
+			std::size_t destination = 0;
+			for (std::size_t index = 0; index < staticBatches.size(); ++index) {
+				auto& batch = staticBatches[index];
+				if (rebuildAll || dirtyCells.count(batch->cell)) {
+					const auto gpu = gpuMeshes.find(&batch->mesh);
+					if (gpu != gpuMeshes.end()) for (auto& material : gpu->second.materials) if (material.material) {
+						retainedMaterials.push_back(material.material);
+						++material.material->references;
 					}
-					ReleaseMesh(mesh);
-					staticBatchCells.erase(mesh);
-					staticBatchOwners.erase(mesh);
-					batch = staticBatches.erase(batch);
+					ReleaseMesh(&batch->mesh);
 				}
-				else ++batch;
+				else {
+					if (destination != index) staticBatches[destination] = std::move(batch);
+					++destination;
+				}
 			}
-			using GroupKey = std::tuple<Material, bool, bool>;
+			staticBatches.resize(destination);
+
+			using GroupKey = std::tuple<Material, bool, bool, bool>;
 			using BatchKey = std::tuple<int, int, int, std::size_t>;
 			std::map<GroupKey, std::size_t> groups;
 			std::vector<GroupKey> groupData;
-			using CellKey = std::tuple<int, int, int>;
-			struct BatchData { MeshData mesh; const Object* owner; };
+			struct BatchData { MeshData mesh; const Object* owner; Bounds bounds = EmptyBounds(); std::vector<const Object*> contributors; };
 			std::map<BatchKey, BatchData> batchData;
-			std::vector<Vector3> positions;
 			for (const auto& meshEntry : meshEntries) {
-				auto* object = meshEntry.object;
-				if (!object->renderStatic) continue;
-				Mesh* mesh = meshEntry.source->mesh;
-				if (mesh && mesh->instanced) continue;
-				if (!meshEntry.source->batched || !mesh || !IsBatchable(*mesh)) continue;
-				if (!mesh || mesh->data.vertices.empty() || mesh->data.indices.empty()) continue;
-				std::map<BatchKey, std::unordered_map<std::uint32_t, std::uint32_t>> vertexMaps;
 				auto& source = *meshEntry.source;
-				if (!rebuildAll) {
-					if (std::none_of(source.cells.begin(), source.cells.end(), [&](const CellKey& cell) { return dirtyCells.count(cell); })) continue;
-				}
+				if (!source.batched) continue;
+				Mesh* mesh = source.mesh;
+				const auto* object = meshEntry.object;
+				if (mesh->data.vertices.empty() || mesh->data.indices.empty()) continue;
+				if (!rebuildAll && std::none_of(source.cells.begin(), source.cells.end(), [&](const CellKey& cell) { return dirtyCells.count(cell); })) continue;
+				if (rebuildAll || (scene.cellSize > 0 && source.triangleCells.size() != mesh->data.indices.size() / 3) || source.positionReady.size() != mesh->data.vertices.size()) PrepareSourceCells(source, *object, scene.cellSize);
 				Vector3 axes[3];
 				GetAxes(object->transform, axes);
-				const Matrix4 model = Model(object->transform, axes);
-				const Matrix4 normal = NormalMatrix(object->transform, axes);
-				positions.clear();
-				if (!source.preparedPositions.empty()) positions.swap(source.preparedPositions);
-				else {
-					positions.reserve(mesh->data.vertices.size());
-					for (const auto& vertex : mesh->data.vertices) positions.push_back(TransformPoint(model, vertex.position));
-				}
-				std::vector<Vector3>().swap(source.preparedPositions);
-				const bool cacheCells = source.triangleCells.size() != mesh->data.indices.size() / 3;
-				if (cacheCells) source.triangleCells.reserve(mesh->data.indices.size() / 3);
-				const std::size_t sectionCount = mesh->sections.empty() ? 1 : mesh->sections.size();
-				std::size_t sectionGroup = std::numeric_limits<std::size_t>::max();
-				for (std::size_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
-					const MeshSection section = mesh->sections.empty() ? MeshSection{0, static_cast<std::uint32_t>(mesh->data.indices.size()), 0} : mesh->GetSection(sectionIndex);
-					sectionGroup = std::numeric_limits<std::size_t>::max();
+				const Matrix4 model = Model(object->transform, axes), normal = NormalMatrix(object->transform, axes);
+				const auto& padding = mesh->vertexBoundsPadding;
+				const Vector3 worldPadding{
+					std::abs(model.values[0]) * padding.x + std::abs(model.values[4]) * padding.y + std::abs(model.values[8]) * padding.z,
+					std::abs(model.values[1]) * padding.x + std::abs(model.values[5]) * padding.y + std::abs(model.values[9]) * padding.z,
+					std::abs(model.values[2]) * padding.x + std::abs(model.values[6]) * padding.y + std::abs(model.values[10]) * padding.z};
+				source.preparedNormals.resize(mesh->data.vertices.size());
+				source.normalReady.assign(mesh->data.vertices.size(), 0);
+				std::map<BatchKey, std::unordered_map<std::uint32_t, std::uint32_t>> vertexMaps;
+				for (std::size_t sectionIndex = 0; sectionIndex < mesh->SectionCount(); ++sectionIndex) {
+					const auto section = mesh->GetSection(sectionIndex);
+					std::size_t sectionGroup = std::numeric_limits<std::size_t>::max();
 					for (std::size_t index = section.firstIndex; index + 2 < static_cast<std::size_t>(section.firstIndex) + section.indexCount; index += 3) {
-					const std::uint32_t sourceIndices[3] = {mesh->data.indices[index], mesh->data.indices[index + 1], mesh->data.indices[index + 2]};
-					const Vector3 worldPositions[3] = {
-						positions[sourceIndices[0]],
-						positions[sourceIndices[1]],
-						positions[sourceIndices[2]]
-					};
-					const CellKey cellKey = cacheCells ? TriangleCell(worldPositions[0], worldPositions[1], worldPositions[2], scene.cellSize) : source.triangleCells[index / 3];
-					if (cacheCells) {
-						source.triangleCells.push_back(cellKey);
-						source.cells.insert(cellKey);
-					}
-					const auto [cellX, cellY, cellZ] = cellKey;
-					if (!rebuildAll && !dirtyCells.count(cellKey)) continue;
-					if (sectionGroup == std::numeric_limits<std::size_t>::max()) {
-						const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->castShadows};
-						const auto [groupEntry, groupInserted] = groups.try_emplace(group, groupData.size());
-						if (groupInserted) groupData.push_back(group);
-						sectionGroup = groupEntry->second;
-					}
-					const BatchKey key{cellX, cellY, cellZ, sectionGroup};
-					auto [batchEntry, insertedBatch] = batchData.try_emplace(key, BatchData{{}, object});
-					if (!insertedBatch && batchEntry->second.owner != object) batchEntry->second.owner = nullptr;
-					auto& output = batchEntry->second.mesh;
-					auto& vertexMap = vertexMaps[key];
-					for (int corner = 0; corner < 3; ++corner) {
-						auto [entry, inserted] = vertexMap.try_emplace(sourceIndices[corner], static_cast<std::uint32_t>(output.vertices.size()));
-						if (inserted) {
-							MeshVertex vertex = mesh->data.vertices[sourceIndices[corner]];
-							vertex.position = worldPositions[corner];
-							vertex.normal = TransformNormal(normal, vertex.normal);
-							output.vertices.push_back(vertex);
+						const CellKey cell = scene.cellSize > 0 ? source.triangleCells[index / 3] : CellKey{};
+						if (!rebuildAll && !dirtyCells.count(cell)) continue;
+						if (sectionGroup == std::numeric_limits<std::size_t>::max()) {
+							const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->castShadows, mesh->vertexAnimated};
+							const auto [entry, inserted] = groups.try_emplace(group, groupData.size());
+							if (inserted) groupData.push_back(group);
+							sectionGroup = entry->second;
 						}
-						output.indices.push_back(entry->second);
-					}
+						const auto [x, y, z] = cell;
+						const BatchKey key{x, y, z, sectionGroup};
+						auto [batchEntry, insertedBatch] = batchData.try_emplace(key, BatchData{{}, object});
+						if (!insertedBatch && batchEntry->second.owner != object) batchEntry->second.owner = nullptr;
+						if (batchEntry->second.contributors.empty() || batchEntry->second.contributors.back() != object) batchEntry->second.contributors.push_back(object);
+						auto& output = batchEntry->second.mesh;
+						auto& vertexMap = vertexMaps[key];
+						for (int corner = 0; corner < 3; ++corner) {
+							const auto sourceIndex = mesh->data.indices[index + corner];
+							auto [entry, inserted] = vertexMap.try_emplace(sourceIndex, static_cast<std::uint32_t>(output.vertices.size()));
+							if (inserted) {
+								MeshVertex vertex = mesh->data.vertices[sourceIndex];
+								vertex.position = SourcePosition(source, model, sourceIndex);
+								if (!source.normalReady[sourceIndex]) {
+									source.preparedNormals[sourceIndex] = TransformNormal(normal, vertex.normal);
+									source.normalReady[sourceIndex] = 1;
+								}
+								vertex.normal = source.preparedNormals[sourceIndex];
+								Include(batchEntry->second.bounds, Subtract(vertex.position, worldPadding));
+								Include(batchEntry->second.bounds, Add(vertex.position, worldPadding));
+								output.vertices.push_back(vertex);
+							}
+							output.indices.push_back(entry->second);
+						}
 					}
 				}
 			}
 			staticBatches.reserve(staticBatches.size() + batchData.size());
-			for (auto& [key, batchDataEntry] : batchData) {
-				auto& data = batchDataEntry.mesh;
-				auto batch = std::make_unique<Mesh>();
-				batch->data = std::move(data);
-				batch->sections.push_back({0, static_cast<std::uint32_t>(batch->data.indices.size()), 0});
+			for (auto& [key, output] : batchData) {
+				auto batch = std::make_unique<StaticBatch>();
+				batch->mesh.data = std::move(output.mesh);
+				batch->mesh.sections.push_back({0, static_cast<std::uint32_t>(batch->mesh.data.indices.size()), 0});
 				const auto& group = groupData[std::get<3>(key)];
-				batch->material = std::get<0>(group);
-				batch->cullBackfaces = std::get<1>(group);
-				batch->castShadows = std::get<2>(group);
-								const CellKey cellKey{std::get<0>(key), std::get<1>(key), std::get<2>(key)};
-				staticBatchCells.emplace(batch.get(), cellKey);
-				staticBatchOwners.emplace(batch.get(), batchDataEntry.owner);
-				Culling::GetBounds(batch.get());
-				GetMesh(batch.get());
-				batch->data = {};
+				batch->mesh.material = std::get<0>(group);
+				batch->mesh.cullBackfaces = std::get<1>(group);
+				batch->mesh.castShadows = std::get<2>(group);
+				batch->mesh.vertexAnimated = std::get<3>(group);
+				batch->cell = {std::get<0>(key), std::get<1>(key), std::get<2>(key)};
+				batch->owner = output.owner;
+				batch->contributors = std::move(output.contributors);
+				batch->state.mesh = &batch->mesh;
+				batch->state.model = Identity(); batch->state.normal = Identity();
+				batch->state.cellX = std::get<0>(batch->cell); batch->state.cellY = std::get<1>(batch->cell); batch->state.cellZ = std::get<2>(batch->cell);
+				batch->state.bounds = output.bounds;
+				batch->state.gpu = &GetMesh(&batch->mesh);
+				batch->draw.state = &batch->state;
+				SetDrawSection(batch->draw, batch->mesh.GetSection(0));
+				batch->state.gpu->cpuGeometryDiscarded = true;
+				batch->mesh.data = {};
 				staticBatches.push_back(std::move(batch));
 			}
-			staticDraws.clear();
-			staticDraws.reserve(staticBatches.size());
-			for (auto& batch : staticBatches) {
-				auto item = PrepareDraw(batch.get(), {}, staticBatchCells.at(batch.get()));
-				SetDrawSection(item, batch->GetSection(0));
-				staticDraws.push_back(item);
-			}
-			for (auto* material : retainedMaterials) ReleaseMaterial(material);
 		}
 
-		SDL_GPUBuffer* UploadBuffer(SDL_GPUBufferUsageFlags usage, const void* data, Uint32 size, SDL_GPUBuffer* existing = nullptr) {
+		SDL_GPUBuffer* UploadBuffer(SDL_GPUBufferUsageFlags usage, const void* data, Uint32 size, SDL_GPUBuffer* existing = nullptr, BufferTransferSlot* retained = nullptr) {
 			SDL_GPUBuffer* buffer = existing ? existing : CreateBuffer(gpuDevice, usage, size);
 			try {
 				BeginUploadAccounting(size);
-				TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, size)};
-				void* mappedData = SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false);
-				if (!mappedData) {
-					throw std::runtime_error(std::string("Map buffer transfer: ") + SDL_GetError());
-				}
-				std::memcpy(mappedData, data, size);
-				SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
-				SDL_GPUTransferBufferLocation source{transfer.buffer, 0};
-				SDL_GPUBufferRegion destination{buffer, 0, size};
-				SDL_UploadToGPUBuffer(BeginUploads(), &source, &destination, existing != nullptr);
-				transfer.RetainForUpload();
+				CopyBufferUpload(gpuDevice, BeginUploads(), buffer, data, size, existing != nullptr, retained);
 				return buffer;
 			}
 			catch (...) {
@@ -1402,6 +1388,13 @@ namespace Sapphire::Graphics {
 			textureInfo.num_levels = 1;
 			textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
 			return CreateTextureResource(gpuDevice, textureInfo);
+		}
+
+		SDL_GPUTexture* CreateLayerVisibilityTexture(Uint32 width, Uint32 height) {
+			SDL_GPUTextureCreateInfo info{};
+			info.type = SDL_GPU_TEXTURETYPE_2D; info.format = layerVisibilityFormat; info.usage = VisibilityTextureUsage();
+			info.width = width; info.height = height; info.layer_count_or_depth = info.num_levels = 1; info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+			return CreateTextureResource(gpuDevice, info);
 		}
 
 		bool EnsureFogVolumeTexture(Uint32 width, Uint32 height, Uint32 slices) {
@@ -1502,9 +1495,19 @@ namespace Sapphire::Graphics {
 			return (*gpu->source)[6] == (material.transparent ? "blended" : "masked");
 		}
 
-		void PrepareMaterial(GpuMeshMaterial& gpu, const Material& material) {
-			if (gpu.uniformsReady && gpu.cachedMaterial.Key() == material.Key()) return;
-			gpu.cachedMaterial = material;
+		void PrepareMaterial(GpuMeshMaterial& gpu, const Material& material, int mode, const std::shared_ptr<const Material>& snapshot) {
+			if (gpu.uniformsReady && gpu.mode == mode && gpu.preparedMasked == gpu.material->masked && (snapshot ? gpu.cachedMaterial == snapshot : gpu.cachedMaterial && gpu.cachedMaterial->Key() == material.Key())) return;
+			static const Material emptyMaterial;
+			const auto& previous = gpu.cachedMaterial ? *gpu.cachedMaterial : emptyMaterial;
+			const bool modeChanged = gpu.mode != mode;
+			const bool vertexChanged = modeChanged || previous.vertexModifierSource != material.vertexModifierSource;
+			const bool interfaceChanged = previous.fragmentNormalSource.empty() != material.fragmentNormalSource.empty() || gpu.preparedLayer != material.UsesSingleLayer();
+			if (vertexChanged || interfaceChanged) { gpu.mainVertex = nullptr; gpu.mainPipelines = {}; gpu.layerPipelines = {}; }
+			if (vertexChanged) { gpu.shadowVertex = nullptr; gpu.shadowPipelines = {}; }
+			if (modeChanged || previous.fragmentNormalSource != material.fragmentNormalSource || previous.depthSurfaceSource != material.depthSurfaceSource || gpu.preparedLayer != material.UsesSingleLayer() || gpu.preparedMasked != gpu.material->masked || gpu.preparedTransparent != material.transparent) { gpu.mainFragment = nullptr; gpu.mainPipelines = {}; }
+			if (gpu.preparedMasked != gpu.material->masked) { gpu.shadowFragment = nullptr; gpu.shadowPipelines = {}; }
+			gpu.mode = mode; gpu.preparedMasked = gpu.material->masked; gpu.preparedTransparent = material.transparent; gpu.preparedLayer = material.UsesSingleLayer();
+			gpu.cachedMaterial = snapshot ? snapshot : std::make_shared<Material>(material);
 			gpu.uniformsReady = true;
 			Uint32 materialFlags = gpu.material->flags;
 			if (material.normalScale <= 0.0f) materialFlags &= ~1u;
@@ -1534,11 +1537,12 @@ namespace Sapphire::Graphics {
 			GpuMesh& gpuMesh = gpuMeshes.try_emplace(mesh).first->second;
 			if (generation && gpuMesh.renderGeneration == generation) return gpuMesh;
 			const bool uploadGeometry = !gpuMesh.vertexBuffer || gpuMesh.geometryDirty;
+			if (!gpuMesh.cpuGeometryDiscarded && (mesh->data.vertices.empty() || mesh->data.indices.empty())) gpuMesh.indexCount = 0;
 			if (uploadGeometry && !mesh->data.vertices.empty() && !mesh->data.indices.empty()) {
 				mesh->Validate();
 				if (mesh->IsSkinned()) {
 					if (!mesh->owner || !mesh->owner->GetComponent<Skeleton>()) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
-					mesh->ValidateSkeleton(*mesh->owner->GetComponent<Skeleton>());
+					ValidateSkinPairing(mesh, mesh->owner->GetComponent<Skeleton>());
 				}
 				UploadMesh(mesh->data, gpuMesh);
 			}
@@ -1552,7 +1556,7 @@ namespace Sapphire::Graphics {
 				const Uint32 size = static_cast<Uint32>(mesh->instances.size() * sizeof(MeshInstance));
 				SDL_GPUBuffer* previous = gpuMesh.instanceBuffer;
 				SDL_GPUBuffer* reusable = gpuMesh.instanceCapacity >= size ? previous : nullptr;
-				SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh->instances.data(), size, reusable);
+				SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh->instances.data(), size, reusable, &gpuMesh.instanceTransfer);
 				if (!reusable) ReleaseBuffer(gpuDevice, previous);
 				gpuMesh.instanceBuffer = next;
 				gpuMesh.instanceCapacity = std::max(gpuMesh.instanceCapacity, size);
@@ -1578,7 +1582,13 @@ namespace Sapphire::Graphics {
 					gpuMaterial.material = next;
 					gpuMaterial.uniformsReady = false;
 				}
-				PrepareMaterial(gpuMaterial, material);
+				std::shared_ptr<const Material> snapshot;
+				if (mesh->owner) {
+					const auto source = meshSources.find(mesh->owner);
+					if (source != meshSources.end() && source->second.mesh == mesh && index < source->second.observedMaterials.size()) snapshot = source->second.observedMaterials[index];
+				}
+				PrepareMaterial(gpuMaterial, material, mesh->IsSkinned() ? 2 : mesh->instanced ? 1 : 0, snapshot);
+				gpuMaterial.sortKey = (gpuMaterial.material->masked ? 2 : 0) + (mesh->cullBackfaces ? 1 : 0);
 			}
 			gpuMesh.renderGeneration = generation;
 			return gpuMesh;
@@ -1586,34 +1596,49 @@ namespace Sapphire::Graphics {
 
 		GpuSkeleton& GetSkeleton(Skeleton* skeleton) {
 			GpuSkeleton& gpuSkeleton = gpuSkeletons[skeleton];
-			if (gpuSkeleton.poseRevision == skeleton->poseRevision && gpuSkeleton.poseBuffer) return gpuSkeleton;
 			const auto& matrices = skeleton->PoseMatrices();
+			const auto versions = Detail::SkeletonAccess::PaletteVersions(*skeleton);
+			if (gpuSkeleton.paletteVersions == versions && gpuSkeleton.poseBuffer) return gpuSkeleton;
 			if (matrices.empty()) throw std::invalid_argument("Skinned meshes require a skeleton with bones");
 			const Uint64 bytes = matrices.size() * sizeof(Math::Matrix4);
 			if (bytes > std::numeric_limits<Uint32>::max()) throw std::length_error("Skeleton pose exceeds GPU buffer size");
 			const Uint32 size = static_cast<Uint32>(bytes);
 			SDL_GPUBuffer* reusable = gpuSkeleton.poseCapacity >= size ? gpuSkeleton.poseBuffer : nullptr;
-			SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, matrices.data(), size, reusable);
+			SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, matrices.data(), size, reusable, &gpuSkeleton.poseTransfer);
 			if (!reusable) ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
 			gpuSkeleton.poseBuffer = next;
 			gpuSkeleton.poseCapacity = std::max(gpuSkeleton.poseCapacity, size);
-			gpuSkeleton.poseRevision = skeleton->poseRevision;
+			gpuSkeleton.paletteVersions = versions;
 			return gpuSkeleton;
 		}
 
+		void PrepareGpuDraw(DrawState& state, std::uint64_t generation) {
+			if (state.gpuGeneration == generation) return;
+			state.gpu = &GetMesh(state.mesh, generation);
+			state.gpuSkeleton = state.skeleton ? &GetSkeleton(state.skeleton) : nullptr;
+			state.gpuGeneration = generation;
+		}
+
 		bool UpdateBatchMaterial(const Object& object, const Mesh& mesh, const MeshSource& source) {
-			if (mesh.instanced || !mesh.materials.empty() || !mesh.sections.empty()) return false;
-			bool found = false;
+			if (mesh.instanced || source.observedMaterials.size() != mesh.MaterialCount()) return false;
+			std::vector<std::pair<StaticBatch*, const Material*>> updates;
 			for (const auto& batch : staticBatches) {
-				if (!source.cells.count(staticBatchCells.at(batch.get()))) continue;
-				if (staticBatchOwners.at(batch.get()) != &object) return false;
-				found = true;
+				if (std::find(batch->contributors.begin(), batch->contributors.end(), &object) == batch->contributors.end()) continue;
+				if (batch->owner != &object) return false;
+				const Material* replacement = nullptr;
+				for (std::size_t index = 0; index < source.observedMaterials.size(); ++index) {
+					if (source.observedMaterials[index]->Key() != batch->mesh.material.Key()) continue;
+					const auto& material = mesh.GetMaterial(index);
+					if (replacement && replacement->Key() != material.Key()) return false;
+					replacement = &material;
+				}
+				if (!replacement) return false;
+				updates.emplace_back(batch.get(), replacement);
 			}
-			if (!found) return false;
-			for (auto& batch : staticBatches) {
-				if (staticBatchOwners.at(batch.get()) != &object) continue;
-				batch->material = mesh.material;
-				GetMesh(batch.get());
+			if (updates.empty()) return false;
+			for (const auto& update : updates) {
+				update.first->mesh.material = *update.second;
+				GetMesh(&update.first->mesh);
 			}
 			return true;
 		}
@@ -1621,75 +1646,67 @@ namespace Sapphire::Graphics {
 		MeshSource* UpdateMeshSource(Object& object, int cellSize, bool rebuildAll) {
 			Mesh* mesh = object.GetComponent<Mesh>();
 			if (!mesh) return nullptr;
-			if (mesh->IsSkinned()) {
-				if (mesh->instanced) throw std::invalid_argument("Skinned meshes cannot be instanced");
-				Skeleton* skeleton = object.GetComponent<Skeleton>();
-				if (!skeleton) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
-				mesh->ValidateSkeleton(*skeleton);
-			}
+			Skeleton* skeleton = mesh->IsSkinned() ? object.GetComponent<Skeleton>() : nullptr;
+			if (mesh->IsSkinned() && (!skeleton || mesh->instanced)) throw std::invalid_argument(!skeleton ? "Skinned meshes require a skeleton on the same object" : "Skinned meshes cannot be instanced");
 			sceneTriangleCount += mesh->data.indices.size() / 3 * (mesh->instanced ? mesh->instances.size() : 1);
 			auto [entry, inserted] = meshSources.try_emplace(&object);
 			auto& source = entry->second;
-			source.body = object.GetComponent<PhysicsBody>();
 			source.seen = true;
-			const bool instancesChanged = inserted || source.instanceData != mesh->instances.data() || source.instanceCount != mesh->instances.size() || source.instanceRevision != mesh->instanceRevision || source.instanceGeometryRevision != mesh->revision;
-			if (instancesChanged) {
-				if (source.staticCaster) shadowChanges.push_back(source.shadowBounds);
-				meshBounds.erase(mesh);
-				source.drawReady = false;
-				source.instanceData = mesh->instances.data();
-				source.instanceCount = mesh->instances.size();
-				source.instanceRevision = mesh->instanceRevision;
-				source.instanceGeometryRevision = mesh->revision;
+			source.body = object.GetComponent<PhysicsBody>();
+			const bool meshChanged = inserted || source.mesh != mesh;
+			const bool geometryChanged = meshChanged || !source.geometry.Matches(*mesh);
+			const bool transformChanged = inserted || !SameTRS(source.observedTransform, object.transform);
+			const bool instancesChanged = meshChanged || source.observedInstanced != mesh->instanced || source.instanceData != mesh->instances.data() || source.instanceCount != mesh->instances.size() || source.instanceRevision != mesh->instanceRevision || source.instanceGeometryRevision != mesh->revision;
+			const bool sectionsChanged = inserted || !SameSections(source.observedSections, mesh->sections);
+			const bool paddingChanged = inserted || !SameVector(source.observedPadding, mesh->vertexBoundsPadding);
+			const bool flagsChanged = inserted || source.observedStatic != object.renderStatic || source.observedInstanced != mesh->instanced || source.observedCull != mesh->cullBackfaces || source.observedCast != mesh->castShadows || source.observedAnimated != mesh->vertexAnimated;
+			bool materialsChanged = inserted || source.observedMaterials.size() != mesh->MaterialCount();
+			bool shadowMaterialChanged = materialsChanged, displacementChanged = materialsChanged;
+			if (!materialsChanged) for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) {
+				const auto& before = *source.observedMaterials[index]; const auto& after = mesh->GetMaterial(index);
+				if (before.Key() == after.Key()) continue;
+				materialsChanged = true;
+				shadowMaterialChanged = shadowMaterialChanged || !SameShadowMaterial(before, after);
+				displacementChanged = displacementChanged || before.displacementTexturePath != after.displacementTexturePath || before.displacementScale != after.displacementScale;
 			}
-			const auto signature = MeshSignature(object, *mesh);
-			if (!inserted && source.signature == signature && !instancesChanged && (!rebuildAll || !source.batched)) return &source;
-			if (mesh->materials.empty()) {
-				if (mesh->material.HasShaderModifiers()) GetModifierPipelines(mesh->material, mesh->IsSkinned());
-			}
-			else for (const auto& material : mesh->materials) if (material.HasShaderModifiers()) GetModifierPipelines(material, mesh->IsSkinned());
-			const auto spatialSignature = SpatialSignature(object, *mesh);
-			const auto shadowSignature = ShadowSignature(object, *mesh);
-			const bool shadowChanged = inserted || source.shadowSignature != shadowSignature || instancesChanged;
-			const bool spatialChanged = inserted || source.spatialSignature != spatialSignature;
-			if (!rebuildAll && !shadowChanged && !spatialChanged && source.batched && IsBatchable(*mesh) && UpdateBatchMaterial(object, *mesh, source)) {
-				source.signature = signature;
-				return &source;
-			}
-			dirtyCells.insert(source.cells.begin(), source.cells.end());
-			if (shadowChanged && source.staticCaster) shadowChanges.push_back(source.shadowBounds);
+			const bool pairingChanged = geometryChanged || source.observedSkeleton != skeleton;
+			const bool spatialChanged = geometryChanged || transformChanged;
+			const bool shadowChanged = spatialChanged || instancesChanged || sectionsChanged || flagsChanged || paddingChanged || shadowMaterialChanged;
 			const bool batched = object.renderStatic && !mesh->instanced && IsBatchable(*mesh);
-			const auto geometrySignature = GeometrySignature(*mesh);
-			if (inserted || source.geometrySignature != geometrySignature) mesh->Validate();
-			else if (source.signature != signature) mesh->ValidateSections();
-			if (source.mesh && (source.mesh != mesh || source.batched != batched)) ReleaseMesh(source.mesh);
-			else if (!batched && source.geometrySignature != geometrySignature) ReleaseMesh(mesh, true);
-			const auto boundsSignature = BoundsSignature(*mesh);
-			if (source.boundsSignature != boundsSignature) {
-				meshBounds.erase(mesh);
-					source.boundsSignature = boundsSignature;
-			}
-			source.geometrySignature = geometrySignature;
-			source.spatialSignature = spatialSignature;
-			source.shadowSignature = shadowSignature;
+			const bool batchChanged = source.batched != batched || (batched && (geometryChanged || transformChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged || rebuildAll));
+			bool reusedBatchMaterial = false;
+			if (source.batched && batched && materialsChanged && !rebuildAll && !shadowChanged && !spatialChanged && !sectionsChanged && !flagsChanged && !paddingChanged) reusedBatchMaterial = UpdateBatchMaterial(object, *mesh, source);
+			if (batchChanged && !reusedBatchMaterial) dirtyCells.insert(source.cells.begin(), source.cells.end());
+			if (shadowChanged && source.staticCaster) shadowChanges.push_back(source.shadowBounds);
+			if (geometryChanged) mesh->Validate();
+			else if (sectionsChanged || materialsChanged) mesh->ValidateSections();
+			if (source.mesh && (meshChanged || source.batched != batched)) ReleaseMesh(source.mesh);
+			else if (!batched && geometryChanged) ReleaseMesh(mesh, true);
+			if (mesh->IsSkinned()) ValidateSkinPairing(mesh, skeleton);
+			if (geometryChanged || instancesChanged || paddingChanged || displacementChanged) meshBounds.erase(mesh);
+			if (geometryChanged && batched) { geometryBounds.erase(mesh); skinBounds.erase(mesh); }
+			if (pairingChanged || spatialChanged || instancesChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged) source.drawReady = false;
 			source.mesh = mesh;
-			source.signature = signature;
-			source.drawReady = false;
 			source.batched = batched;
 			source.staticCaster = object.renderStatic && mesh->castShadows && !mesh->vertexAnimated && !mesh->IsSkinned() && !mesh->data.vertices.empty() && !mesh->data.indices.empty();
-			if (source.staticCaster) {
+			if (source.staticCaster && (shadowChanged || inserted)) {
 				source.shadowBounds = TransformBounds(Culling::GetBounds(mesh), Model(object.transform));
-				if (shadowChanged) shadowChanges.push_back(source.shadowBounds);
+				shadowChanges.push_back(source.shadowBounds);
 			}
 			if (spatialChanged || rebuildAll || !batched) {
-				source.cells.clear();
-				source.triangleCells.clear();
-				source.preparedPositions.clear();
+				source.cells.clear(); source.triangleCells.clear(); source.positionReady.clear(); source.normalReady.clear();
 			}
-			if (batched && !rebuildAll && !mesh->data.indices.empty() && source.triangleCells.empty()) {
-				PrepareSourceCells(source, object, cellSize);
-				dirtyCells.insert(source.cells.begin(), source.cells.end());
+			if (batched && (spatialChanged || rebuildAll || source.cells.empty())) PrepareSourceCells(source, object, cellSize);
+			if (batchChanged && !reusedBatchMaterial) dirtyCells.insert(source.cells.begin(), source.cells.end());
+			source.geometry.Set(*mesh); source.observedTransform = object.transform;
+			if (materialsChanged) {
+				source.observedMaterials.resize(mesh->MaterialCount());
+				for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) if (!source.observedMaterials[index] || source.observedMaterials[index]->Key() != mesh->GetMaterial(index).Key()) source.observedMaterials[index] = std::make_shared<Material>(mesh->GetMaterial(index));
 			}
+			if (sectionsChanged) source.observedSections = mesh->sections;
+			source.observedStatic = object.renderStatic; source.observedInstanced = mesh->instanced; source.observedCull = mesh->cullBackfaces; source.observedCast = mesh->castShadows; source.observedAnimated = mesh->vertexAnimated;
+			source.observedPadding = mesh->vertexBoundsPadding; source.observedSkeleton = skeleton;
+			source.instanceData = mesh->instances.data(); source.instanceCount = mesh->instances.size(); source.instanceRevision = mesh->instanceRevision; source.instanceGeometryRevision = mesh->revision;
 			return &source;
 		}
 
@@ -1713,6 +1730,8 @@ namespace Sapphire::Graphics {
 		}
 
 		void UpdateSceneResources(Scene& scene) {
+			renderItems.clear(); staticItems.clear(); dynamicItems.clear(); visibleItems.clear(); shadowCasters.clear(); faceCasters.clear();
+			for (auto& state : pointShadowStates) { state.staticCasters.clear(); state.dynamicCasters.clear(); }
 			scene.UpdateWorldPartition();
 			const bool rebuildAll = batchCellSize != scene.cellSize;
 			shadowChanges.clear();
@@ -1742,8 +1761,9 @@ namespace Sapphire::Graphics {
 		void RenderShadowMap(SDL_GPUCommandBuffer* commandBuffer, SDL_GPUTexture* texture, const ShadowMapData& shadowMap, const std::vector<const RenderItem*>& items, float time, std::uint64_t generation, Uint8 layer = 0, bool cullBackfaces = true) {
 			if (!shadowMap.valid) return;
 			for (const auto* item : items) {
-				item->gpu = &GetMesh(item->mesh, generation);
-				if (item->skeleton) GetSkeleton(item->skeleton);
+				PrepareGpuDraw(*item->state, generation);
+				auto& material = item->state->gpu->materials.at(item->materialIndex);
+				ResolvePipeline(material, MeshPass::Shadow, cullBackfaces && item->state->mesh->cullBackfaces);
 			}
 			FlushUploads();
 			SDL_GPUDepthStencilTargetInfo depthInfo{};
@@ -1756,23 +1776,19 @@ namespace Sapphire::Graphics {
 			depthInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 			SDL_GPURenderPass* shadowPass = SDL_BeginGPURenderPass(commandBuffer, nullptr, 0, &depthInfo);
 			if (!shadowPass) throw std::runtime_error(std::string("Begin shadow render pass: ") + SDL_GetError());
+			RenderPassOwner shadowOwner{shadowPass};
 			SDL_GPUGraphicsPipeline* activePipeline = nullptr;
 			GpuMaterial* activeMaterial = nullptr;
 			BufferBindings buffers;
-			SkeletonBindings skeletonBindings;
 			for (const RenderItem* itemPointer : items) {
 				const RenderItem& item = *itemPointer;
-				Mesh* mesh = item.mesh;
-				if (!mesh->castShadows || !item.gpu || !item.gpu->indexCount || (mesh->instanced && !item.gpu->uploadedInstanceCount)) continue;
-				GpuMesh& gpuMesh = *item.gpu;
+				Mesh* mesh = item.state->mesh;
+				if (!mesh->castShadows || !item.state->gpu || !item.state->gpu->indexCount || (mesh->instanced && !item.state->gpu->uploadedInstanceCount)) continue;
+				GpuMesh& gpuMesh = *item.state->gpu;
 				const Material& material = mesh->GetMaterial(item.materialIndex);
 				GpuMeshMaterial& gpuMeshMaterial = gpuMesh.materials.at(item.materialIndex);
 				GpuMaterial* activeGpuMaterial = gpuMeshMaterial.material;
-				SDL_GPUGraphicsPipeline* meshPipeline = nullptr;
-				const int mode = item.skeleton ? 2 : mesh->instanced ? 1 : 0;
-				const bool modified = !material.vertexModifierSource.empty();
-				MeshPipelines& family = modified ? GetModifierPipelines(material, item.skeleton != nullptr) : meshPipelines;
-				meshPipeline = family.shadow[mode][activeGpuMaterial->masked ? 1 : 0][cullBackfaces && mesh->cullBackfaces ? 1 : 0];
+				SDL_GPUGraphicsPipeline* meshPipeline = gpuMeshMaterial.shadowPipelines[cullBackfaces && mesh->cullBackfaces ? 1 : 0];
 				if (meshPipeline != activePipeline) {
 					SDL_BindGPUGraphicsPipeline(shadowPass, meshPipeline);
 					activePipeline = meshPipeline;
@@ -1784,23 +1800,14 @@ namespace Sapphire::Graphics {
 					float uvTransform[4];
 					float modifierTime[4];
 				} uniforms{};
-				const Matrix4 mvp = Multiply(shadowMap.mvp, item.model);
+				const Matrix4 mvp = Multiply(shadowMap.mvp, item.state->model);
 				std::memcpy(uniforms.mvp, mvp.values, sizeof(uniforms.mvp));
-				std::memcpy(uniforms.model, item.model.values, sizeof(uniforms.model));
+				std::memcpy(uniforms.model, item.state->model.values, sizeof(uniforms.model));
 				uniforms.displacementParameters[0] = gpuMeshMaterial.displacementScale;
 				std::memcpy(uniforms.uvTransform, gpuMeshMaterial.uv, sizeof(uniforms.uvTransform));
 				uniforms.modifierTime[0] = time;
 				SDL_PushGPUVertexUniformData(commandBuffer, 0, &uniforms, sizeof(uniforms));
-				buffers.Bind(shadowPass, gpuMesh);
-				if (item.skeleton) {
-					SDL_GPUBufferBinding skinBinding{gpuMesh.skinBuffer, 0};
-					SDL_BindGPUVertexBuffers(shadowPass, 1, &skinBinding, 1);
-					skeletonBindings.Bind(shadowPass, GetSkeleton(item.skeleton));
-				}
-				else if (mesh->instanced) {
-					SDL_GPUBufferBinding instanceBinding{gpuMesh.instanceBuffer, 0};
-					SDL_BindGPUVertexBuffers(shadowPass, 1, &instanceBinding, 1);
-				}
+				buffers.Bind(shadowPass, *item.state);
 				SDL_GPUTextureSamplerBinding textureBinding{};
 				textureBinding.texture = activeGpuMaterial->textures[0];
 				textureBinding.sampler = sampler;
@@ -1817,7 +1824,6 @@ namespace Sapphire::Graphics {
 				++shadowDrawCount;
 				shadowTriangleCount += item.indexCount / 3 * (mesh->instanced ? mesh->instances.size() : 1);
 			}
-			SDL_EndGPURenderPass(shadowPass);
 		}
 
 		Uint32 RenderPointShadowMap(SDL_GPUCommandBuffer* commandBuffer, int slot, const PointLightData& light, const std::vector<const RenderItem*>& casters, float time, std::uint64_t generation) {
@@ -1829,7 +1835,7 @@ namespace Sapphire::Graphics {
 				faceCasters.clear();
 				Culling::Frustum frustum{light.position, Cross(pointUps[face], pointDirections[face]), pointUps[face], pointDirections[face], 1.0f, 1.0f, light.range};
 				Culling::PrepareFrustum(frustum);
-				for (const auto* item : casters) if (Culling::IsVisible(item->bounds, frustum)) faceCasters.push_back(item);
+				for (const auto* item : casters) if (Culling::IsVisible(item->state->bounds, frustum)) faceCasters.push_back(item);
 				if (faceCasters.empty()) continue;
 				faces |= 1u << face;
 				RenderShadowMap(commandBuffer, pointShadowTexture, BuildPointShadowMap(light.position, light.range, face, projection, depthRange), faceCasters, time, generation, static_cast<Uint8>(slot * 6 + face), false);
@@ -1843,8 +1849,8 @@ namespace Sapphire::Graphics {
 			Uint32 relevantMask = 0;
 			for (const auto* item : visibleItems) {
 				if (!unresolvedMask) break;
-				const Uint32 relevant = item->lightMask & unresolvedMask;
-				if (relevant && !item->mesh->GetMaterial(item->materialIndex).unlit) {
+				const Uint32 relevant = item->state->lightMask & unresolvedMask;
+				if (relevant && !item->state->mesh->GetMaterial(item->materialIndex).unlit) {
 					relevantMask |= relevant;
 					unresolvedMask &= ~relevant;
 				}
@@ -2003,6 +2009,11 @@ namespace Sapphire::Graphics {
 		TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, totalBytes)};
 		auto* mappedPixels = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false));
 		if (!mappedPixels) throw std::runtime_error(std::string("Map texture transfer buffer: ") + SDL_GetError());
+		struct MappedTransfer {
+			SDL_GPUDevice* device;
+			SDL_GPUTransferBuffer* buffer;
+			~MappedTransfer() { if (buffer) SDL_UnmapGPUTransferBuffer(device, buffer); }
+		} mappedTransfer{gpuDevice, transfer.buffer};
 		if (rowPitch == rowBytes) std::memcpy(mappedPixels, pixels, static_cast<std::size_t>(rowBytes) * height);
 		else for (int row = 0; row < height; ++row) std::memcpy(mappedPixels + static_cast<std::size_t>(row) * rowBytes, static_cast<const std::uint8_t*>(pixels) + static_cast<std::size_t>(row) * rowPitch, rowBytes);
 		float targetCoverage = 0.0f;
@@ -2021,15 +2032,6 @@ namespace Sapphire::Graphics {
 				const int previousWidth = std::max(1, width >> (level - 1));
 				const int previousHeight = std::max(1, height >> (level - 1));
 				const auto* sourcePixels = mappedPixels + previousOffset;
-				if (stride == 1) {
-					for (int y = 0; y < levelHeight; ++y) for (int x = 0; x < levelWidth; ++x) {
-						Uint32 sum = 0, samples = 0;
-						for (int sampleY = static_cast<std::int64_t>(y) * previousHeight / levelHeight; sampleY < (static_cast<std::int64_t>(y) + 1) * previousHeight / levelHeight; ++sampleY)
-							for (int sampleX = static_cast<std::int64_t>(x) * previousWidth / levelWidth; sampleX < (static_cast<std::int64_t>(x) + 1) * previousWidth / levelWidth; ++sampleX) { sum += sourcePixels[static_cast<std::size_t>(sampleY) * previousWidth + sampleX]; ++samples; }
-						destinationPixels[static_cast<std::size_t>(y) * levelWidth + x] = static_cast<std::uint8_t>((sum + samples / 2) / samples);
-					}
-				}
-				else {
 					static const auto linearColors = [] {
 			std::array<float, 256> colors{};
 			for (int value = 0; value < 256; ++value) {
@@ -2046,14 +2048,23 @@ namespace Sapphire::Graphics {
 			}
 			return colors;
 					}();
-							std::array<Uint32, 256> histogram{};
-				for (int y = 0; y < levelHeight; ++y) {
-					for (int x = 0; x < levelWidth; ++x) {
+				std::vector<int> xBounds(static_cast<std::size_t>(levelWidth) + 1), yBounds(static_cast<std::size_t>(levelHeight) + 1);
+				for (int x = 0; x <= levelWidth; ++x) xBounds[x] = static_cast<std::int64_t>(x) * previousWidth / levelWidth;
+				for (int y = 0; y <= levelHeight; ++y) yBounds[y] = static_cast<std::int64_t>(y) * previousHeight / levelHeight;
+				std::array<Uint32, 256> histogram{};
+				for (int y = 0; y < levelHeight; ++y) for (int x = 0; x < levelWidth; ++x) {
+					if (stride == 1) {
+						Uint32 sum = 0, samples = 0;
+						for (int sampleY = yBounds[y]; sampleY < yBounds[y + 1]; ++sampleY)
+							for (int sampleX = xBounds[x]; sampleX < xBounds[x + 1]; ++sampleX) { sum += sourcePixels[static_cast<std::size_t>(sampleY) * previousWidth + sampleX]; ++samples; }
+						destinationPixels[static_cast<std::size_t>(y) * levelWidth + x] = static_cast<std::uint8_t>((sum + samples / 2) / samples);
+					}
+					else {
 						float colors[3]{};
 						float alpha = 0.0f;
 						int samples = 0;
-						for (int sampleY = static_cast<std::int64_t>(y) * previousHeight / levelHeight; sampleY < (static_cast<std::int64_t>(y) + 1) * previousHeight / levelHeight; ++sampleY) {
-							for (int sampleX = static_cast<std::int64_t>(x) * previousWidth / levelWidth; sampleX < (static_cast<std::int64_t>(x) + 1) * previousWidth / levelWidth; ++sampleX) {
+						for (int sampleY = yBounds[y]; sampleY < yBounds[y + 1]; ++sampleY) {
+							for (int sampleX = xBounds[x]; sampleX < xBounds[x + 1]; ++sampleX) {
 								const auto* pixel = sourcePixels + (static_cast<std::size_t>(sampleY) * previousWidth + sampleX) * 4;
 								for (int channel = 0; channel < 3; ++channel) colors[channel] += linearColors[pixel[channel]] * pixel[3];
 								alpha += pixel[3];
@@ -2063,32 +2074,36 @@ namespace Sapphire::Graphics {
 						auto* pixel = destinationPixels + (static_cast<std::size_t>(y) * levelWidth + x) * 4;
 						for (int channel = 0; channel < 3; ++channel) pixel[channel] = encodedColors[std::clamp(static_cast<int>(std::round(alpha > 0.0f ? colors[channel] / alpha * 4095.0f : 0.0f)), 0, 4095)];
 						pixel[3] = static_cast<std::uint8_t>(std::round(alpha / samples));
-							if (masked) ++histogram[pixel[3]];
+						if (masked) ++histogram[pixel[3]];
 					}
 				}
 				if (masked) {
+					std::array<Uint32, 257> suffix{};
+					for (int alpha = 255; alpha >= 0; --alpha) suffix[alpha] = suffix[alpha + 1] + histogram[alpha];
 					float low = 0.0f, high = 256.0f, bestScale = 1.0f, bestError = std::numeric_limits<float>::max();
 					for (int iteration = 0; iteration < 14; ++iteration) {
 						const float scale = iteration == 0 ? 1.0f : (low + high) * 0.5f;
-						Uint32 covered = 0;
-						for (int alpha = 1; alpha < 256; ++alpha) if (alpha * scale >= 127.5f) covered += histogram[alpha];
+						int first = 1, end = 256;
+						while (first < end) {
+							const int middle = first + (end - first) / 2;
+							if (middle * scale >= 127.5f) end = middle;
+							else first = middle + 1;
+						}
+						const Uint32 covered = suffix[first];
 						const float coverage = static_cast<float>(covered) / (static_cast<std::uint64_t>(levelWidth) * levelHeight);
 						const float error = std::abs(coverage - targetCoverage);
-						if (error < bestError) {
-							bestError = error;
-							bestScale = scale;
-						}
+						if (error < bestError) { bestError = error; bestScale = scale; }
 						if (coverage < targetCoverage) low = scale;
 						else high = scale;
 					}
 					for (std::size_t pixel = 0; pixel < static_cast<std::size_t>(levelWidth) * levelHeight; ++pixel) destinationPixels[pixel * 4 + 3] = static_cast<std::uint8_t>(std::min(255.0f, std::round(destinationPixels[pixel * 4 + 3] * bestScale)));
-				}
 				}
 			}
 			previousOffset = offset;
 			offset += static_cast<std::uint64_t>(levelWidth) * levelHeight * stride;
 		}
 		SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
+		mappedTransfer.buffer = nullptr;
 		offset = 0;
 		for (Uint32 level = 0; level < uploadLevels; ++level) {
 			offset = (offset + 255u) & ~std::uint64_t{255};
@@ -2124,16 +2139,25 @@ namespace Sapphire::Graphics {
 		return UploadTexture(gpuDevice, width, height, pixels, srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4);
 	}
 
+	static void RegisterTexture(const std::string& key, SDL_GPUTexture* texture, bool masked) {
+		try {
+			auto [entry, inserted] = textures.emplace(key, CachedTexture{texture, 1, masked, nullptr});
+			if (!inserted) throw std::logic_error("Texture cache key is already registered");
+			entry->second.key = &entry->first;
+			try {
+				if (!textureEntries.emplace(texture, &entry->second).second) throw std::logic_error("Texture is already registered");
+			}
+			catch (...) { textures.erase(entry); throw; }
+		}
+		catch (...) { ReleaseTexture(gpuDevice, texture); throw; }
+	}
+
 	void EnsureGeneratedTexture(const std::string& name, int width, int height, std::vector<std::uint8_t> (*generate)()) {
 		if (textures.count(name)) return;
 		auto pixels = generate();
 		if (width <= 0 || height <= 0 || pixels.size() != static_cast<std::size_t>(width) * height * 4) throw std::invalid_argument("Invalid generated texture dimensions");
 		auto* texture = UploadTexture(gpuDevice, width, height, pixels.data(), SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, true);
-		try {
-			textureReferences.emplace(texture, 1);
-			textures.emplace(name, texture);
-		}
-		catch (...) { ReleaseTexture(gpuDevice, texture); throw; }
+		RegisterTexture(name, texture, false);
 	}
 
 	std::filesystem::path ResourcePath(std::string_view fileName) {
@@ -2148,15 +2172,15 @@ namespace Sapphire::Graphics {
 
 	SDL_GPUTexture* LoadTexture(std::string_view fileName, bool srgb, bool mipmaps, bool blended, bool singleChannel) {
 		if (fileName.substr(0, 10) == "generated:") {
-			auto* texture = textures.at(std::string(fileName));
-			++textureReferences.at(texture);
-			return texture;
+			auto& entry = textures.at(std::string(fileName));
+			++entry.references;
+			return entry.texture;
 		}
 		const std::string path = ResourcePath(fileName).string();
 		const std::string key = std::string(srgb ? "color:" : "data:") + (mipmaps ? "mips:" : "single:") + (blended ? "blended:" : "masked:") + (singleChannel ? "r8:" : "rgba8:") + path;
 		if (auto found = textures.find(key); found != textures.end()) {
-			++textureReferences[found->second];
-			return found->second;
+			++found->second.references;
+			return found->second.texture;
 		}
 		SDL_Surface* loadedSurface = SDL_LoadSurface(path.c_str());
 		if (!loadedSurface) return nullptr;
@@ -2189,27 +2213,18 @@ namespace Sapphire::Graphics {
 		}
 		catch (...) { SDL_DestroySurface(rgbaSurface); throw; }
 		SDL_DestroySurface(rgbaSurface);
-		if (texture) {
-			textures[key] = texture;
-			textureReferences[texture] = 1;
-			maskedTextures[texture] = masked;
-		}
+		if (texture) RegisterTexture(key, texture, masked);
 		return texture;
 	}
 
 	void ReleaseTexture(SDL_GPUDevice* device, SDL_GPUTexture* texture) {
 		if (!texture) return;
-		if (auto found = textureReferences.find(texture); found != textureReferences.end()) {
-			if (--found->second) return;
-			textureReferences.erase(found);
-			for (auto entry = textures.begin(); entry != textures.end(); ++entry) {
-				if (entry->second == texture) {
-					textures.erase(entry);
-					break;
-				}
-			}
+		if (auto found = textureEntries.find(texture); found != textureEntries.end()) {
+			CachedTexture* entry = found->second;
+			if (--entry->references) return;
+			textureEntries.erase(found);
+			textures.erase(*entry->key);
 		}
-		maskedTextures.erase(texture);
 		ReleaseAllocation(texture);
 		SDL_ReleaseGPUTexture(device, texture);
 	}
@@ -2253,7 +2268,8 @@ namespace Sapphire::Graphics {
 		bufferInfo.size = size;
 		SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(gpuDevice, &bufferInfo);
 		if (!buffer) throw std::runtime_error(std::string("Create GPU buffer: ") + SDL_GetError());
-		TrackAllocation(buffer, size, false);
+		try { TrackAllocation(buffer, size, false); }
+		catch (...) { SDL_ReleaseGPUBuffer(gpuDevice, buffer); throw; }
 		return buffer;
 	}
 
@@ -2317,98 +2333,15 @@ namespace Sapphire::Graphics {
 		return layouts.data();
 	}
 
-	void BuildMeshPipelines(MeshPipelines& family, int mode, SDL_GPUShader* vertex, SDL_GPUShader* shadowVertex, SDL_GPUShader* const (&fragments)[2], SDL_GPUShader* const (&shadowFragments)[2], SDL_GPUShader* layerFragment = nullptr) {
-		const MeshVertexLayout& layout = GetMeshVertexLayouts()[mode];
-		SDL_GPUColorTargetDescription color{};
-		color.format = pipelineColorFormat;
-		SDL_GPUGraphicsPipelineCreateInfo info{};
-		info.vertex_input_state.num_vertex_buffers = layout.bufferCount;
-		info.vertex_input_state.vertex_buffer_descriptions = layout.buffers;
-		info.vertex_input_state.num_vertex_attributes = layout.attributeCount;
-		info.vertex_input_state.vertex_attributes = layout.attributes;
-		info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-		info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-		info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-		info.depth_stencil_state.enable_depth_test = true;
-		info.depth_stencil_state.enable_depth_write = true;
-		info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
-		info.target_info.num_color_targets = 1;
-		info.target_info.color_target_descriptions = &color;
-		info.target_info.has_depth_stencil_target = true;
-		info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-		info.vertex_shader = vertex;
-		info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-		for (int masked = 0; masked < 2; ++masked) {
-			info.fragment_shader = fragments[masked];
-			for (int cull = 0; cull < 2; ++cull) {
-				info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-				family.main[mode][masked][cull] = CreatePipeline(gpuDevice, info);
-			}
-		}
-		color.blend_state = StraightAlphaBlendState();
-		info.depth_stencil_state.enable_depth_write = false;
-		info.fragment_shader = fragments[0];
-		for (int cull = 0; cull < 2; ++cull) {
-			info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-			family.transparent[mode][cull] = CreatePipeline(gpuDevice, info);
-		}
-		color.blend_state.enable_blend = false;
-		info.depth_stencil_state.enable_depth_write = true;
-		info.target_info.num_color_targets = 0;
-		info.target_info.color_target_descriptions = nullptr;
-		if (layerFragment) {
-			SDL_GPUColorTargetDescription visibility{};
-			visibility.format = layerVisibilityFormat;
-			info.target_info.num_color_targets = 1;
-			info.target_info.color_target_descriptions = &visibility;
-			info.fragment_shader = layerFragment;
-			for (int cull = 0; cull < 2; ++cull) {
-				info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-				family.layerDepth[mode][cull] = CreatePipeline(gpuDevice, info);
-			}
-			info.target_info.num_color_targets = 0;
-			info.target_info.color_target_descriptions = nullptr;
-		}
-		info.vertex_shader = shadowVertex;
-		info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
-		info.rasterizer_state.enable_depth_bias = true;
-		info.rasterizer_state.depth_bias_constant_factor = 2.0f;
-		info.rasterizer_state.depth_bias_slope_factor = shadowSlopeFactor;
-		for (int masked = 0; masked < 2; ++masked) {
-			info.fragment_shader = shadowFragments[masked];
-			for (int cull = 0; cull < 2; ++cull) {
-				info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-				family.shadow[mode][masked][cull] = CreatePipeline(gpuDevice, info);
-			}
-		}
-	}
-
-	void ReleaseMeshPipelines(MeshPipelines& family) {
-		for (auto& mode : family.main) for (auto& masked : mode) for (auto*& pipeline : masked) {
-			if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline);
-			pipeline = nullptr;
-		}
-		for (auto& mode : family.transparent) for (auto*& pipeline : mode) {
-			if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline);
-			pipeline = nullptr;
-		}
-		for (auto& mode : family.layerDepth) for (auto*& pipeline : mode) {
-			if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline);
-			pipeline = nullptr;
-		}
-		for (auto& mode : family.shadow) for (auto& masked : mode) for (auto*& pipeline : masked) {
-			if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline);
-			pipeline = nullptr;
-		}
-	}
 
 	void PrepareFogBackgroundPipeline() {
 		if (fogBackgroundPipeline) return;
-		SDL_GPUShader* vertex = CreateShaderFromSource(gpuDevice, fogBackgroundVertexShaderSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX);
-		SDL_GPUShader* fragment = CreateShaderFromSource(gpuDevice, fogBackgroundFragmentShaderSource.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2);
+		ShaderArrayOwner<2> shaders;
+		SDL_GPUShader*& vertex = shaders.shaders[0];
+		SDL_GPUShader*& fragment = shaders.shaders[1];
+		vertex = CreateShaderFromSource(gpuDevice, fogBackgroundVertexShaderSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX);
+		fragment = CreateShaderFromSource(gpuDevice, fogBackgroundFragmentShaderSource.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2);
 		if (!vertex || !fragment) {
-			if (vertex) SDL_ReleaseGPUShader(gpuDevice, vertex);
-			if (fragment) SDL_ReleaseGPUShader(gpuDevice, fragment);
 			throw std::runtime_error(std::string("Create volumetric fog background shaders: ") + SDL_GetError());
 		}
 		SDL_GPUColorTargetDescription colorTarget{};
@@ -2426,18 +2359,17 @@ namespace Sapphire::Graphics {
 		info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 		try { fogBackgroundPipeline = CreatePipeline(gpuDevice, info); }
 		catch (...) {
-			SDL_ReleaseGPUShader(gpuDevice, vertex);
-			SDL_ReleaseGPUShader(gpuDevice, fragment);
 			throw;
 		}
-		SDL_ReleaseGPUShader(gpuDevice, vertex);
-		SDL_ReleaseGPUShader(gpuDevice, fragment);
 	}
 
 	void PrepareColliderDebugPipeline() {
 		if (colliderDebugPipeline) return;
-		SDL_GPUShader* vertex = CreateShaderFromSource(gpuDevice, vertexSource, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
-		SDL_GPUShader* fragment = CreateShaderFromSource(gpuDevice, fragmentSource, SDL_GPU_SHADERSTAGE_FRAGMENT);
+		ShaderArrayOwner<2> shaders;
+		SDL_GPUShader*& vertex = shaders.shaders[0];
+		SDL_GPUShader*& fragment = shaders.shaders[1];
+		vertex = CreateShaderFromSource(gpuDevice, vertexSource, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+		fragment = CreateShaderFromSource(gpuDevice, fragmentSource, SDL_GPU_SHADERSTAGE_FRAGMENT);
 		if (!vertex || !fragment) throw std::runtime_error(std::string("Create collider debug shader: ") + SDL_GetError());
 		SDL_GPUVertexBufferDescription bufferDescription{0, sizeof(Vector3), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
 		SDL_GPUVertexAttribute attribute{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
@@ -2456,117 +2388,101 @@ namespace Sapphire::Graphics {
 		info.target_info.has_depth_stencil_target = true;
 		info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 		colliderDebugPipeline = CreatePipeline(gpuDevice, info);
-		SDL_ReleaseGPUShader(gpuDevice, vertex);
-		SDL_ReleaseGPUShader(gpuDevice, fragment);
 	}
 
 	namespace {
-	MeshPipelines& GetModifierPipelines(const Material& material, bool skinned) {
-		const std::string& vertexSource = material.vertexModifierSource;
-		const std::string& normalSource = material.fragmentNormalSource;
-		const std::string& surfaceSource = material.depthSurfaceSource;
-		const bool singleLayer = material.UsesSingleLayer();
-		auto [entry, inserted] = modifierPipelines.try_emplace(std::make_tuple(vertexSource, normalSource, surfaceSource, skinned, singleLayer));
-		if (!inserted) return entry->second;
-		auto& family = entry->second;
-		SDL_GPUShader* vertex[2]{};
-		SDL_GPUShader* shadowVertex[2]{};
-		SDL_GPUShader* skinnedVertex = nullptr;
-		SDL_GPUShader* skinnedShadowVertex = nullptr;
-		SDL_GPUShader* fragment[2]{};
-		SDL_GPUShader* shadowFragment[2]{};
-		SDL_GPUShader* layerFragment = nullptr;
-		auto releaseShaders = [&] {
-			for (auto* shader : vertex) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-			for (auto* shader : shadowVertex) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-			if (skinnedVertex) SDL_ReleaseGPUShader(gpuDevice, skinnedVertex);
-			if (skinnedShadowVertex) SDL_ReleaseGPUShader(gpuDevice, skinnedShadowVertex);
-			for (auto* shader : fragment) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-			for (auto* shader : shadowFragment) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-			if (layerFragment) SDL_ReleaseGPUShader(gpuDevice, layerFragment);
-		};
-		try {
-			const std::string layerVertexPrefix = singleLayer ? "#define SINGLE_LAYER 1\n" : "";
-			for (int instanced = 0; instanced < 2; ++instanced) {
-				const std::string prefix = std::string(instanced ? "#define INSTANCED 1\n" : "") + (vertexSource.empty() ? "" : "#define CUSTOM_MODIFIER 1\n") + (normalSource.empty() ? "" : "#define CUSTOM_FRAGMENT_NORMAL 1\n");
-				const std::string mainSource = prefix + layerVertexPrefix + deformationShaderSource + vertexSource + vertexShaderSource.substr(deformationShaderSource.size());
-				const std::string shadowSource = prefix + deformationShaderSource + vertexSource + shadowVertexShaderSource.substr(deformationShaderSource.size());
-				vertex[instanced] = CreateShaderFromSource(gpuDevice, mainSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 2);
-				shadowVertex[instanced] = CreateShaderFromSource(gpuDevice, shadowSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 1);
-				if (!vertex[instanced] || !shadowVertex[instanced]) throw std::runtime_error(std::string("Compile vertex modifier: ") + SDL_GetError());
+		SDL_GPUShader* AcquireStage(StageKind kind, const GpuMeshMaterial& gpu) {
+			const auto& material = *gpu.cachedMaterial;
+			const bool mainVertex = kind == StageKind::MainVertex, shadowVertex = kind == StageKind::ShadowVertex, mainFragment = kind == StageKind::MainFragment;
+			const bool vertex = mainVertex || shadowVertex;
+			const int mode = vertex ? gpu.mode : 0;
+			const bool masked = (mainFragment && !material.transparent) || kind == StageKind::ShadowFragment ? gpu.preparedMasked : false;
+			const bool normalInterface = mainVertex && !material.fragmentNormalSource.empty();
+			const bool singleLayer = (mainVertex || mainFragment) && material.UsesSingleLayer();
+			const std::string_view vertexSource = vertex ? std::string_view(material.vertexModifierSource) : std::string_view{};
+			const std::string_view normalSource = mainFragment ? std::string_view(material.fragmentNormalSource) : std::string_view{};
+			const std::string_view surfaceSource = mainFragment ? std::string_view(material.depthSurfaceSource) : std::string_view{};
+			const auto lookup = std::make_tuple(kind, mode, masked, normalInterface, singleLayer, vertexSource, normalSource, surfaceSource);
+			if (auto found = stageCache.find(lookup); found != stageCache.end()) return found->second;
+			std::string source;
+			Uint32 samplers = 0, uniforms = 0, storageBuffers = 0, storageTextures = 0;
+			if (vertex) {
+				source = mode == 1 ? "#define INSTANCED 1\n" : mode == 2 ? "#define SKINNED 1\n" : "";
+				if (!vertexSource.empty()) source += "#define CUSTOM_MODIFIER 1\n";
+				if (normalInterface) source += "#define CUSTOM_FRAGMENT_NORMAL 1\n";
+				if (singleLayer) source += "#define SINGLE_LAYER 1\n";
+				source += deformationShaderSource;
+				source += vertexSource;
+				source += (mainVertex ? vertexShaderSource : shadowVertexShaderSource).substr(deformationShaderSource.size());
+				samplers = 2; uniforms = mainVertex ? 2 : 1; storageBuffers = mode == 2 ? 1 : 0;
 			}
-			if (skinned) {
-				const std::string skinnedPrefix = std::string("#define SKINNED 1\n") + (vertexSource.empty() ? "" : "#define CUSTOM_MODIFIER 1\n") + (normalSource.empty() ? "" : "#define CUSTOM_FRAGMENT_NORMAL 1\n");
-				const std::string skinnedMainSource = skinnedPrefix + layerVertexPrefix + deformationShaderSource + vertexSource + vertexShaderSource.substr(deformationShaderSource.size());
-				const std::string skinnedShadowSource = skinnedPrefix + deformationShaderSource + vertexSource + shadowVertexShaderSource.substr(deformationShaderSource.size());
-				skinnedVertex = CreateShaderFromSource(gpuDevice, skinnedMainSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 2, 1);
-				skinnedShadowVertex = CreateShaderFromSource(gpuDevice, skinnedShadowSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 1);
-				if (!skinnedVertex || !skinnedShadowVertex) throw std::runtime_error(std::string("Compile skinned vertex modifier: ") + SDL_GetError());
-			}
-			if (singleLayer) {
-				layerFragment = CreateShaderFromSource(gpuDevice, layerDepthFragmentShaderSource, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
-				if (!layerFragment) throw std::runtime_error(std::string("Compile layer depth fragment shader: ") + SDL_GetError());
-			}
-			for (int masked = 0; masked < 2; ++masked) {
-				const std::string prefix = std::string(masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n") + (normalSource.empty() ? "" : "#define CUSTOM_FRAGMENT_NORMAL 1\n");
-				const std::string depthPrefix = surfaceSource.empty() ? "" : "#define CUSTOM_DEPTH_SURFACE 1\n";
+			else if (mainFragment) {
+				source = masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n";
+				if (!normalSource.empty()) source += "#define CUSTOM_FRAGMENT_NORMAL 1\n";
+				if (!surfaceSource.empty()) source += "#define CUSTOM_DEPTH_SURFACE 1\n";
 				const Uint32 layerSlot = surfaceSource.empty() ? 9 : 10;
-				const std::string layerPrefix = singleLayer ? "#define SINGLE_LAYER_VISIBILITY_SLOT " + std::to_string(layerSlot) + "\n" : "";
-				const std::string mainSource = prefix + depthPrefix + layerPrefix + fogCommonShaderSource + normalSource + surfaceSource + fragmentShaderSource.substr(fogCommonShaderSource.size());
-				fragment[masked] = CreateShaderFromSource(gpuDevice, mainSource.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, VisibilitySamplerCount(layerSlot, singleLayer), 2, 0, VisibilityStorageCount(singleLayer));
-				shadowFragment[masked] = CreateShaderFromSource(gpuDevice, (prefix + shadowFragmentShaderSource).c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, masked ? 1 : 0);
-				if (!fragment[masked] || !shadowFragment[masked]) throw std::runtime_error(std::string("Compile modifier pipeline fragment shader: ") + SDL_GetError());
+				if (singleLayer) source += "#define SINGLE_LAYER_VISIBILITY_SLOT " + std::to_string(layerSlot) + "\n";
+				source += fogCommonShaderSource; source += normalSource; source += surfaceSource;
+				source += fragmentShaderSource.substr(fogCommonShaderSource.size());
+				samplers = VisibilitySamplerCount(layerSlot, singleLayer); uniforms = 2; storageTextures = VisibilityStorageCount(singleLayer);
 			}
-			for (int instanced = 0; instanced < 2; ++instanced) BuildMeshPipelines(family, instanced, vertex[instanced], shadowVertex[instanced], fragment, shadowFragment, layerFragment);
-			if (skinned) BuildMeshPipelines(family, 2, skinnedVertex, skinnedShadowVertex, fragment, shadowFragment, layerFragment);
+			else if (kind == StageKind::ShadowFragment) { source = std::string(masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n") + shadowFragmentShaderSource; samplers = masked ? 1 : 0; }
+			else { source = layerDepthFragmentShaderSource; samplers = 1; uniforms = 1; }
+			ShaderArrayOwner<1> owner;
+			owner.shaders[0] = CreateShaderFromSource(gpuDevice, source.c_str(), vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, storageBuffers, storageTextures);
+			if (!owner.shaders[0]) throw std::runtime_error(std::string("Compile mesh shader stage: ") + SDL_GetError());
+			StageKey key{kind, mode, masked, normalInterface, singleLayer, std::string(vertexSource), std::string(normalSource), std::string(surfaceSource)};
+			auto [entry, inserted] = stageCache.emplace(std::move(key), owner.shaders[0]);
+			if (inserted) owner.shaders[0] = nullptr;
+			return entry->second;
 		}
-		catch (...) {
-			releaseShaders();
-			ReleaseMeshPipelines(family);
-			modifierPipelines.erase(entry);
-			throw;
+
+		SDL_GPUGraphicsPipeline* ResolvePipeline(GpuMeshMaterial& gpu, MeshPass pass, bool cull) {
+			auto& slot = pass == MeshPass::Shadow ? gpu.shadowPipelines[cull ? 1 : 0] : pass == MeshPass::Layer ? gpu.layerPipelines[cull ? 1 : 0] : gpu.mainPipelines[cull ? 1 : 0];
+			if (slot) return slot;
+			SDL_GPUShader *vertex, *fragment;
+			if (pass == MeshPass::Shadow) {
+				if (!gpu.shadowVertex) gpu.shadowVertex = AcquireStage(StageKind::ShadowVertex, gpu);
+				if (!gpu.shadowFragment) gpu.shadowFragment = AcquireStage(StageKind::ShadowFragment, gpu);
+				vertex = gpu.shadowVertex; fragment = gpu.shadowFragment;
+			}
+			else {
+				if (!gpu.mainVertex) gpu.mainVertex = AcquireStage(StageKind::MainVertex, gpu);
+				vertex = gpu.mainVertex;
+				if (pass == MeshPass::Layer) fragment = AcquireStage(StageKind::LayerFragment, gpu);
+				else { if (!gpu.mainFragment) gpu.mainFragment = AcquireStage(StageKind::MainFragment, gpu); fragment = gpu.mainFragment; }
+			}
+			const PipelineKey key{vertex, fragment, gpu.mode, pass, cull};
+			if (auto found = pipelineCache.find(key); found != pipelineCache.end()) return slot = found->second;
+			const auto& layout = GetMeshVertexLayouts()[gpu.mode];
+			SDL_GPUColorTargetDescription color{};
+			color.format = pass == MeshPass::Layer ? layerVisibilityFormat : pipelineColorFormat;
+			if (pass == MeshPass::Transparent) color.blend_state = StraightAlphaBlendState();
+			SDL_GPUGraphicsPipelineCreateInfo info{};
+			info.vertex_shader = vertex; info.fragment_shader = fragment;
+			info.vertex_input_state = {layout.buffers, layout.bufferCount, layout.attributes, layout.attributeCount};
+			info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+			info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+			info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
+			info.rasterizer_state.front_face = pass == MeshPass::Shadow ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+			if (pass == MeshPass::Shadow) { info.rasterizer_state.enable_depth_bias = true; info.rasterizer_state.depth_bias_constant_factor = 2.0f; info.rasterizer_state.depth_bias_slope_factor = shadowSlopeFactor; }
+			info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+			info.depth_stencil_state.enable_depth_test = true;
+			info.depth_stencil_state.enable_depth_write = pass != MeshPass::Transparent;
+			info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+			info.target_info.has_depth_stencil_target = true;
+			info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+			if (pass != MeshPass::Shadow) { info.target_info.num_color_targets = 1; info.target_info.color_target_descriptions = &color; }
+			PipelineOwner owner{CreatePipeline(gpuDevice, info)};
+			auto [entry, inserted] = pipelineCache.emplace(key, owner.pipeline);
+			if (inserted) owner.pipeline = nullptr;
+			return slot = entry->second;
 		}
-		releaseShaders();
-		return family;
-	}
 	}
 
 	bool Initialize(SDL_GPUDevice* device, SDL_Window* window) {
 		gpuDevice = device;
 		linearOutput = window && SDL_WindowSupportsGPUSwapchainComposition(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR) && SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, SDL_GPU_PRESENTMODE_VSYNC);
-		SDL_GPUShader* vertexShader = CreateShaderFromSource(gpuDevice, vertexShaderSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 2);
-		const std::string instanceVertexSource = "#define INSTANCED 1\n" + vertexShaderSource;
-		SDL_GPUShader* instanceVertexShader = CreateShaderFromSource(gpuDevice, instanceVertexSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 2);
-		SDL_GPUShader* fragmentShaders[2]{};
-		SDL_GPUShader* shadowVertexShader = CreateShaderFromSource(gpuDevice, shadowVertexShaderSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 1);
-		const std::string instanceShadowSource = "#define INSTANCED 1\n" + shadowVertexShaderSource;
-		SDL_GPUShader* instanceShadowShader = CreateShaderFromSource(gpuDevice, instanceShadowSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 1);
-		const std::string skinnedVertexSource = "#define SKINNED 1\n" + vertexShaderSource;
-		SDL_GPUShader* skinnedVertexShader = CreateShaderFromSource(gpuDevice, skinnedVertexSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 2, 1);
-		const std::string skinnedShadowSource = "#define SKINNED 1\n" + shadowVertexShaderSource;
-		SDL_GPUShader* skinnedShadowVertexShader = CreateShaderFromSource(gpuDevice, skinnedShadowSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 1);
-		SDL_GPUShader* shadowFragmentShaders[2]{};
-		for (int masked = 0; masked < 2; ++masked) {
-			const std::string define = masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n";
-			const std::string source = define + fragmentShaderSource;
-			const std::string shadowSource = define + shadowFragmentShaderSource;
-			fragmentShaders[masked] = CreateShaderFromSource(gpuDevice, source.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 2);
-			shadowFragmentShaders[masked] = CreateShaderFromSource(gpuDevice, shadowSource.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, masked ? 1 : 0);
-		}
-		const auto releaseShaders = [&]() {
-			if (vertexShader) SDL_ReleaseGPUShader(gpuDevice, vertexShader);
-			if (instanceVertexShader) SDL_ReleaseGPUShader(gpuDevice, instanceVertexShader);
-			if (shadowVertexShader) SDL_ReleaseGPUShader(gpuDevice, shadowVertexShader);
-			if (instanceShadowShader) SDL_ReleaseGPUShader(gpuDevice, instanceShadowShader);
-			if (skinnedVertexShader) SDL_ReleaseGPUShader(gpuDevice, skinnedVertexShader);
-			if (skinnedShadowVertexShader) SDL_ReleaseGPUShader(gpuDevice, skinnedShadowVertexShader);
-			for (auto* shader : fragmentShaders) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-			for (auto* shader : shadowFragmentShaders) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader);
-		};
-		if (!vertexShader || !instanceVertexShader || !shadowVertexShader || !instanceShadowShader || !skinnedVertexShader || !skinnedShadowVertexShader || !fragmentShaders[0] || !fragmentShaders[1] || !shadowFragmentShaders[0] || !shadowFragmentShaders[1]) {
-			releaseShaders();
-			return false;
-		}
 		try {
 			try {
 				const SDL_GPUTextureUsageFlags samplerUsage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
@@ -2641,22 +2557,23 @@ namespace Sapphire::Graphics {
 		pipelineColorFormat = colorTarget.format;
 		try { PrepareFogBackgroundPipeline(); }
 		catch (const std::exception& error) { SDL_Log("Volumetric fog background pass unavailable: %s", error.what()); }
-			for (int mode = 0; mode < 3; ++mode) BuildMeshPipelines(meshPipelines, mode, mode == 0 ? vertexShader : mode == 1 ? instanceVertexShader : skinnedVertexShader, mode == 0 ? shadowVertexShader : mode == 1 ? instanceShadowShader : skinnedShadowVertexShader, fragmentShaders, shadowFragmentShaders);
 		}
-		catch (...) {
-			releaseShaders();
-			throw;
-		}
-		releaseShaders();
+		catch (...) { throw; }
 		if (!whiteTexture || !sampler || !shadowSampler || !emptyShadowTexture) return false;
 		return true;
 	}
 
 	static void ReleaseSceneResources() {
+		renderItems.clear(); staticItems.clear(); dynamicItems.clear(); visibleItems.clear(); shadowCasters.clear(); faceCasters.clear();
+		for (auto& state : pointShadowStates) { state.staticCasters.clear(); state.dynamicCasters.clear(); }
 		while (!gpuMeshes.empty()) ReleaseMesh(gpuMeshes.begin()->first);
-		for (auto& [skeleton, gpuSkeleton] : gpuSkeletons) ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
+		for (auto& [skeleton, gpuSkeleton] : gpuSkeletons) {
+			ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
+			if (gpuSkeleton.poseTransfer.buffer) ReleaseTransferBuffer(gpuDevice, gpuSkeleton.poseTransfer.buffer);
+		}
 		gpuSkeletons.clear();
 		meshBounds.clear();
+		geometryBounds.clear();
 		skinBounds.clear();
 		meshSources.clear();
 		meshEntries.clear();
@@ -2665,9 +2582,6 @@ namespace Sapphire::Graphics {
 		dirtyCells.clear();
 		shadowChanges.clear();
 		staticBatches.clear();
-		staticDraws.clear();
-		staticBatchCells.clear();
-		staticBatchOwners.clear();
 		renderItems.clear();
 		staticItems.clear();
 		dynamicItems.clear();
@@ -2713,18 +2627,18 @@ namespace Sapphire::Graphics {
 	}
 
 	static auto SortDraws() {
-		const auto transparent = std::partition(visibleItems.begin(), visibleItems.end(), [](const RenderItem* item) { return !item->mesh->GetMaterial(item->materialIndex).transparent; });
+		const auto transparent = std::partition(visibleItems.begin(), visibleItems.end(), [](const RenderItem* item) { return !item->state->mesh->GetMaterial(item->materialIndex).transparent; });
 		std::sort(visibleItems.begin(), transparent, [](const RenderItem* left, const RenderItem* right) {
-			if (left->depthBucket != right->depthBucket) return left->depthBucket < right->depthBucket;
-			const auto* leftMaterial = left->gpu->materials[left->materialIndex].material;
-			const auto* rightMaterial = right->gpu->materials[right->materialIndex].material;
-			const int leftPipeline = (leftMaterial->masked ? 2 : 0) + (left->mesh->cullBackfaces ? 1 : 0);
-			const int rightPipeline = (rightMaterial->masked ? 2 : 0) + (right->mesh->cullBackfaces ? 1 : 0);
+			if (left->state->depthBucket != right->state->depthBucket) return left->state->depthBucket < right->state->depthBucket;
+			const auto* leftMaterial = left->state->gpu->materials[left->materialIndex].material;
+			const auto* rightMaterial = right->state->gpu->materials[right->materialIndex].material;
+			const int leftPipeline = left->state->gpu->materials[left->materialIndex].sortKey;
+			const int rightPipeline = right->state->gpu->materials[right->materialIndex].sortKey;
 			if (leftPipeline != rightPipeline) return leftPipeline < rightPipeline;
 			if (leftMaterial != rightMaterial) return std::less<const GpuMaterial*>{}(leftMaterial, rightMaterial);
-			return left->viewDepth < right->viewDepth;
+			return left->state->viewDepth < right->state->viewDepth;
 		});
-		std::sort(transparent, visibleItems.end(), [](const RenderItem* left, const RenderItem* right) { return left->viewDepth > right->viewDepth; });
+		std::sort(transparent, visibleItems.end(), [](const RenderItem* left, const RenderItem* right) { return left->state->viewDepth > right->state->viewDepth; });
 		return transparent;
 	}
 
@@ -2733,6 +2647,7 @@ namespace Sapphire::Graphics {
 			auto found = gpuSkeletons.find(skeleton);
 			if (found != gpuSkeletons.end()) {
 				ReleaseBuffer(gpuDevice, found->second.poseBuffer);
+				if (found->second.poseTransfer.buffer) ReleaseTransferBuffer(gpuDevice, found->second.poseTransfer.buffer);
 				gpuSkeletons.erase(found);
 			}
 		}
@@ -2752,6 +2667,8 @@ namespace Sapphire::Graphics {
 		if (++renderGeneration == 0) {
 			for (auto& [mesh, gpuMesh] : gpuMeshes) gpuMesh.renderGeneration = 0;
 			for (auto& [key, map] : staticShadowMaps) map.generation = 0;
+			for (auto& [object, source] : meshSources) { source.state.visibleGeneration = 0; source.state.gpuGeneration = 0; source.state.mvpGeneration = 0; }
+			for (auto& batch : staticBatches) { batch->state.visibleGeneration = 0; batch->state.gpuGeneration = 0; batch->state.mvpGeneration = 0; }
 			renderGeneration = 1;
 		}
 		EnsureShadowResolution(scene.shadowResolution);
@@ -2768,18 +2685,7 @@ namespace Sapphire::Graphics {
 		const bool pointShadowsActive = scene.shadowsEnabled && std::any_of(pointLights.begin(), pointLights.end(), [](const PointLightData& pointLight) { return pointLight.castShadows; });
 		const bool shadowsActive = directionalShadowsActive || pointShadowsActive;
 		EnsureDirectionalShadowTextures(directionalShadowsActive, directionalShadowsActive && light->renderStatic);
-		if (depthWidth != width || depthHeight != height) {
-			if (depthTexture) ReleaseTexture(gpuDevice, depthTexture);
-			if (sceneDepthTexture) ReleaseTexture(gpuDevice, sceneDepthTexture);
-			if (layerDepthTexture) ReleaseTexture(gpuDevice, layerDepthTexture);
-			if (layerVisibilityTexture) ReleaseTexture(gpuDevice, layerVisibilityTexture);
-			sceneDepthTexture = nullptr;
-			layerDepthTexture = nullptr;
-			layerVisibilityTexture = nullptr;
-			depthTexture = CreateDepthTexture(width, height);
-			depthWidth = width;
-			depthHeight = height;
-		}
+
 		renderItems.clear();
 		staticItems.clear();
 		dynamicItems.clear();
@@ -2790,10 +2696,11 @@ namespace Sapphire::Graphics {
 		Culling::Frustum frustum{};
 		if (scene.activeCamera && scene.activeCamera->owner) {
 			cameraTransform = CameraWorldTransform(*scene.activeCamera);
-			for (const auto& item : staticDraws) {
+			for (const auto& batch : staticBatches) {
+				const auto& item = batch->draw;
 				renderItems.push_back(&item);
 				if (shadowsActive) {
-					if (item.mesh->vertexAnimated) dynamicItems.push_back(&item);
+					if (item.state->mesh->vertexAnimated) dynamicItems.push_back(&item);
 					else staticItems.push_back(&item);
 				}
 			}
@@ -2801,7 +2708,7 @@ namespace Sapphire::Graphics {
 				const Object* object = entry.object;
 				auto& source = *entry.source;
 				Mesh* mesh = source.mesh;
-				if (!mesh || mesh->data.vertices.empty() || mesh->data.indices.empty() || (mesh->instanced && mesh->instances.empty()) || (object->renderStatic && !mesh->instanced && IsBatchable(*mesh))) continue;
+				if (!mesh || mesh->data.vertices.empty() || mesh->data.indices.empty() || (mesh->instanced && mesh->instances.empty()) || source.batched) continue;
 				Transform transform = object->transform;
 				if (auto* body = source.body) {
 					const float alpha = Time::interpolationAlpha;
@@ -2810,9 +2717,9 @@ namespace Sapphire::Graphics {
 				if (!object->renderStatic || mesh->IsSkinned() || !source.drawReady) {
 					const CellKey cell{scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.x / scene.cellSize)) : 0, scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.y / scene.cellSize)) : 0, scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.z / scene.cellSize)) : 0};
 					source.draws.clear();
-					const RenderItem common = PrepareDraw(mesh, transform, cell);
+					source.state = PrepareDraw(mesh, transform, cell);
 					for (std::size_t sectionIndex = 0; sectionIndex < mesh->SectionCount(); ++sectionIndex) {
-						auto item = common;
+						RenderItem item{&source.state};
 						SetDrawSection(item, mesh->GetSection(sectionIndex));
 						source.draws.push_back(item);
 					}
@@ -2831,20 +2738,25 @@ namespace Sapphire::Graphics {
 			const Uint64 cullingStart = SDL_GetTicksNS();
 			for (const auto* itemPointer : renderItems) {
 				const RenderItem& item = *itemPointer;
-				item.lightMask = 0;
-				item.shadowDetail = nullptr;
-				if (!Culling::IsVisible(item.bounds, frustum)) continue;
-				for (std::size_t index = 0; index < pointLights.size(); ++index) if (IntersectsSphere(item.bounds, pointLights[index].position, pointLights[index].range)) item.lightMask |= 1u << index;
-				const Vector3 center = Scale(Add(item.bounds.minimum, item.bounds.maximum), 0.5f);
-				item.viewDepth = Dot(Subtract(center, frustum.position), frustum.forward);
-				const float nearDepth = ProjectBounds(item.bounds, frustum.forward).first - Dot(frustum.position, frustum.forward);
-				item.depthBucket = std::floor(nearDepth / std::max(scene.cellSize, 1));
+				if (item.state->visibleGeneration != renderGeneration) {
+					item.state->visibleGeneration = renderGeneration;
+					item.state->lightMask = 0;
+					item.state->shadowDetail = nullptr;
+					item.state->visible = Culling::IsVisible(item.state->bounds, frustum);
+					if (item.state->visible) {
+						for (std::size_t index = 0; index < pointLights.size(); ++index) if (IntersectsSphere(item.state->bounds, pointLights[index].position, pointLights[index].range)) item.state->lightMask |= 1u << index;
+						const Vector3 center = Scale(Add(item.state->bounds.minimum, item.state->bounds.maximum), 0.5f);
+						item.state->viewDepth = Dot(Subtract(center, frustum.position), frustum.forward);
+						const float nearDepth = ProjectBounds(item.state->bounds, frustum.forward).first - Dot(frustum.position, frustum.forward);
+						item.state->depthBucket = std::floor(nearDepth / std::max(scene.cellSize, 1));
+					}
+				}
+				if (!item.state->visible) continue;
 				visibleItems.push_back(&item);
 			}
 			cullingTimeNanoseconds = SDL_GetTicksNS() - cullingStart;
 			for (const auto* item : visibleItems) {
-				item->gpu = &GetMesh(item->mesh, renderGeneration);
-				if (item->skeleton) GetSkeleton(item->skeleton);
+				PrepareGpuDraw(*item->state, renderGeneration);
 			}
 			FlushUploads();
 			if (directionalShadowsActive) {
@@ -2863,14 +2775,14 @@ namespace Sapphire::Graphics {
 						fallbackShadowReady = true;
 					}
 					for (const auto* item : visibleItems) {
-						if (item->mesh->GetMaterial(item->materialIndex).unlit) continue;
-						const CellKey key{item->cellX, item->cellY, item->cellZ};
+						if (item->state->mesh->GetMaterial(item->materialIndex).unlit) continue;
+						const CellKey key{item->state->cellX, item->state->cellY, item->state->cellZ};
 						auto& map = staticShadowMaps[key];
-						item->shadowDetail = &map;
+						item->state->shadowDetail = &map;
 						if (map.generation == renderGeneration) continue;
 						map.generation = renderGeneration;
 						if (map.ready) continue;
-						map.data = BuildStaticShadowMap(direction, item->cellX, item->cellY, item->cellZ, scene.cellSize, staticItems, casters);
+						map.data = BuildStaticShadowMap(direction, item->state->cellX, item->state->cellY, item->state->cellZ, scene.cellSize, staticItems, casters);
 						if (map.data.valid) {
 							if (!map.texture) map.texture = CreateShadowTexture(shadowMapResolution);
 							RenderShadowMap(commandBuffer, map.texture, map.data, casters, frameTime, renderGeneration);
@@ -2891,7 +2803,8 @@ namespace Sapphire::Graphics {
 		RenderPointShadows(scene, commandBuffer, frameTime, renderGeneration);
 		Uint32 colliderDebugVertices = 0;
 		if (scene.debugMode && scene.activeCamera) {
-			const std::vector<Vector3> lines = Physics::ColliderDebugLines(scene);
+			const auto& lines = Physics::PreparedColliderDebugLines(scene);
+			if (lines.size() > std::numeric_limits<Uint32>::max() / sizeof(Vector3)) throw std::length_error("Collider debug lines exceed GPU buffer size");
 			if (!lines.empty()) {
 				PrepareColliderDebugPipeline();
 				const Uint32 bytes = static_cast<Uint32>(lines.size() * sizeof(Vector3));
@@ -2900,7 +2813,7 @@ namespace Sapphire::Graphics {
 					colliderDebugBuffer = nullptr;
 					colliderDebugCapacity = bytes;
 				}
-				colliderDebugBuffer = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, lines.data(), bytes, colliderDebugBuffer);
+				colliderDebugBuffer = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, lines.data(), bytes, colliderDebugBuffer, &colliderDebugTransfer);
 				colliderDebugVertices = static_cast<Uint32>(lines.size());
 				FlushUploads();
 			}
@@ -3031,8 +2944,8 @@ namespace Sapphire::Graphics {
 			frame.pointLightShadowBias[index][1] = std::max(pointLights[index].source->radius, 0.0001f);
 		}
 		frame.fogParameters[0] = static_cast<float>(pointLights.size());
-		const Matrix4 view = scene.activeCamera ? ViewDirection(frustum.position, frustum.forward, frustum.up) : Identity();
-		Matrix4 projection = scene.activeCamera ? Perspective(scene.activeCamera->fieldOfView, aspectRatio, scene.activeCamera->near, scene.activeCamera->far) : Identity();
+		const Matrix4 view = scene.activeCamera ? frustum.view : Identity();
+		Matrix4 projection = scene.activeCamera ? PerspectiveFromTangent(frustum.tanHalfFov, aspectRatio, scene.activeCamera->near, scene.activeCamera->far) : Identity();
 		if (scene.activeCamera) projection.values[0] = -projection.values[0];
 		const Matrix4 viewProjection = Multiply(projection, view);
 		if (volumetricFogActive) {
@@ -3042,7 +2955,7 @@ namespace Sapphire::Graphics {
 		for (std::size_t index = 0; index < pointLights.size(); ++index)
 			fogComputeUniforms.frame.pointLightColorIntensity[index][3] *= std::max(0.0f, pointLights[index].source->fogIntensity);
 		fogComputeUniforms.densityInputCount[0] = densityInputCount;
-		if (!pointLights.empty() && (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices)) {
+		if (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices) {
 			const float fogLogRange = std::log(farClip / nearClip);
 			for (Uint32 slice = 0; slice < frameFogSlices; ++slice) {
 				fogSliceDistances[slice] = nearClip * std::exp(fogLogRange * (static_cast<float>(slice) + 0.5f) / frameFogSlices);
@@ -3051,7 +2964,9 @@ namespace Sapphire::Graphics {
 			fogSliceFar = farClip;
 			fogSliceDistanceCount = frameFogSlices;
 		}
+		for (Uint32 slice = 0; slice < frameFogSlices; ++slice) fogComputeUniforms.sliceDistances[slice / 4][slice % 4] = fogSliceDistances[slice];
 		for (Uint32 index = 0; index < pointLights.size(); ++index) {
+			if (fogComputeUniforms.frame.pointLightColorIntensity[index][3] <= 0.0f) continue;
 			const auto& point = pointLights[index];
 			const float centerDistance = Length(Subtract(point.position, cameraTransform.position));
 			const float margin = std::max(0.001f, (centerDistance + point.range) * 0.0001f);
@@ -3101,12 +3016,12 @@ namespace Sapphire::Graphics {
 			SDL_PushGPUComputeUniformData(commandBuffer, 0, &fogComputeUniforms, sizeof(fogComputeUniforms));
 			SDL_GPUComputePass* fogPass = SDL_BeginGPUComputePass(commandBuffer, &fogWrite, 1, nullptr, 0);
 			if (fogPass) {
+				ComputePassOwner fogOwner{fogPass};
 				SDL_BindGPUComputePipeline(fogPass, fogComputePipeline);
 				SDL_GPUTextureSamplerBinding densityBindings[maxFogDensityInputs]{};
 				for (Uint32 index = 0; index < maxFogDensityInputs; ++index) densityBindings[index] = {densityTextures[index] ? densityTextures[index] : emptyFogVolumeTexture, fogSampler};
 				SDL_BindGPUComputeSamplers(fogPass, 0, densityBindings, maxFogDensityInputs);
 				SDL_DispatchGPUCompute(fogPass, (frameFogWidth + 7) / 8, (frameFogHeight + 7) / 8, 1);
-				SDL_EndGPUComputePass(fogPass);
 			}
 			else {
 				SDL_Log("Volumetric fog compute pass unavailable: %s", SDL_GetError());
@@ -3117,39 +3032,59 @@ namespace Sapphire::Graphics {
 				volumetricFogSupported = false;
 			}
 		}
+		bool needsSceneDepth = false, needsSingleLayer = false;
+		for (const auto* item : visibleItems) {
+			auto& prepared = item->state->gpu->materials.at(item->materialIndex);
+			ResolvePipeline(prepared, prepared.preparedTransparent ? MeshPass::Transparent : MeshPass::Opaque, item->state->mesh->cullBackfaces);
+			if (prepared.preparedLayer) ResolvePipeline(prepared, MeshPass::Layer, item->state->mesh->cullBackfaces);
+			needsSceneDepth = needsSceneDepth || !prepared.cachedMaterial->depthSurfaceSource.empty();
+			needsSingleLayer = needsSingleLayer || prepared.preparedLayer;
+		}
+
+		if (depthWidth != width || depthHeight != height) {
+			struct DepthReplacements {
+				std::array<SDL_GPUTexture*, 4> textures{};
+				~DepthReplacements() { for (auto* texture : textures) if (texture) ReleaseTexture(gpuDevice, texture); }
+			} next;
+			next.textures[0] = CreateDepthTexture(width, height);
+			if (needsSceneDepth) next.textures[1] = CreateDepthTexture(width, height, true);
+			if (needsSingleLayer) { next.textures[2] = CreateDepthTexture(width, height); next.textures[3] = CreateLayerVisibilityTexture(width, height); }
+			if (depthTexture) ReleaseTexture(gpuDevice, depthTexture);
+			if (sceneDepthTexture) ReleaseTexture(gpuDevice, sceneDepthTexture);
+			if (layerDepthTexture) ReleaseTexture(gpuDevice, layerDepthTexture);
+			if (layerVisibilityTexture) ReleaseTexture(gpuDevice, layerVisibilityTexture);
+			depthTexture = next.textures[0]; sceneDepthTexture = next.textures[1]; layerDepthTexture = next.textures[2]; layerVisibilityTexture = next.textures[3];
+			next.textures = {};
+			depthWidth = width; depthHeight = height;
+		}
+
 		const auto transparent = SortDraws();
+		Uint64 nextLayerInstance = 1;
+		for (auto draw = transparent; draw != visibleItems.end(); ++draw) {
+			const auto& item = **draw;
+			const auto& prepared = item.state->gpu->materials.at(item.materialIndex);
+			item.layerBase = 0;
+			if (!prepared.preparedLayer) continue;
+			const Uint32 count = item.state->mesh->instanced ? item.state->gpu->uploadedInstanceCount : 1;
+			if (count && nextLayerInstance + count - 1 > std::numeric_limits<Uint32>::max()) throw std::overflow_error("Too many single-layer instances in one frame");
+			item.layerBase = static_cast<Uint32>(nextLayerInstance);
+			nextLayerInstance += count;
+		}
 		auto makeObjectUniforms = [&](const RenderItem& item, const GpuMeshMaterial& material) {
 			ObjectUniforms uniforms{};
-			const Matrix4 mvp = Multiply(viewProjection, item.model);
-			std::memcpy(uniforms.mvp, mvp.values, sizeof(uniforms.mvp));
-			std::memcpy(uniforms.model, item.model.values, sizeof(uniforms.model));
-			std::memcpy(uniforms.normal, item.normal.values, sizeof(uniforms.normal));
+			if (item.state->mvpGeneration != renderGeneration) {
+				item.state->mvp = Multiply(viewProjection, item.state->model);
+				item.state->mvpGeneration = renderGeneration;
+			}
+			std::memcpy(uniforms.mvp, item.state->mvp.values, sizeof(uniforms.mvp));
+			std::memcpy(uniforms.model, item.state->model.values, sizeof(uniforms.model));
+			std::memcpy(uniforms.normal, item.state->normal.values, sizeof(uniforms.normal));
 			uniforms.displacementParameters[0] = material.displacementScale;
 			std::memcpy(uniforms.uvTransform, material.uv, sizeof(uniforms.uvTransform));
 			uniforms.modifierTime[0] = frameTime;
 			return uniforms;
 		};
-		auto bindMeshBuffers = [](SDL_GPURenderPass* pass, const RenderItem& item, BufferBindings& buffers, SkeletonBindings& skeletons) {
-			const GpuMesh& gpu = *item.gpu;
-			buffers.Bind(pass, gpu);
-			if (item.skeleton) {
-				const SDL_GPUBufferBinding skinBinding{gpu.skinBuffer, 0};
-				SDL_BindGPUVertexBuffers(pass, 1, &skinBinding, 1);
-				skeletons.Bind(pass, GetSkeleton(item.skeleton));
-			}
-			else if (item.mesh->instanced) {
-				const SDL_GPUBufferBinding instanceBinding{gpu.instanceBuffer, 0};
-				SDL_BindGPUVertexBuffers(pass, 1, &instanceBinding, 1);
-			}
-		};
-		Uint64 nextLayerInstance = 1;
-		auto assignLayerInstance = [&](ObjectUniforms& uniforms, Uint32 instanceCount) {
-			if (nextLayerInstance + instanceCount - 1 > std::numeric_limits<Uint32>::max()) {
-				throw std::overflow_error("Too many single-layer instances in one frame");
-			}
-			uniforms.layerParameters[0] = static_cast<Uint32>(nextLayerInstance);
-			nextLayerInstance += instanceCount;
-		};
+
 		float shadowBasis[3][4]{};
 		if (directionalShadowsActive) {
 			const auto& basis = GetShadowBasis(light->direction);
@@ -3160,22 +3095,31 @@ namespace Sapphire::Graphics {
 				shadowBasis[index][2] = axes[index].z;
 			}
 		}
-		SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
-		if (std::any_of(transparent, visibleItems.end(), [](const RenderItem* item) {
-			return item->mesh->GetMaterial(item->materialIndex).UsesSingleLayer();
-		})) {
-			if (!layerDepthTexture) layerDepthTexture = CreateDepthTexture(width, height);
-			if (!layerVisibilityTexture) {
-				SDL_GPUTextureCreateInfo visibility{};
-				visibility.type = SDL_GPU_TEXTURETYPE_2D;
-				visibility.format = layerVisibilityFormat;
-				visibility.usage = VisibilityTextureUsage();
-				visibility.width = width;
-				visibility.height = height;
-				visibility.layer_count_or_depth = visibility.num_levels = 1;
-				visibility.sample_count = SDL_GPU_SAMPLECOUNT_1;
-				layerVisibilityTexture = CreateTextureResource(gpuDevice, visibility);
+		auto prepareShadowTerms = [&](ShadowMapData& map) {
+			if (!map.termsReady || std::memcmp(map.preparedBasis, shadowBasis, sizeof(shadowBasis)) != 0) {
+				map.terms.scale[0] = map.terms.scale[1] = map.terms.scale[2] = 0.0f;
+				map.terms.offset[0] = map.terms.offset[1] = map.terms.offset[2] = 0.0f;
+				if (map.valid) {
+					const float* matrix = map.mvp.values;
+					for (int axis = 0; axis < 3; ++axis) {
+						const float value = matrix[axis] * shadowBasis[axis][0] + matrix[axis + 4] * shadowBasis[axis][1] + matrix[axis + 8] * shadowBasis[axis][2];
+						map.terms.scale[axis] = value * (axis == 0 ? 0.5f : axis == 1 ? -0.5f : 1.0f);
+					}
+					map.terms.offset[0] = 0.5f + matrix[12] * 0.5f; map.terms.offset[1] = 0.5f - matrix[13] * 0.5f; map.terms.offset[2] = matrix[14];
+				}
+				std::memcpy(map.preparedBasis, shadowBasis, sizeof(shadowBasis)); map.termsReady = true;
 			}
+			map.terms.parameters[1] = directionalShadowsActive ? std::max(light->shadowBias, 0.0f) / std::max(map.depthRange, 0.01f) : 0.0f;
+			map.terms.parameters[2] = 1.0f / shadowMapResolution;
+		};
+		ShadowMapData emptyMap{};
+		prepareShadowTerms(emptyMap); prepareShadowTerms(fallbackShadowMap); prepareShadowTerms(dynamicMap);
+		for (auto& [key, map] : staticShadowMaps) prepareShadowTerms(map.data);
+
+		if (needsSingleLayer) {
+			SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
+			if (!layerDepthTexture) layerDepthTexture = CreateDepthTexture(width, height);
+			if (!layerVisibilityTexture) layerVisibilityTexture = CreateLayerVisibilityTexture(width, height);
 			SDL_GPUColorTargetInfo visibilityInfo{};
 			visibilityInfo.texture = layerVisibilityTexture;
 			visibilityInfo.load_op = SDL_GPU_LOADOP_CLEAR;
@@ -3189,44 +3133,44 @@ namespace Sapphire::Graphics {
 			layerInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 			auto* layerPass = SDL_BeginGPURenderPass(commandBuffer, &visibilityInfo, 1, &layerInfo);
 			if (!layerPass) throw std::runtime_error(std::string("Begin transparent layer depth pass: ") + SDL_GetError());
+			RenderPassOwner layerOwner{layerPass};
+			SDL_GPUGraphicsPipeline* activePipeline = nullptr;
+			GpuMaterial* activeMaterial = nullptr;
 			BufferBindings buffers;
-			SkeletonBindings skeletons;
 			for (auto draw = transparent; draw != visibleItems.end(); ++draw) {
 				const RenderItem& item = **draw;
-				const Mesh& mesh = *item.mesh;
+				const Mesh& mesh = *item.state->mesh;
 				const Material& material = mesh.GetMaterial(item.materialIndex);
 				if (!material.UsesSingleLayer()) continue;
-				const auto& gpuMaterial = item.gpu->materials.at(item.materialIndex);
-				auto& family = GetModifierPipelines(material, item.skeleton != nullptr);
-				const int mode = item.skeleton ? 2 : mesh.instanced ? 1 : 0;
-				SDL_BindGPUGraphicsPipeline(layerPass, family.layerDepth[mode][mesh.cullBackfaces ? 1 : 0]);
-				const Uint32 instanceCount = mesh.instanced ? item.gpu->uploadedInstanceCount : 1;
+				const auto& gpuMaterial = item.state->gpu->materials.at(item.materialIndex);
+				auto* pipeline = gpuMaterial.layerPipelines[mesh.cullBackfaces ? 1 : 0];
+				if (activePipeline != pipeline) { SDL_BindGPUGraphicsPipeline(layerPass, pipeline); activePipeline = pipeline; }
+				const Uint32 instanceCount = mesh.instanced ? item.state->gpu->uploadedInstanceCount : 1;
 				auto uniforms = makeObjectUniforms(item, gpuMaterial);
-				assignLayerInstance(uniforms, instanceCount);
+				uniforms.layerParameters[0] = item.layerBase;
 				SDL_PushGPUVertexUniformData(commandBuffer, 0, &uniforms, sizeof(uniforms));
 				const float opacity[4] = {gpuMaterial.fragment.lightingParameters[1]};
 				SDL_PushGPUFragmentUniformData(commandBuffer, 0, opacity, sizeof(opacity));
 				const auto& textures = gpuMaterial.material->textures;
 				const SDL_GPUTextureSamplerBinding vertexBindings[] = {{textures[4], sampler}, {textures[5], sampler}};
 				const SDL_GPUTextureSamplerBinding fragmentBinding{textures[0], sampler};
-				SDL_BindGPUVertexSamplers(layerPass, 0, vertexBindings, 2);
-				SDL_BindGPUFragmentSamplers(layerPass, 0, &fragmentBinding, 1);
-				bindMeshBuffers(layerPass, item, buffers, skeletons);
+				if (activeMaterial != gpuMaterial.material) {
+					SDL_BindGPUVertexSamplers(layerPass, 0, vertexBindings, 2);
+					SDL_BindGPUFragmentSamplers(layerPass, 0, &fragmentBinding, 1);
+					activeMaterial = gpuMaterial.material;
+				}
+				buffers.Bind(layerPass, *item.state);
 				SDL_DrawGPUIndexedPrimitives(layerPass, item.indexCount, instanceCount, item.firstIndex, 0, 0);
 				++drawCallCount;
 			}
-			SDL_EndGPURenderPass(layerPass);
 		}
-		nextLayerInstance = 1;
 		SDL_PushGPUFragmentUniformData(commandBuffer, 1, &frame, sizeof(frame));
 		SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
-		const bool needsSceneDepth = std::any_of(visibleItems.begin(), visibleItems.end(), [](const RenderItem* item) {
-			return !item->mesh->GetMaterial(item->materialIndex).depthSurfaceSource.empty();
-		});
+
 		auto depthBoundary = visibleItems.end();
 		if (needsSceneDepth) {
 			depthBoundary = std::stable_partition(visibleItems.begin(), transparent, [](const RenderItem* item) {
-				const auto& material = item->mesh->GetMaterial(item->materialIndex);
+				const auto& material = item->state->mesh->GetMaterial(item->materialIndex);
 				return !material.excludeFromSceneDepth && material.depthSurfaceSource.empty();
 			});
 			if (!sceneDepthTexture) sceneDepthTexture = CreateDepthTexture(width, height, true);
@@ -3250,6 +3194,8 @@ namespace Sapphire::Graphics {
 		depthInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 		SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commandBuffer, &colorInfo, 1, &depthInfo);
 		if (!pass) throw std::runtime_error(std::string("Begin main render pass: ") + SDL_GetError());
+		std::optional<RenderPassOwner> passOwner;
+		passOwner.emplace(pass);
 		if (volumetricFogActive) {
 			struct BackgroundUniforms { float color[4]; } backgroundUniforms{{scene.backgroundColor.x, scene.backgroundColor.y, scene.backgroundColor.z, 1.0f}};
 			SDL_PushGPUFragmentUniformData(commandBuffer, 0, &backgroundUniforms, sizeof(backgroundUniforms));
@@ -3263,46 +3209,45 @@ namespace Sapphire::Graphics {
 		std::array<SDL_GPUTexture*, 9> activeTextures{};
 		GpuMaterial* activeMaterial = nullptr;
 		BufferBindings buffers;
-		SkeletonBindings skeletonBindings;
 		for (auto draw = visibleItems.begin(); draw != visibleItems.end(); ++draw) {
 			if (draw == depthBoundary) {
-				SDL_EndGPURenderPass(pass);
+				passOwner.reset();
 				SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commandBuffer);
 				if (!copy) throw std::runtime_error(std::string("Begin scene depth copy: ") + SDL_GetError());
+				std::optional<CopyPassOwner> copyOwner;
+				copyOwner.emplace(copy);
 				SDL_GPUTextureLocation source{}, destination{};
 				source.texture = depthTexture;
 				destination.texture = sceneDepthTexture;
 				SDL_CopyGPUTextureToTexture(copy, &source, &destination, width, height, 1, false);
-				SDL_EndGPUCopyPass(copy);
+				copyOwner.reset();
 				colorInfo.load_op = SDL_GPU_LOADOP_LOAD;
 				depthInfo.load_op = SDL_GPU_LOADOP_LOAD;
 				depthInfo.store_op = SDL_GPU_STOREOP_DONT_CARE;
 				pass = SDL_BeginGPURenderPass(commandBuffer, &colorInfo, 1, &depthInfo);
 				if (!pass) throw std::runtime_error(std::string("Resume main render pass: ") + SDL_GetError());
+				passOwner.emplace(pass);
 				SDL_PushGPUFragmentUniformData(commandBuffer, 1, &frame, sizeof(frame));
 				SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
 				activePipeline = nullptr;
 				activeTextures = {};
 				activeMaterial = nullptr;
 				buffers = {};
-				skeletonBindings = {};
 			}
 			const RenderItem& item = **draw;
-			Mesh* mesh = item.mesh;
-			const StaticShadowMap* detail = item.shadowDetail;
+			Mesh* mesh = item.state->mesh;
+			const StaticShadowMap* detail = mesh->GetMaterial(item.materialIndex).unlit ? nullptr : item.state->shadowDetail;
 			const bool staticEnabled = directionalShadowsActive && light->renderStatic;
-			const ShadowMapData maps[3] = {detail ? detail->data : ShadowMapData{}, fallbackShadowMap, dynamicMap};
+			const ShadowMapData* maps[3] = {detail ? &detail->data : &emptyMap, &fallbackShadowMap, &dynamicMap};
 			const bool enabled[3] = {staticEnabled && detail && detail->data.valid, staticEnabled && fallbackShadowMap.valid, directionalShadowsActive && dynamicMap.valid};
-			GpuMesh& gpuMesh = *item.gpu;
+			GpuMesh& gpuMesh = *item.state->gpu;
 			const Material& material = mesh->GetMaterial(item.materialIndex);
 			GpuMeshMaterial& gpuMeshMaterial = gpuMesh.materials.at(item.materialIndex);
 			GpuMaterial* activeGpuMaterial = gpuMeshMaterial.material;
 			SDL_GPUGraphicsPipeline* meshPipeline = nullptr;
 			const bool blended = material.transparent;
 			const bool singleLayer = material.UsesSingleLayer();
-			MeshPipelines& family = material.HasShaderModifiers() ? GetModifierPipelines(material, item.skeleton != nullptr) : meshPipelines;
-			const int mode = item.skeleton ? 2 : mesh->instanced ? 1 : 0;
-			meshPipeline = blended ? family.transparent[mode][mesh->cullBackfaces ? 1 : 0] : family.main[mode][activeGpuMaterial->masked ? 1 : 0][mesh->cullBackfaces ? 1 : 0];
+			meshPipeline = gpuMeshMaterial.mainPipelines[mesh->cullBackfaces ? 1 : 0];
 			if (meshPipeline != activePipeline) {
 				SDL_BindGPUGraphicsPipeline(pass, meshPipeline);
 				activePipeline = meshPipeline;
@@ -3310,30 +3255,22 @@ namespace Sapphire::Graphics {
 			visibleTriangles += item.indexCount / 3 * (mesh->instanced ? mesh->instances.size() : 1);
 			ObjectUniforms vertex = makeObjectUniforms(item, gpuMeshMaterial);
 			const Uint32 instanceCount = mesh->instanced ? gpuMesh.uploadedInstanceCount : 1;
-			if (singleLayer) assignLayerInstance(vertex, instanceCount);
+			if (singleLayer) vertex.layerParameters[0] = item.layerBase;
 			FragmentUniforms fragment = gpuMeshMaterial.fragment;
 			if (!mesh->cullBackfaces) fragment.lightingParameters[0] = static_cast<float>(static_cast<Uint32>(fragment.lightingParameters[0]) | 32u);
-			fragment.pointLightMask = item.lightMask;
+			fragment.pointLightMask = item.state->lightMask;
 			for (int index = 0; index < 3; ++index) {
-				if (enabled[index]) {
-					const float* matrix = maps[index].mvp.values;
-					for (int axis = 0; axis < 3; ++axis) {
-						const float value = matrix[axis] * shadowBasis[axis][0] + matrix[axis + 4] * shadowBasis[axis][1] + matrix[axis + 8] * shadowBasis[axis][2];
-						fragment.shadowScale[index][axis] = value * (axis == 0 ? 0.5f : axis == 1 ? -0.5f : 1.0f);
-					}
-					fragment.shadowOffset[index][0] = 0.5f + matrix[12] * 0.5f;
-					fragment.shadowOffset[index][1] = 0.5f - matrix[13] * 0.5f;
-					fragment.shadowOffset[index][2] = matrix[14];
-				}
+				const auto& terms = maps[index]->terms;
+				std::memcpy(fragment.shadowScale[index], terms.scale, sizeof(terms.scale));
+				std::memcpy(fragment.shadowOffset[index], terms.offset, sizeof(terms.offset));
+				std::memcpy(fragment.shadowParameters[index], terms.parameters, sizeof(terms.parameters));
 				fragment.shadowParameters[index][0] = enabled[index] ? 1.0f : 0.0f;
-				fragment.shadowParameters[index][1] = directionalShadowsActive ? std::max(light->shadowBias, 0.0f) / std::max(maps[index].depthRange, 0.01f) : 0.0f;
-				fragment.shadowParameters[index][2] = 1.0f / shadowMapResolution;
 			}
 			fragment.shadowParameters[1][3] = 1.0f;
 			fragment.lightingParameters[2] = shadowsActive ? 1.0f : 0.0f;
 			SDL_PushGPUVertexUniformData(commandBuffer, 0, &vertex, sizeof(vertex));
 			SDL_PushGPUFragmentUniformData(commandBuffer, 0, &fragment, sizeof(fragment));
-			bindMeshBuffers(pass, item, buffers, skeletonBindings);
+			buffers.Bind(pass, *item.state);
 			SDL_GPUTextureSamplerBinding bindings[9]{};
 			bindings[0] = {activeGpuMaterial->textures[0], sampler};
 			bindings[1] = {enabled[0] ? detail->texture : emptyShadowTexture, shadowSampler};
@@ -3371,7 +3308,7 @@ namespace Sapphire::Graphics {
 			SDL_DrawGPUPrimitives(pass, colliderDebugVertices, 1, 0, 0);
 			++drawCallCount;
 		}
-		SDL_EndGPURenderPass(pass);
+		passOwner.reset();
 		triangleCountString = std::to_string(visibleTriangles) + "/" + std::to_string(sceneTriangleCount);
 		renderTimeNanoseconds = SDL_GetTicksNS() - renderStart;
 	}
@@ -3434,6 +3371,8 @@ namespace Sapphire::Graphics {
 		ReleaseBuffer(gpuDevice, colliderDebugBuffer);
 		colliderDebugBuffer = nullptr;
 		colliderDebugCapacity = 0;
+		if (colliderDebugTransfer.buffer) ReleaseTransferBuffer(gpuDevice, colliderDebugTransfer.buffer);
+		colliderDebugTransfer = {};
 		if (uploadCommandBuffer) {
 			if (uploadPass) SDL_EndGPUCopyPass(uploadPass);
 			SDL_CancelGPUCommandBuffer(uploadCommandBuffer);
@@ -3441,20 +3380,20 @@ namespace Sapphire::Graphics {
 			uploadCommandBuffer = nullptr;
 			uploadPass = nullptr;
 		}
-		for (auto& [source, family] : modifierPipelines) {
-			ReleaseMeshPipelines(family);
-		}
-		modifierPipelines.clear();
+		for (auto& [key, pipeline] : pipelineCache) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline);
+		pipelineCache.clear();
+		for (auto& [key, shader] : stageCache) SDL_ReleaseGPUShader(gpuDevice, shader);
+		stageCache.clear();
 		for (const auto& submission : pendingGpuSubmissions) SDL_ReleaseGPUFence(gpuDevice, submission.fence);
 		pendingGpuSubmissions.clear();
 		ReleaseSceneResources();
 		while (!textures.empty()) {
-			auto* texture = textures.begin()->second;
-			textureReferences[texture] = 1;
+			auto& entry = textures.begin()->second;
+			auto* texture = entry.texture;
+			entry.references = 1;
 			ReleaseTexture(gpuDevice, texture);
 		}
 		staticShadowDirection = {};
-		ReleaseMeshPipelines(meshPipelines);
 		if (whiteTexture) ReleaseTexture(gpuDevice, whiteTexture);
 		if (sampler) SDL_ReleaseGPUSampler(gpuDevice, sampler);
 		if (shadowSampler) SDL_ReleaseGPUSampler(gpuDevice, shadowSampler);
