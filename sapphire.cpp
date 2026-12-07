@@ -39,7 +39,7 @@ namespace Sapphire {
 		#if defined(SAPPHIRE_IOS_OVERLAY)
 		SapphireIOSInitialize();
 		#endif
-		
+
 		Input::Initialize();
 		SDL_Window *window = SDL_CreateWindow(windowTitle, Screen::width, Screen::height, windowFlags);
 		if (!window) {

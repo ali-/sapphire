@@ -58,22 +58,22 @@ namespace Sapphire::Input {
 
 	void ProcessEvent(const SDL_Event& event) {
 		switch (event.type) {
-		case SDL_EVENT_KEY_DOWN:
-		case SDL_EVENT_KEY_UP:
+			case SDL_EVENT_KEY_DOWN:
+			case SDL_EVENT_KEY_UP:
 			if (ValidScancode(event.key.scancode) && (event.type != SDL_EVENT_KEY_DOWN || !event.key.repeat))
-				(event.type == SDL_EVENT_KEY_DOWN ? pressed : released)[event.key.scancode] = true;
+			(event.type == SDL_EVENT_KEY_DOWN ? pressed : released)[event.key.scancode] = true;
 			break;
-		case SDL_EVENT_MOUSE_MOTION:
+			case SDL_EVENT_MOUSE_MOTION:
 			mouseDeltaX += event.motion.xrel;
 			mouseDeltaY += event.motion.yrel;
 			break;
-		case SDL_EVENT_GAMEPAD_ADDED:
+			case SDL_EVENT_GAMEPAD_ADDED:
 			if (!gamepad) {
 				gamepad = SDL_OpenGamepad(event.gdevice.which);
 				if (gamepad) gamepadID = event.gdevice.which;
 			}
 			break;
-		case SDL_EVENT_GAMEPAD_REMOVED:
+			case SDL_EVENT_GAMEPAD_REMOVED:
 			if (gamepad && gamepadID == event.gdevice.which) {
 				SDL_CloseGamepad(gamepad);
 				gamepad = nullptr;
@@ -81,14 +81,14 @@ namespace Sapphire::Input {
 				OpenFirstGamepad();
 			}
 			break;
-		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-		case SDL_EVENT_GAMEPAD_BUTTON_UP:
+			case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+			case SDL_EVENT_GAMEPAD_BUTTON_UP:
 			if (gamepad && gamepadID == event.gbutton.which && ValidGamepadButton(event.gbutton.button)) {
 				gamepadButtonEvent = true;
 				(event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ? gamepadPressed : gamepadReleased)[event.gbutton.button] = true;
 			}
 			break;
-		default:
+			default:
 			break;
 		}
 	}
@@ -154,7 +154,9 @@ namespace Sapphire::Input {
 		GamepadRightX,
 		GamepadRightY,
 		MouseX,
-		MouseY
+		MouseY,
+		GamepadLeftTrigger,
+		GamepadRightTrigger
 	};
 
 	float GetAxis(Axis axis) {
@@ -166,6 +168,10 @@ namespace Sapphire::Input {
 		}
 		if (!gamepad) {
 			return 0.0f;
+		}
+		if (axis == Axis::GamepadLeftTrigger || axis == Axis::GamepadRightTrigger) {
+			const Sint16 rawValue = SDL_GetGamepadAxis(gamepad, axis == Axis::GamepadLeftTrigger ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+			return rawValue > 0 ? static_cast<float>(rawValue) / 32767.0f : 0.0f;
 		}
 		constexpr SDL_GamepadAxis axes[] = {
 			SDL_GAMEPAD_AXIS_LEFTX,

@@ -71,8 +71,8 @@ namespace Sapphire::GUI {
 			const int rows = columns > 0 ? (atlas.glyphCount + columns - 1) / columns : 0;
 			const std::uint64_t pixels = static_cast<std::uint64_t>(width) * height;
 			if (width <= 0 || height <= 0 || atlas.cellWidth <= 0 || atlas.cellHeight <= 0 || columns <= 0 || atlas.glyphCount <= 0 || atlas.advance <= 0 ||
-				static_cast<std::uint64_t>(width) != static_cast<std::uint64_t>(columns) * atlas.cellWidth || static_cast<std::uint64_t>(height) != static_cast<std::uint64_t>(rows) * atlas.cellHeight ||
-				pixels > (std::numeric_limits<std::uint64_t>::max() - headerSize) / 4) return false;
+			static_cast<std::uint64_t>(width) != static_cast<std::uint64_t>(columns) * atlas.cellWidth || static_cast<std::uint64_t>(height) != static_cast<std::uint64_t>(rows) * atlas.cellHeight ||
+			pixels > (std::numeric_limits<std::uint64_t>::max() - headerSize) / 4) return false;
 			const std::uint64_t pixelBytes = pixels * 4;
 			if (pixelBytes > std::numeric_limits<std::size_t>::max() || pixelBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max())) return false;
 			const std::uint64_t expectedBytes = headerSize + pixelBytes;

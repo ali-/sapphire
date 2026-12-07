@@ -294,12 +294,12 @@ namespace Sapphire {
 						else continue;
 					}
 					if (object->worldPartitionedMesh && collider && IsDefaultOwnerCollider(*collider)) collider = nullptr;
-				const CollisionType type = collider ? ColliderType(*object, *collider) : CollisionType::None;
+					const CollisionType type = collider ? ColliderType(*object, *collider) : CollisionType::None;
 					auto* body = object->GetComponent<PhysicsBody>();
-				if (body) bodyRecords.push_back({object, body, type != CollisionType::None ? collider : nullptr});
-				if (!collider || type == CollisionType::None) continue;
+					if (body) bodyRecords.push_back({object, body, type != CollisionType::None ? collider : nullptr});
+					if (!collider || type == CollisionType::None) continue;
 					ColliderRecord record{object, collider, body, {}, {}, {}};
-				record.type = type;
+					record.type = type;
 					for (Object* ancestor = object->parent; ancestor; ancestor = ancestor->parent) if (ancestor->scene == &scene && ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
 					if (Object* source = object->worldPartitionSourceObject) for (Object* ancestor = source; ancestor; ancestor = ancestor->parent) if (ancestor->scene == &scene && ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
 					if (record.type == CollisionType::Capsule) {
@@ -400,11 +400,11 @@ namespace Sapphire {
 						secondParameter = (b * firstParameter + f) / e;
 						if (secondParameter < 0.0f) {
 							secondParameter = 0.0f;
-						firstParameter = std::clamp(-c / a, 0.0f, 1.0f);
+							firstParameter = std::clamp(-c / a, 0.0f, 1.0f);
 						}
 						else if (secondParameter > 1.0f) {
 							secondParameter = 1.0f;
-						firstParameter = std::clamp((b - c) / a, 0.0f, 1.0f);
+							firstParameter = std::clamp((b - c) / a, 0.0f, 1.0f);
 						}
 					}
 				}

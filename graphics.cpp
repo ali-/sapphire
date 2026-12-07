@@ -460,7 +460,7 @@ namespace Sapphire::Graphics {
 		std::unordered_map<Mesh*, Bounds> meshBounds;
 		std::unordered_map<Mesh*, GeometryBoundsCache> geometryBounds;
 		std::unordered_map<Mesh*, SkinBoundsCache> skinBounds;
-				struct CachedTexture { SDL_GPUTexture* texture; std::size_t references; bool masked; const std::string* key; };
+		struct CachedTexture { SDL_GPUTexture* texture; std::size_t references; bool masked; const std::string* key; };
 		std::unordered_map<std::string, CachedTexture> textures;
 		std::deque<PendingGpuSubmission> pendingGpuSubmissions;
 		std::vector<std::unique_ptr<StaticBatch>> staticBatches;
@@ -651,19 +651,19 @@ namespace Sapphire::Graphics {
 
 		bool ValidFogDensityBounds(const Bounds& bounds) {
 			return std::isfinite(bounds.minimum.x) && std::isfinite(bounds.minimum.y) && std::isfinite(bounds.minimum.z) &&
-				std::isfinite(bounds.maximum.x) && std::isfinite(bounds.maximum.y) && std::isfinite(bounds.maximum.z) &&
-				bounds.maximum.x > bounds.minimum.x && bounds.maximum.y > bounds.minimum.y && bounds.maximum.z > bounds.minimum.z;
+			std::isfinite(bounds.maximum.x) && std::isfinite(bounds.maximum.y) && std::isfinite(bounds.maximum.z) &&
+			bounds.maximum.x > bounds.minimum.x && bounds.maximum.y > bounds.minimum.y && bounds.maximum.z > bounds.minimum.z;
 		}
 
 		bool SameFogDensityBounds(const Bounds& first, const Bounds& second) {
 			return first.minimum.x == second.minimum.x && first.minimum.y == second.minimum.y && first.minimum.z == second.minimum.z &&
-				first.maximum.x == second.maximum.x && first.maximum.y == second.maximum.y && first.maximum.z == second.maximum.z;
+			first.maximum.x == second.maximum.x && first.maximum.y == second.maximum.y && first.maximum.z == second.maximum.z;
 		}
 
 		bool ValidFogDensityInput(const FogDensityInput& input) {
 			if (input.encoding == FogDensityInput::Encoding::ExponentialHeight) {
 				return std::isfinite(input.density) && input.density >= 0.0f && std::isfinite(input.height) &&
-					std::isfinite(input.falloff) && input.falloff >= 0.0f && std::isfinite(input.endDistance) && input.endDistance > 0.0f;
+				std::isfinite(input.falloff) && input.falloff >= 0.0f && std::isfinite(input.endDistance) && input.endDistance > 0.0f;
 			}
 			if (input.encoding != FogDensityInput::Encoding::SampledGrid || !ValidFogDensityBounds(input.bounds) || !input.width || !input.heightSamples || !input.depth) return false;
 			return ValidFogGridDimensions(input.width, input.heightSamples, input.depth, input.samples.size());
@@ -991,7 +991,7 @@ namespace Sapphire::Graphics {
 
 		bool ShadowCasterOverlaps(const Bounds& caster, const Bounds& receiver) {
 			return caster.maximum.x >= receiver.minimum.x && caster.minimum.x <= receiver.maximum.x &&
-				caster.maximum.y >= receiver.minimum.y && caster.minimum.y <= receiver.maximum.y && caster.minimum.z <= receiver.maximum.z;
+			caster.maximum.y >= receiver.minimum.y && caster.minimum.y <= receiver.maximum.y && caster.minimum.z <= receiver.maximum.z;
 		}
 
 		ShadowMapData FinishDirectionalShadow(const ShadowBasis& basis, const Bounds& bounds, float radius) {
@@ -1079,9 +1079,11 @@ namespace Sapphire::Graphics {
 			if (inserted) {
 				gpu.source = &entry->first;
 				for (std::size_t index = 0; index < gpu.textures.size(); ++index) {
-					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 4, index == 0 && material.transparent, index >= 2 && index < 6);
+					const bool blendedSurface = index == 2 && entry->first[index].substr(0, 15) == "sapphire:blend:";
+					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 4, index == 0 && material.transparent, index >= 2 && index < 6 && !blendedSurface);
 					gpu.textures[index] = texture ? texture : whiteTexture;
 					if (texture && index > 0 && index < 5) gpu.flags |= 1u << (index - 1);
+					if (texture && blendedSurface) gpu.flags |= 32u;
 				}
 				const auto opacity = textureEntries.find(gpu.textures[0]);
 				gpu.masked = opacity != textureEntries.end() && opacity->second->masked;
@@ -2032,22 +2034,22 @@ namespace Sapphire::Graphics {
 				const int previousWidth = std::max(1, width >> (level - 1));
 				const int previousHeight = std::max(1, height >> (level - 1));
 				const auto* sourcePixels = mappedPixels + previousOffset;
-					static const auto linearColors = [] {
-			std::array<float, 256> colors{};
-			for (int value = 0; value < 256; ++value) {
-				const float color = value / 255.0f;
-				colors[value] = color <= 0.04045f ? color / 12.92f : std::pow((color + 0.055f) / 1.055f, 2.4f);
-			}
-			return colors;
-					}();
-					static const auto encodedColors = [] {
-			std::array<std::uint8_t, 4096> colors{};
-			for (int value = 0; value < 4096; ++value) {
-				const float color = value / 4095.0f;
-				colors[value] = static_cast<std::uint8_t>(std::round(255.0f * (color <= 0.0031308f ? color * 12.92f : 1.055f * std::pow(color, 1.0f / 2.4f) - 0.055f)));
-			}
-			return colors;
-					}();
+				static const auto linearColors = [] {
+					std::array<float, 256> colors{};
+					for (int value = 0; value < 256; ++value) {
+						const float color = value / 255.0f;
+						colors[value] = color <= 0.04045f ? color / 12.92f : std::pow((color + 0.055f) / 1.055f, 2.4f);
+					}
+					return colors;
+				}();
+				static const auto encodedColors = [] {
+					std::array<std::uint8_t, 4096> colors{};
+					for (int value = 0; value < 4096; ++value) {
+						const float color = value / 4095.0f;
+						colors[value] = static_cast<std::uint8_t>(std::round(255.0f * (color <= 0.0031308f ? color * 12.92f : 1.055f * std::pow(color, 1.0f / 2.4f) - 0.055f)));
+					}
+					return colors;
+				}();
 				std::vector<int> xBounds(static_cast<std::size_t>(levelWidth) + 1), yBounds(static_cast<std::size_t>(levelHeight) + 1);
 				for (int x = 0; x <= levelWidth; ++x) xBounds[x] = static_cast<std::int64_t>(x) * previousWidth / levelWidth;
 				for (int y = 0; y <= levelHeight; ++y) yBounds[y] = static_cast<std::int64_t>(y) * previousHeight / levelHeight;
@@ -2056,7 +2058,7 @@ namespace Sapphire::Graphics {
 					if (stride == 1) {
 						Uint32 sum = 0, samples = 0;
 						for (int sampleY = yBounds[y]; sampleY < yBounds[y + 1]; ++sampleY)
-							for (int sampleX = xBounds[x]; sampleX < xBounds[x + 1]; ++sampleX) { sum += sourcePixels[static_cast<std::size_t>(sampleY) * previousWidth + sampleX]; ++samples; }
+						for (int sampleX = xBounds[x]; sampleX < xBounds[x + 1]; ++sampleX) { sum += sourcePixels[static_cast<std::size_t>(sampleY) * previousWidth + sampleX]; ++samples; }
 						destinationPixels[static_cast<std::size_t>(y) * levelWidth + x] = static_cast<std::uint8_t>((sum + samples / 2) / samples);
 					}
 					else {
@@ -2171,6 +2173,28 @@ namespace Sapphire::Graphics {
 	SDL_GPUTexture* LoadTexture(std::string_view fileName, bool srgb, bool mipmaps) { return LoadTexture(fileName, srgb, mipmaps, false); }
 
 	SDL_GPUTexture* LoadTexture(std::string_view fileName, bool srgb, bool mipmaps, bool blended, bool singleChannel) {
+		if (fileName.substr(0, 15) == "sapphire:blend:") {
+			try {
+				const std::string key = std::string(srgb ? "color:" : "data:") + (mipmaps ? "mips:" : "single:") + (blended ? "blended:" : "masked:") + (singleChannel ? "r8:" : "rgba8:") + std::string(fileName);
+				if (auto found = textures.find(key); found != textures.end()) { ++found->second.references; return found->second.texture; }
+				Texture source(fileName);
+				const auto* image = TextureAccess::Data(source);
+				if (!image) return nullptr;
+				bool masked = false;
+				for (std::size_t i = 3; i < image->pixels.size(); i += 4) if (image->pixels[i] < 128) { masked = true; break; }
+				SDL_GPUTexture* texture = nullptr;
+				if (singleChannel) {
+					std::vector<std::uint8_t> red(image->pixels.size() / 4);
+					for (std::size_t i = 0; i < red.size(); ++i) red[i] = image->pixels[i * 4];
+					texture = UploadTexture(gpuDevice, image->width, image->height, red.data(), SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, 0, mipmaps);
+				}
+				else texture = UploadTexture(gpuDevice, image->width, image->height, image->pixels.data(), srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, mipmaps, srgb && masked && !blended, srgb && blended);
+				if (!texture) return nullptr;
+				RegisterTexture(key, texture, masked);
+				return texture;
+			}
+			catch (...) { return nullptr; }
+		}
 		if (fileName.substr(0, 10) == "generated:") {
 			auto& entry = textures.at(std::string(fileName));
 			++entry.references;
@@ -2554,9 +2578,9 @@ namespace Sapphire::Graphics {
 			emptyShadowTexture = CreateShadowTexture(1);
 			SDL_GPUColorTargetDescription colorTarget{};
 			colorTarget.format = window ? SDL_GetGPUSwapchainTextureFormat(gpuDevice, window) : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-		pipelineColorFormat = colorTarget.format;
-		try { PrepareFogBackgroundPipeline(); }
-		catch (const std::exception& error) { SDL_Log("Volumetric fog background pass unavailable: %s", error.what()); }
+			pipelineColorFormat = colorTarget.format;
+			try { PrepareFogBackgroundPipeline(); }
+			catch (const std::exception& error) { SDL_Log("Volumetric fog background pass unavailable: %s", error.what()); }
 		}
 		catch (...) { throw; }
 		if (!whiteTexture || !sampler || !shadowSampler || !emptyShadowTexture) return false;
@@ -2949,65 +2973,65 @@ namespace Sapphire::Graphics {
 		if (scene.activeCamera) projection.values[0] = -projection.values[0];
 		const Matrix4 viewProjection = Multiply(projection, view);
 		if (volumetricFogActive) {
-		FogComputeUniforms fogComputeUniforms{};
-		fogComputeUniforms.frame = frame;
-		if (light) fogComputeUniforms.frame.directionalDirection[3] *= std::max(0.0f, light->source->fogIntensity);
-		for (std::size_t index = 0; index < pointLights.size(); ++index)
+			FogComputeUniforms fogComputeUniforms{};
+			fogComputeUniforms.frame = frame;
+			if (light) fogComputeUniforms.frame.directionalDirection[3] *= std::max(0.0f, light->source->fogIntensity);
+			for (std::size_t index = 0; index < pointLights.size(); ++index)
 			fogComputeUniforms.frame.pointLightColorIntensity[index][3] *= std::max(0.0f, pointLights[index].source->fogIntensity);
-		fogComputeUniforms.densityInputCount[0] = densityInputCount;
-		if (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices) {
-			const float fogLogRange = std::log(farClip / nearClip);
-			for (Uint32 slice = 0; slice < frameFogSlices; ++slice) {
-				fogSliceDistances[slice] = nearClip * std::exp(fogLogRange * (static_cast<float>(slice) + 0.5f) / frameFogSlices);
+			fogComputeUniforms.densityInputCount[0] = densityInputCount;
+			if (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices) {
+				const float fogLogRange = std::log(farClip / nearClip);
+				for (Uint32 slice = 0; slice < frameFogSlices; ++slice) {
+					fogSliceDistances[slice] = nearClip * std::exp(fogLogRange * (static_cast<float>(slice) + 0.5f) / frameFogSlices);
+				}
+				fogSliceNear = nearClip;
+				fogSliceFar = farClip;
+				fogSliceDistanceCount = frameFogSlices;
 			}
-			fogSliceNear = nearClip;
-			fogSliceFar = farClip;
-			fogSliceDistanceCount = frameFogSlices;
-		}
-		for (Uint32 slice = 0; slice < frameFogSlices; ++slice) fogComputeUniforms.sliceDistances[slice / 4][slice % 4] = fogSliceDistances[slice];
-		for (Uint32 index = 0; index < pointLights.size(); ++index) {
-			if (fogComputeUniforms.frame.pointLightColorIntensity[index][3] <= 0.0f) continue;
-			const auto& point = pointLights[index];
-			const float centerDistance = Length(Subtract(point.position, cameraTransform.position));
-			const float margin = std::max(0.001f, (centerDistance + point.range) * 0.0001f);
-			auto begin = std::lower_bound(fogSliceDistances.begin(), fogSliceDistances.begin() + frameFogSlices, centerDistance - point.range - margin);
-			auto end = std::upper_bound(begin, fogSliceDistances.begin() + frameFogSlices, centerDistance + point.range + margin);
-			if (begin != end) {
-				if (begin != fogSliceDistances.begin()) --begin;
-				if (end != fogSliceDistances.begin() + frameFogSlices) ++end;
-				for (auto slice = begin; slice != end; ++slice) {
-					const auto offset = static_cast<Uint32>(slice - fogSliceDistances.begin());
-					fogComputeUniforms.sliceMasks[offset / 4][offset % 4] |= 1u << index;
+			for (Uint32 slice = 0; slice < frameFogSlices; ++slice) fogComputeUniforms.sliceDistances[slice / 4][slice % 4] = fogSliceDistances[slice];
+			for (Uint32 index = 0; index < pointLights.size(); ++index) {
+				if (fogComputeUniforms.frame.pointLightColorIntensity[index][3] <= 0.0f) continue;
+				const auto& point = pointLights[index];
+				const float centerDistance = Length(Subtract(point.position, cameraTransform.position));
+				const float margin = std::max(0.001f, (centerDistance + point.range) * 0.0001f);
+				auto begin = std::lower_bound(fogSliceDistances.begin(), fogSliceDistances.begin() + frameFogSlices, centerDistance - point.range - margin);
+				auto end = std::upper_bound(begin, fogSliceDistances.begin() + frameFogSlices, centerDistance + point.range + margin);
+				if (begin != end) {
+					if (begin != fogSliceDistances.begin()) --begin;
+					if (end != fogSliceDistances.begin() + frameFogSlices) ++end;
+					for (auto slice = begin; slice != end; ++slice) {
+						const auto offset = static_cast<Uint32>(slice - fogSliceDistances.begin());
+						fogComputeUniforms.sliceMasks[offset / 4][offset % 4] |= 1u << index;
+					}
 				}
 			}
-		}
 
-		auto setExponentialInput = [](FogDensityInputUniforms& target, float density, float height, float falloff, float endDistance) {
-			target.parameters[0] = static_cast<float>(FogDensityInput::Encoding::ExponentialHeight);
-			target.parameters[1] = density;
-			target.parameters[2] = falloff;
-			target.parameters[3] = height;
-			target.grid[3] = endDistance;
-		};
-		setExponentialInput(fogComputeUniforms.densityInputs[0], frame.fogHeightParameters[0], frame.fogHeightParameters[2], frame.fogHeightParameters[1], frame.fogParameters[1]);
-		for (Uint32 index = 0; index < densityInputCount; ++index) {
-			const FogDensityInput& input = *densityInputs[index];
-			FogDensityInputUniforms& target = fogComputeUniforms.densityInputs[index + 1];
-			if (input.encoding == FogDensityInput::Encoding::ExponentialHeight) {
-				setExponentialInput(target, input.density, input.height, input.falloff, input.endDistance);
-				continue;
+			auto setExponentialInput = [](FogDensityInputUniforms& target, float density, float height, float falloff, float endDistance) {
+				target.parameters[0] = static_cast<float>(FogDensityInput::Encoding::ExponentialHeight);
+				target.parameters[1] = density;
+				target.parameters[2] = falloff;
+				target.parameters[3] = height;
+				target.grid[3] = endDistance;
+			};
+			setExponentialInput(fogComputeUniforms.densityInputs[0], frame.fogHeightParameters[0], frame.fogHeightParameters[2], frame.fogHeightParameters[1], frame.fogParameters[1]);
+			for (Uint32 index = 0; index < densityInputCount; ++index) {
+				const FogDensityInput& input = *densityInputs[index];
+				FogDensityInputUniforms& target = fogComputeUniforms.densityInputs[index + 1];
+				if (input.encoding == FogDensityInput::Encoding::ExponentialHeight) {
+					setExponentialInput(target, input.density, input.height, input.falloff, input.endDistance);
+					continue;
+				}
+				target.parameters[0] = static_cast<float>(FogDensityInput::Encoding::SampledGrid);
+				target.boundsMinimum[0] = input.bounds.minimum.x;
+				target.boundsMinimum[1] = input.bounds.minimum.y;
+				target.boundsMinimum[2] = input.bounds.minimum.z;
+				target.boundsMaximum[0] = input.bounds.maximum.x;
+				target.boundsMaximum[1] = input.bounds.maximum.y;
+				target.boundsMaximum[2] = input.bounds.maximum.z;
+				target.grid[0] = static_cast<float>(input.width);
+				target.grid[1] = static_cast<float>(input.heightSamples);
+				target.grid[2] = static_cast<float>(input.depth);
 			}
-			target.parameters[0] = static_cast<float>(FogDensityInput::Encoding::SampledGrid);
-			target.boundsMinimum[0] = input.bounds.minimum.x;
-			target.boundsMinimum[1] = input.bounds.minimum.y;
-			target.boundsMinimum[2] = input.bounds.minimum.z;
-			target.boundsMaximum[0] = input.bounds.maximum.x;
-			target.boundsMaximum[1] = input.bounds.maximum.y;
-			target.boundsMaximum[2] = input.bounds.maximum.z;
-			target.grid[0] = static_cast<float>(input.width);
-			target.grid[1] = static_cast<float>(input.heightSamples);
-			target.grid[2] = static_cast<float>(input.depth);
-		}
 			FlushUploads();
 			SDL_GPUStorageTextureReadWriteBinding fogWrite{};
 			fogWrite.texture = fogVolumeTexture;

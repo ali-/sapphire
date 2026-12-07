@@ -16,6 +16,7 @@
 #include <random>
 #include <map>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <set>
 #include <tuple>
@@ -34,9 +35,9 @@ namespace Sapphire {
 		const char* base = SDL_GetBasePath();
 		if (!base) return {};
 		#if defined(SDL_PLATFORM_IOS)
-			return std::filesystem::path(base) / "assets";
+		return std::filesystem::path(base) / "assets";
 		#else
-			return std::filesystem::path(base) / ".." / "resources";
+		return std::filesystem::path(base) / ".." / "resources";
 		#endif
 	}
 
@@ -785,6 +786,70 @@ namespace Sapphire {
 		return mesh;
 	}
 
+	class Texture {
+		public:
+			Texture() = default;
+			explicit Texture(std::string_view path);
+
+			int Width() const;
+			int Height() const;
+
+		private:
+			struct Resource;
+			std::shared_ptr<Resource> resource_;
+
+			friend struct TextureAccess;
+	};
+
+	struct Texture::Resource {
+		int width = 0;
+		int height = 0;
+		std::vector<std::uint8_t> pixels;
+	};
+
+	struct TextureAccess {
+		using Resource = Texture::Resource;
+		static auto& Cache() {
+			static std::map<std::string, std::shared_ptr<Resource>> cache;
+			return cache;
+		}
+		static const Resource* Data(const Texture& texture) { return texture.resource_.get(); }
+		static std::string Store(std::shared_ptr<Resource> resource) {
+			static std::uint64_t next = 0;
+			std::string key = "sapphire:blend:" + std::to_string(++next);
+			Cache().emplace(key, std::move(resource));
+			return key;
+		}
+	};
+
+	Texture::Texture(std::string_view path) {
+		try {
+			if (path.empty()) return;
+			auto resolved = (ResourceDirectory() / std::string(path)).lexically_normal();
+			std::string key = path.substr(0, 9) == "sapphire:" ? std::string(path) : resolved.string();
+			auto& cache = TextureAccess::Cache();
+			if (auto found = cache.find(key); found != cache.end()) { resource_ = found->second; return; }
+			using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+			Surface loaded(SDL_LoadSurface(resolved.string().c_str()), SDL_DestroySurface);
+			if (!loaded) return;
+			Surface rgba(SDL_ConvertSurface(loaded.get(), SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
+			if (!rgba || rgba->w <= 0 || rgba->h <= 0 || rgba->pitch <= 0) return;
+			const auto width = static_cast<std::size_t>(rgba->w);
+			if (width > std::numeric_limits<std::size_t>::max() / 4 / rgba->h) return;
+			auto resource = std::make_shared<Resource>();
+			resource->width = rgba->w;
+			resource->height = rgba->h;
+			resource->pixels.resize(width * rgba->h * 4);
+			for (int y = 0; y < rgba->h; ++y) std::memcpy(resource->pixels.data() + y * width * 4, static_cast<const std::uint8_t*>(rgba->pixels) + static_cast<std::size_t>(y) * rgba->pitch, width * 4);
+			cache.emplace(std::move(key), resource);
+			resource_ = std::move(resource);
+		}
+		catch (...) {}
+	}
+
+	int Texture::Width() const { return resource_ ? resource_->width : 0; }
+	int Texture::Height() const { return resource_ ? resource_->height : 0; }
+
 	struct Material {
 		Vector3 baseColor{1.0f, 1.0f, 1.0f};
 		std::string baseTexturePath;
@@ -820,6 +885,124 @@ namespace Sapphire {
 		bool operator<(const Material& other) const { return Key() < other.Key(); }
 
 	};
+
+	namespace Detail {
+		float BlendUnit(float value) { return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f; }
+		float BlendLinear(float value) { return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f); }
+		float BlendSRGB(float value) { return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f; }
+
+		std::array<float, 4> SampleBlendTexture(const Texture& texture, double u, double v, std::array<float, 4> fallback, bool srgb = false) {
+			const auto* image = TextureAccess::Data(texture);
+			if (!image || !std::isfinite(u) || !std::isfinite(v)) return fallback;
+			const double x = (u - std::floor(u)) * image->width - 0.5;
+			const double y = (v - std::floor(v)) * image->height - 0.5;
+			const int x0 = static_cast<int>(std::floor(x)), y0 = static_cast<int>(std::floor(y));
+			const float fx = static_cast<float>(x - x0), fy = static_cast<float>(y - y0);
+			std::array<float, 4> result{};
+			for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+				const int px = (x0 + dx + image->width) % image->width;
+				const int py = (y0 + dy + image->height) % image->height;
+				const auto offset = (static_cast<std::size_t>(py) * image->width + px) * 4;
+				const float weight = (dx ? fx : 1.0f - fx) * (dy ? fy : 1.0f - fy);
+				for (int channel = 0; channel < 4; ++channel) {
+					float value = image->pixels[offset + channel] / 255.0f;
+					if (srgb && channel < 3) value = BlendLinear(value);
+					result[channel] += value * weight;
+				}
+			}
+			return result;
+		}
+
+		Material BakeMaterialBlend(const Material& a, const Material& b, float amount, const Texture& mask) {
+			try {
+				using Key = std::tuple<Material, Material, float, const TextureAccess::Resource*>;
+				static std::map<Key, Material> cache;
+				amount = BlendUnit(amount);
+				const auto* maskData = TextureAccess::Data(mask);
+				if (!maskData && amount == 0.0f) return a;
+				if (!maskData && amount == 1.0f) return b;
+				Key key{a, b, amount, maskData};
+				if (auto found = cache.find(key); found != cache.end()) return found->second;
+				constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
+				std::array<Texture, 6> first, second;
+				for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(a.*paths[i]); second[i] = Texture(b.*paths[i]); }
+				Material result = a;
+				result.baseColor = {1.0f, 1.0f, 1.0f};
+				result.roughness = 1.0f;
+				result.normalScale = 1.0f;
+				result.aoStrength = 1.0f;
+				result.opacity = 1.0f;
+				result.flipNormalY = false;
+				result.transparent = a.transparent || b.transparent;
+				result.uvScale[0] = result.uvScale[1] = 1.0f;
+				result.uvOffset[0] = result.uvOffset[1] = 0.0f;
+				result.displacementScale = std::max(std::abs(a.displacementScale), std::abs(b.displacementScale));
+				result.displacementMaskTexturePath.clear();
+				for (std::size_t channel = 0; channel < 5; ++channel) {
+					if (channel != 0 && channel != 2 && !first[channel].Width() && !second[channel].Width()) { (result.*paths[channel]).clear(); continue; }
+					auto image = std::make_shared<TextureAccess::Resource>();
+					image->width = std::max({1, first[channel].Width(), second[channel].Width(), mask.Width()});
+					image->height = std::max({1, first[channel].Height(), second[channel].Height(), mask.Height()});
+					if (channel == 4) {
+						image->width = std::max({image->width, first[5].Width(), second[5].Width()});
+						image->height = std::max({image->height, first[5].Height(), second[5].Height()});
+					}
+					if (static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height) return a;
+					image->pixels.resize(static_cast<std::size_t>(image->width) * image->height * 4);
+					for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
+						const double u = (x + 0.5) / image->width, v = (y + 0.5) / image->height;
+						const float weight = maskData ? SampleBlendTexture(mask, u, v, {})[0] : amount;
+						std::array<std::array<float, 4>, 2> samples;
+						for (int side = 0; side < 2; ++side) {
+							const auto& material = side ? b : a;
+							const auto& textures = side ? second : first;
+							const double su = u * material.uvScale[0] + material.uvOffset[0], sv = v * material.uvScale[1] + material.uvOffset[1];
+							const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+							auto value = SampleBlendTexture(textures[channel], su, sv, fallback, channel == 0);
+							if (channel == 0) {
+								value[0] *= material.baseColor.x; value[1] *= material.baseColor.y; value[2] *= material.baseColor.z;
+								value[3] *= BlendUnit(material.opacity);
+							}
+							else if (channel == 1) {
+								value[0] = (value[0] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale);
+								value[1] = (value[1] * 2.0f - 1.0f) * std::max(0.0f, material.normalScale) * (material.flipNormalY ? -1.0f : 1.0f);
+								value[2] = value[2] * 2.0f - 1.0f;
+								const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+								if (length > 0.0f) for (int c = 0; c < 3; ++c) value[c] /= length;
+							}
+							else if (channel == 2) {
+								value[0] *= BlendUnit(material.roughness);
+								if (material.roughnessTexturePath.substr(0, 15) != "sapphire:blend:") value[1] = BlendUnit(material.metallic);
+							}
+							else if (channel == 3) value[0] = 1.0f + (value[0] - 1.0f) * BlendUnit(material.aoStrength);
+							else if (channel == 4) value[0] = result.displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * material.displacementScale * SampleBlendTexture(textures[5], su, sv, {1.0f, 1.0f, 1.0f, 1.0f})[0] / result.displacementScale : 0.5f;
+							samples[side] = value;
+						}
+						std::array<float, 4> value;
+						for (int c = 0; c < 4; ++c) value[c] = samples[0][c] + (samples[1][c] - samples[0][c]) * weight;
+						if (channel == 1) {
+							const float length = std::sqrt(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
+							if (length > 0.000001f) for (int c = 0; c < 3; ++c) value[c] /= length;
+							else value = {0.0f, 0.0f, 1.0f, 1.0f};
+							for (int c = 0; c < 3; ++c) value[c] = value[c] * 0.5f + 0.5f;
+						}
+						const auto offset = (static_cast<std::size_t>(y) * image->width + x) * 4;
+						for (int c = 0; c < 4; ++c) {
+							if (channel == 0 && c < 3) value[c] = BlendSRGB(value[c]);
+							image->pixels[offset + c] = static_cast<std::uint8_t>(std::round(BlendUnit(value[c]) * 255.0f));
+						}
+					}
+					result.*paths[channel] = TextureAccess::Store(std::move(image));
+				}
+				cache.emplace(std::move(key), result);
+				return result;
+			}
+			catch (...) { return a; }
+		}
+	}
+
+	Material Blend(const Material& a, const Material& b, float amount) { return Detail::BakeMaterialBlend(a, b, amount, {}); }
+	Material Blend(const Material& a, const Material& b, const Texture& mask) { return Detail::BakeMaterialBlend(a, b, 0.0f, mask); }
 
 	struct MeshSection {
 		std::uint32_t firstIndex = 0;
@@ -884,12 +1067,12 @@ namespace Sapphire {
 		std::uint64_t revision = 0;
 		const MeshVertex* vertices = nullptr;
 		const std::uint32_t* indices = nullptr;
-			const SkinInfluence* skinWeights = nullptr;
+		const SkinInfluence* skinWeights = nullptr;
 		std::size_t vertexCount = 0;
 		std::size_t indexCount = 0;
-			std::size_t skinWeightCount = 0;
-			bool Matches(const Mesh& mesh) const { return revision == mesh.revision && vertices == mesh.data.vertices.data() && indices == mesh.data.indices.data() && skinWeights == mesh.data.skinWeights.data() && vertexCount == mesh.data.vertices.size() && indexCount == mesh.data.indices.size() && skinWeightCount == mesh.data.skinWeights.size(); }
-			void Set(const Mesh& mesh) { revision = mesh.revision; vertices = mesh.data.vertices.data(); indices = mesh.data.indices.data(); skinWeights = mesh.data.skinWeights.data(); vertexCount = mesh.data.vertices.size(); indexCount = mesh.data.indices.size(); skinWeightCount = mesh.data.skinWeights.size(); }
+		std::size_t skinWeightCount = 0;
+		bool Matches(const Mesh& mesh) const { return revision == mesh.revision && vertices == mesh.data.vertices.data() && indices == mesh.data.indices.data() && skinWeights == mesh.data.skinWeights.data() && vertexCount == mesh.data.vertices.size() && indexCount == mesh.data.indices.size() && skinWeightCount == mesh.data.skinWeights.size(); }
+		void Set(const Mesh& mesh) { revision = mesh.revision; vertices = mesh.data.vertices.data(); indices = mesh.data.indices.data(); skinWeights = mesh.data.skinWeights.data(); vertexCount = mesh.data.vertices.size(); indexCount = mesh.data.indices.size(); skinWeightCount = mesh.data.skinWeights.size(); }
 	};
 
 	class Object {
@@ -1069,7 +1252,7 @@ namespace Sapphire {
 			void SetProperty(const std::string& key, const T& value) {
 				properties[key] = value;
 			}
-		
+
 		private:
 			friend class WorldPartitioner;
 			std::uint64_t partitionVisit = 0;
@@ -1173,14 +1356,14 @@ namespace Sapphire {
 		float SanitizedSpeed() const { return std::isfinite(speed) ? std::clamp(speed, 0.01f, 100.0f) : 1.0f; }
 
 		bool Start(const std::string& path, bool loop);
-	public:
-		float range = 10.0f;
-		float volume = 1.0f;
-		float speed = 1.0f;
-		bool PlaySound(const std::string& path) { return Start(path, false); }
-		bool LoopSound(const std::string& path) { return Start(path, true); }
-		void StopSound() { playback.reset(); }
-		void UpdateSound(const Object* listener);
+		public:
+			float range = 10.0f;
+			float volume = 1.0f;
+			float speed = 1.0f;
+			bool PlaySound(const std::string& path) { return Start(path, false); }
+			bool LoopSound(const std::string& path) { return Start(path, true); }
+			void StopSound() { playback.reset(); }
+			void UpdateSound(const Object* listener);
 	};
 
 	class Animator : public Component {
@@ -1278,21 +1461,21 @@ namespace Sapphire {
 			bone.animatedPose.rotation = Math::InterpolateQuaternion(bone.animatedPose.rotation, target, weight);
 			skeleton.MarkPoseDirty();
 		}
-	public:
-		Vector3 targetPosition{};
-		Vector3 targetRotation{};
-		Vector3 hintPosition{};
-		float positionWeight = 1.0f;
-		float rotationWeight = 0.0f;
-		float hintWeight = 0.0f;
-		bool Configure(const std::string& root, const std::string& middle, const std::string& tip) {
-			rootName = root; middleName = middle; tipName = tip;
-			auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
-			if (!skeleton) return false;
-			const int a = skeleton->FindBone(root), b = skeleton->FindBone(middle), c = skeleton->FindBone(tip);
-			return a >= 0 && b >= 0 && c >= 0 && skeleton->bones[b].parentIndex == a && skeleton->bones[c].parentIndex == b;
-		}
-		void Solve();
+		public:
+			Vector3 targetPosition{};
+			Vector3 targetRotation{};
+			Vector3 hintPosition{};
+			float positionWeight = 1.0f;
+			float rotationWeight = 0.0f;
+			float hintWeight = 0.0f;
+			bool Configure(const std::string& root, const std::string& middle, const std::string& tip) {
+				rootName = root; middleName = middle; tipName = tip;
+				auto* skeleton = owner ? owner->GetComponent<Skeleton>() : nullptr;
+				if (!skeleton) return false;
+				const int a = skeleton->FindBone(root), b = skeleton->FindBone(middle), c = skeleton->FindBone(tip);
+				return a >= 0 && b >= 0 && c >= 0 && skeleton->bones[b].parentIndex == a && skeleton->bones[c].parentIndex == b;
+			}
+			void Solve();
 	};
 
 	bool Skeleton::BoneWorldPosition(const std::string& name, Vector3& position) {
@@ -1531,27 +1714,27 @@ namespace Sapphire {
 				for (std::size_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
 					const MeshSection section = mesh->GetSection(sectionIndex);
 					for (std::size_t index = section.firstIndex; index + 2 < static_cast<std::size_t>(section.firstIndex) + section.indexCount; index += 3) {
-					const std::uint32_t sourceIndices[3] = {mesh->data.indices[index], mesh->data.indices[index + 1], mesh->data.indices[index + 2]};
-					const Vector3& a = position(sourceIndices[0]);
-					const Vector3& b = position(sourceIndices[1]);
-					const Vector3& c = position(sourceIndices[2]);
-					const CellKey key = Math::TriangleCell(a, b, c, size);
-					auto [cellEntry, insertedCell] = cellMeshes.try_emplace(key);
-					CellMesh& cell = cellEntry->second;
-										MeshData& cellMesh = cell.data;
-					const std::uint32_t materialIndex = section.materialIndex;
-					auto& sections = cell.sections;
-					if (sections.empty() || sections.back().materialIndex != materialIndex) sections.push_back({static_cast<std::uint32_t>(cellMesh.indices.size()), 0, materialIndex});
-					VertexMap& vertices = cell.vertices;
-					for (const auto sourceIndex : sourceIndices) {
-						auto [entry, inserted] = vertices.try_emplace(sourceIndex, static_cast<std::uint32_t>(cellMesh.vertices.size()));
-						if (inserted) {
-							cellMesh.vertices.push_back(mesh->data.vertices[sourceIndex]);
-							Math::Include(cell.bounds, position(sourceIndex));
+						const std::uint32_t sourceIndices[3] = {mesh->data.indices[index], mesh->data.indices[index + 1], mesh->data.indices[index + 2]};
+						const Vector3& a = position(sourceIndices[0]);
+						const Vector3& b = position(sourceIndices[1]);
+						const Vector3& c = position(sourceIndices[2]);
+						const CellKey key = Math::TriangleCell(a, b, c, size);
+						auto [cellEntry, insertedCell] = cellMeshes.try_emplace(key);
+						CellMesh& cell = cellEntry->second;
+						MeshData& cellMesh = cell.data;
+						const std::uint32_t materialIndex = section.materialIndex;
+						auto& sections = cell.sections;
+						if (sections.empty() || sections.back().materialIndex != materialIndex) sections.push_back({static_cast<std::uint32_t>(cellMesh.indices.size()), 0, materialIndex});
+						VertexMap& vertices = cell.vertices;
+						for (const auto sourceIndex : sourceIndices) {
+							auto [entry, inserted] = vertices.try_emplace(sourceIndex, static_cast<std::uint32_t>(cellMesh.vertices.size()));
+							if (inserted) {
+								cellMesh.vertices.push_back(mesh->data.vertices[sourceIndex]);
+								Math::Include(cell.bounds, position(sourceIndex));
+							}
+							cellMesh.indices.push_back(entry->second);
 						}
-						cellMesh.indices.push_back(entry->second);
-					}
-					sections.back().indexCount += 3;
+						sections.back().indexCount += 3;
 					}
 				}
 				if (cellMeshes.empty()) {
@@ -1599,191 +1782,191 @@ namespace Sapphire {
 			dirty = false;
 		}
 
-	public:
-		void MarkDirty() { dirty = true; }
+		public:
+			void MarkDirty() { dirty = true; }
 
-		void Update(const std::vector<std::unique_ptr<Object>>& objects, const Camera* camera, int size, float range) {
-			if (!camera || !camera->owner || size <= 0) {
-				cells.clear();
-				alwaysResidentObjects.clear();
-				dynamicObjects.clear();
+			void Update(const std::vector<std::unique_ptr<Object>>& objects, const Camera* camera, int size, float range) {
+				if (!camera || !camera->owner || size <= 0) {
+					cells.clear();
+					alwaysResidentObjects.clear();
+					dynamicObjects.clear();
+					residentObjects.clear();
+					residentRenderObjects.clear();
+					residentCells.clear();
+					residentCellKeys.clear();
+					pendingCellLoads.clear();
+					pendingCellUnloads.clear();
+					cellsData.clear();
+					hasCellSelection = false;
+					initialCellLoadComplete = false;
+					nextCellStreamTime = {};
+					for (const auto& object : objects) {
+						object->worldPartitionedMesh = false;
+						if (!object->initializedForApp) continue;
+						residentObjects.push_back(object.get());
+						residentRenderObjects.push_back(object.get());
+					}
+					partitionSize = size;
+					initialized = false;
+					dirty = true;
+					return;
+				}
+				Vector3 sourcePosition = camera->owner->transform.position;
+				Vector3 forward{};
+				const CellKey nextSource = Key(sourcePosition, size);
+				std::size_t sourceIndex = 0;
+				const bool needsRebuild = !initialized || dirty || partitionSize != size;
+				if (!needsRebuild) for (const auto& object : objects) {
+					if (!object->initializedForApp) continue;
+					if (sourceIndex >= sources.size() || sources[sourceIndex].object != object.get()) { dirty = true; break; }
+					auto& source = sources[sourceIndex++];
+					Mesh* mesh = object->GetComponent<Mesh>();
+					const auto& a = source.transform;
+					const auto& b = object->transform;
+					const bool transformChanged = source.renderStatic && source.spatiallyLoaded && !object->GetComponent<Camera>() && std::tie(a.position.x, a.position.y, a.position.z, a.rotation.x, a.rotation.y, a.rotation.z, a.scale.x, a.scale.y, a.scale.z) != std::tie(b.position.x, b.position.y, b.position.z, b.rotation.x, b.rotation.y, b.rotation.z, b.scale.x, b.scale.y, b.scale.z);
+					if (source.renderStatic != object->renderStatic || source.spatiallyLoaded != object->spatiallyLoaded || source.mesh != mesh || transformChanged || (mesh && (!source.revision.Matches(*mesh) || source.instanced != mesh->instanced))) { dirty = true; break; }
+					if (mesh) {
+						bool sectionsChanged = source.sections.size() != mesh->sections.size();
+						for (std::size_t index = 0; !sectionsChanged && index < source.sections.size(); ++index) sectionsChanged = std::tie(source.sections[index].firstIndex, source.sections[index].indexCount, source.sections[index].materialIndex) != std::tie(mesh->sections[index].firstIndex, mesh->sections[index].indexCount, mesh->sections[index].materialIndex);
+						if (sectionsChanged) { dirty = true; break; }
+						if (!source.cellCount) continue;
+						bool materialsChanged = source.material.Key() != mesh->material.Key() || source.materials.size() != mesh->materials.size();
+						for (std::size_t index = 0; !materialsChanged && index < source.materials.size(); ++index) materialsChanged = source.materials[index].Key() != mesh->materials[index].Key();
+						if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.castShadows != mesh->castShadows || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
+					}
+				}
+				if (!needsRebuild && sourceIndex != sources.size()) dirty = true;
+				if (!needsRebuild && !dirty) {
+					for (auto& source : sources) if (source.materialDirty) {
+						Mesh* sourceMesh = source.mesh;
+						for (std::size_t index = source.firstCell; index < source.firstCell + source.cellCount; ++index) {
+							Mesh* cellMesh = cellsData[index]->GetComponent<Mesh>();
+							cellMesh->material = sourceMesh->material;
+							cellMesh->materials = sourceMesh->materials;
+							cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
+							cellMesh->castShadows = sourceMesh->castShadows;
+							cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
+							cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
+						}
+						source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.castShadows = sourceMesh->castShadows; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
+						source.materialDirty = false;
+					}
+				}
+				if (!initialized || dirty || partitionSize != size) Rebuild(objects, size);
+				const float loadRange = std::max(range, 0.0f);
+				const float unloadRange = loadRange + size;
+				const float loadRangeSquared = loadRange * loadRange;
+				const float unloadRangeSquared = unloadRange * unloadRange;
+				if (!pendingCellLoads.empty() || !hasCellSelection || sourceCell != nextSource || loadingRange != range) forward = camera->owner->transform.Forward();
+				const bool directionChanged = !pendingCellLoads.empty() && Math::Dot(sourceForward, forward) < 0.9659258f;
+				const bool refreshCells = !hasCellSelection || sourceCell != nextSource || loadingRange != range || directionChanged;
+				if (refreshCells) {
+					const float priorityAngle = std::min(camera->fieldOfView * 0.5f + 15.0f, 89.0f) * Math::degreesToRadians;
+					const float forwardThreshold = std::cos(priorityAngle);
+					pendingCellLoads.clear();
+					pendingCellUnloads.clear();
+					std::vector<std::tuple<int, float, CellKey>> ordered;
+					const auto distanceSquaredToBounds = [&](const Math::Bounds& bounds, Vector3* delta) {
+						const Vector3 closest{std::clamp(sourcePosition.x, bounds.minimum.x, bounds.maximum.x), std::clamp(sourcePosition.y, bounds.minimum.y, bounds.maximum.y), std::clamp(sourcePosition.z, bounds.minimum.z, bounds.maximum.z)};
+						const Vector3 difference{closest.x - sourcePosition.x, closest.y - sourcePosition.y, closest.z - sourcePosition.z};
+						if (delta) *delta = difference;
+						return Math::Dot(difference, difference);
+					};
+					std::vector<std::pair<float, CellKey>> unloads;
+					for (const auto& [key, cell] : cells) {
+						Vector3 difference;
+						const float distanceSquared = distanceSquaredToBounds(cell.bounds, &difference);
+						if (residentCellKeys.count(key)) {
+							if (key != nextSource && distanceSquared > loadRangeSquared && distanceSquared > unloadRangeSquared) unloads.emplace_back(distanceSquared, key);
+							continue;
+						}
+						if (key == nextSource || distanceSquared <= loadRangeSquared) {
+							int priority = -1;
+							if (key != nextSource) {
+								const float distance = std::sqrt(distanceSquared);
+								const float alignment = distance > 0.0001f ? Math::Dot(Math::Scale(difference, 1.0f / distance), forward) : 1.0f;
+								priority = alignment >= forwardThreshold ? 0 : 1;
+							}
+							ordered.emplace_back(priority, distanceSquared, key);
+						}
+					}
+					std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
+						if (std::get<0>(left) != std::get<0>(right)) return std::get<0>(left) < std::get<0>(right);
+						if (std::get<1>(left) != std::get<1>(right)) return std::get<1>(left) < std::get<1>(right);
+						return std::get<2>(left) < std::get<2>(right);
+					});
+					for (const auto& entry : ordered) {
+						const CellKey& key = std::get<2>(entry);
+						if (!residentCellKeys.count(key)) pendingCellLoads.push_back(key);
+					}
+					std::sort(unloads.begin(), unloads.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+					for (const auto& entry : unloads) pendingCellUnloads.push_back(entry.second);
+					if (!initialCellLoadComplete) {
+						if (cells.count(nextSource) && residentCellKeys.insert(nextSource).second) residentCells.push_back(nextSource);
+						pendingCellLoads.erase(std::remove(pendingCellLoads.begin(), pendingCellLoads.end(), nextSource), pendingCellLoads.end());
+						initialCellLoadComplete = true;
+						nextCellStreamTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+					}
+					sourceCell = nextSource;
+					sourceForward = forward;
+					loadingRange = range;
+					hasCellSelection = true;
+				}
+				if (!pendingCellLoads.empty() || !pendingCellUnloads.empty()) {
+					const auto now = std::chrono::steady_clock::now();
+					if (now >= nextCellStreamTime) {
+						const bool canLoad = !pendingCellLoads.empty();
+						const bool canUnload = !pendingCellUnloads.empty();
+						if (canLoad && (!canUnload || streamLoadNext)) {
+							const CellKey key = pendingCellLoads.front();
+							pendingCellLoads.pop_front();
+							if (residentCellKeys.insert(key).second) {
+								residentCells.push_back(key);
+							}
+							streamLoadNext = false;
+							nextCellStreamTime = now + std::chrono::milliseconds(8);
+						}
+						else if (canUnload) {
+							const CellKey key = pendingCellUnloads.front();
+							pendingCellUnloads.pop_front();
+							residentCellKeys.erase(key);
+							residentCells.erase(std::remove(residentCells.begin(), residentCells.end(), key), residentCells.end());
+							streamLoadNext = true;
+							nextCellStreamTime = now + std::chrono::milliseconds(8);
+						}
+					}
+				}
 				residentObjects.clear();
 				residentRenderObjects.clear();
-				residentCells.clear();
-				residentCellKeys.clear();
-				pendingCellLoads.clear();
-				pendingCellUnloads.clear();
-				cellsData.clear();
-				hasCellSelection = false;
-				initialCellLoadComplete = false;
-				nextCellStreamTime = {};
-				for (const auto& object : objects) {
-					object->worldPartitionedMesh = false;
-					if (!object->initializedForApp) continue;
-					residentObjects.push_back(object.get());
-					residentRenderObjects.push_back(object.get());
-				}
-				partitionSize = size;
-				initialized = false;
-				dirty = true;
-				return;
-			}
-			Vector3 sourcePosition = camera->owner->transform.position;
-			Vector3 forward{};
-			const CellKey nextSource = Key(sourcePosition, size);
-			std::size_t sourceIndex = 0;
-			const bool needsRebuild = !initialized || dirty || partitionSize != size;
-			if (!needsRebuild) for (const auto& object : objects) {
-				if (!object->initializedForApp) continue;
-				if (sourceIndex >= sources.size() || sources[sourceIndex].object != object.get()) { dirty = true; break; }
-				auto& source = sources[sourceIndex++];
-				Mesh* mesh = object->GetComponent<Mesh>();
-				const auto& a = source.transform;
-				const auto& b = object->transform;
-				const bool transformChanged = source.renderStatic && source.spatiallyLoaded && !object->GetComponent<Camera>() && std::tie(a.position.x, a.position.y, a.position.z, a.rotation.x, a.rotation.y, a.rotation.z, a.scale.x, a.scale.y, a.scale.z) != std::tie(b.position.x, b.position.y, b.position.z, b.rotation.x, b.rotation.y, b.rotation.z, b.scale.x, b.scale.y, b.scale.z);
-				if (source.renderStatic != object->renderStatic || source.spatiallyLoaded != object->spatiallyLoaded || source.mesh != mesh || transformChanged || (mesh && (!source.revision.Matches(*mesh) || source.instanced != mesh->instanced))) { dirty = true; break; }
-				if (mesh) {
-					bool sectionsChanged = source.sections.size() != mesh->sections.size();
-					for (std::size_t index = 0; !sectionsChanged && index < source.sections.size(); ++index) sectionsChanged = std::tie(source.sections[index].firstIndex, source.sections[index].indexCount, source.sections[index].materialIndex) != std::tie(mesh->sections[index].firstIndex, mesh->sections[index].indexCount, mesh->sections[index].materialIndex);
-					if (sectionsChanged) { dirty = true; break; }
-					if (!source.cellCount) continue;
-					bool materialsChanged = source.material.Key() != mesh->material.Key() || source.materials.size() != mesh->materials.size();
-					for (std::size_t index = 0; !materialsChanged && index < source.materials.size(); ++index) materialsChanged = source.materials[index].Key() != mesh->materials[index].Key();
-					if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.castShadows != mesh->castShadows || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
-				}
-			}
-			if (!needsRebuild && sourceIndex != sources.size()) dirty = true;
-			if (!needsRebuild && !dirty) {
-				for (auto& source : sources) if (source.materialDirty) {
-					Mesh* sourceMesh = source.mesh;
-					for (std::size_t index = source.firstCell; index < source.firstCell + source.cellCount; ++index) {
-						Mesh* cellMesh = cellsData[index]->GetComponent<Mesh>();
-						cellMesh->material = sourceMesh->material;
-						cellMesh->materials = sourceMesh->materials;
-						cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
-						cellMesh->castShadows = sourceMesh->castShadows;
-						cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
-						cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
+				if (nextVisit == std::numeric_limits<std::uint64_t>::max()) useVisitSet = true;
+				const std::uint64_t visit = useVisitSet ? 0 : ++nextVisit;
+				std::unordered_set<Object*> residentSet;
+				auto addResident = [&](Object* object) {
+					if (visit) {
+						if (object->partitionVisit == visit) return;
+						object->partitionVisit = visit;
 					}
-					source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.castShadows = sourceMesh->castShadows; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
-					source.materialDirty = false;
-				}
-			}
-			if (!initialized || dirty || partitionSize != size) Rebuild(objects, size);
-			const float loadRange = std::max(range, 0.0f);
-			const float unloadRange = loadRange + size;
-			const float loadRangeSquared = loadRange * loadRange;
-			const float unloadRangeSquared = unloadRange * unloadRange;
-			if (!pendingCellLoads.empty() || !hasCellSelection || sourceCell != nextSource || loadingRange != range) forward = camera->owner->transform.Forward();
-			const bool directionChanged = !pendingCellLoads.empty() && Math::Dot(sourceForward, forward) < 0.9659258f;
-			const bool refreshCells = !hasCellSelection || sourceCell != nextSource || loadingRange != range || directionChanged;
-			if (refreshCells) {
-				const float priorityAngle = std::min(camera->fieldOfView * 0.5f + 15.0f, 89.0f) * Math::degreesToRadians;
-				const float forwardThreshold = std::cos(priorityAngle);
-				pendingCellLoads.clear();
-				pendingCellUnloads.clear();
-				std::vector<std::tuple<int, float, CellKey>> ordered;
-				const auto distanceSquaredToBounds = [&](const Math::Bounds& bounds, Vector3* delta) {
-					const Vector3 closest{std::clamp(sourcePosition.x, bounds.minimum.x, bounds.maximum.x), std::clamp(sourcePosition.y, bounds.minimum.y, bounds.maximum.y), std::clamp(sourcePosition.z, bounds.minimum.z, bounds.maximum.z)};
-					const Vector3 difference{closest.x - sourcePosition.x, closest.y - sourcePosition.y, closest.z - sourcePosition.z};
-					if (delta) *delta = difference;
-					return Math::Dot(difference, difference);
+					else if (!residentSet.insert(object).second) return;
+					residentObjects.push_back(object);
+					if (!object->worldPartitionedMesh || object->worldPartitionCell) residentRenderObjects.push_back(object);
 				};
-				std::vector<std::pair<float, CellKey>> unloads;
-				for (const auto& [key, cell] : cells) {
-					Vector3 difference;
-					const float distanceSquared = distanceSquaredToBounds(cell.bounds, &difference);
-					if (residentCellKeys.count(key)) {
-						if (key != nextSource && distanceSquared > loadRangeSquared && distanceSquared > unloadRangeSquared) unloads.emplace_back(distanceSquared, key);
-						continue;
-					}
-					if (key == nextSource || distanceSquared <= loadRangeSquared) {
-						int priority = -1;
-						if (key != nextSource) {
-							const float distance = std::sqrt(distanceSquared);
-							const float alignment = distance > 0.0001f ? Math::Dot(Math::Scale(difference, 1.0f / distance), forward) : 1.0f;
-							priority = alignment >= forwardThreshold ? 0 : 1;
-						}
-						ordered.emplace_back(priority, distanceSquared, key);
-					}
+				for (const auto& key : residentCells) {
+					for (auto* object : cells.at(key).members) addResident(object);
 				}
-				std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
-					if (std::get<0>(left) != std::get<0>(right)) return std::get<0>(left) < std::get<0>(right);
-					if (std::get<1>(left) != std::get<1>(right)) return std::get<1>(left) < std::get<1>(right);
-					return std::get<2>(left) < std::get<2>(right);
-				});
-				for (const auto& entry : ordered) {
-					const CellKey& key = std::get<2>(entry);
-					if (!residentCellKeys.count(key)) pendingCellLoads.push_back(key);
+				for (auto& entry : dynamicObjects) {
+					auto* object = entry.object;
+					const Vector3 difference{object->transform.position.x - sourcePosition.x, object->transform.position.y - sourcePosition.y, object->transform.position.z - sourcePosition.z};
+					const float distanceSquared = Math::Dot(difference, difference);
+					entry.resident = distanceSquared <= loadRangeSquared || (entry.resident && distanceSquared <= unloadRangeSquared);
+					if (entry.resident) addResident(object);
 				}
-				std::sort(unloads.begin(), unloads.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
-				for (const auto& entry : unloads) pendingCellUnloads.push_back(entry.second);
-				if (!initialCellLoadComplete) {
-					if (cells.count(nextSource) && residentCellKeys.insert(nextSource).second) residentCells.push_back(nextSource);
-					pendingCellLoads.erase(std::remove(pendingCellLoads.begin(), pendingCellLoads.end(), nextSource), pendingCellLoads.end());
-					initialCellLoadComplete = true;
-					nextCellStreamTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
-				}
-				sourceCell = nextSource;
-				sourceForward = forward;
-				loadingRange = range;
-				hasCellSelection = true;
+				if (camera->owner->parent) addResident(camera->owner->parent);
+				addResident(camera->owner);
+				for (auto* object : alwaysResidentObjects) addResident(object);
 			}
-			if (!pendingCellLoads.empty() || !pendingCellUnloads.empty()) {
-			const auto now = std::chrono::steady_clock::now();
-			if (now >= nextCellStreamTime) {
-				const bool canLoad = !pendingCellLoads.empty();
-				const bool canUnload = !pendingCellUnloads.empty();
-				if (canLoad && (!canUnload || streamLoadNext)) {
-					const CellKey key = pendingCellLoads.front();
-					pendingCellLoads.pop_front();
-					if (residentCellKeys.insert(key).second) {
-						residentCells.push_back(key);
-					}
-					streamLoadNext = false;
-					nextCellStreamTime = now + std::chrono::milliseconds(8);
-				}
-				else if (canUnload) {
-					const CellKey key = pendingCellUnloads.front();
-					pendingCellUnloads.pop_front();
-					residentCellKeys.erase(key);
-					residentCells.erase(std::remove(residentCells.begin(), residentCells.end(), key), residentCells.end());
-					streamLoadNext = true;
-					nextCellStreamTime = now + std::chrono::milliseconds(8);
-				}
-			}
-			}
-			residentObjects.clear();
-			residentRenderObjects.clear();
-			if (nextVisit == std::numeric_limits<std::uint64_t>::max()) useVisitSet = true;
-			const std::uint64_t visit = useVisitSet ? 0 : ++nextVisit;
-			std::unordered_set<Object*> residentSet;
-			auto addResident = [&](Object* object) {
-				if (visit) {
-					if (object->partitionVisit == visit) return;
-					object->partitionVisit = visit;
-				}
-				else if (!residentSet.insert(object).second) return;
-				residentObjects.push_back(object);
-				if (!object->worldPartitionedMesh || object->worldPartitionCell) residentRenderObjects.push_back(object);
-			};
-			for (const auto& key : residentCells) {
-				for (auto* object : cells.at(key).members) addResident(object);
-			}
-			for (auto& entry : dynamicObjects) {
-				auto* object = entry.object;
-				const Vector3 difference{object->transform.position.x - sourcePosition.x, object->transform.position.y - sourcePosition.y, object->transform.position.z - sourcePosition.z};
-				const float distanceSquared = Math::Dot(difference, difference);
-				entry.resident = distanceSquared <= loadRangeSquared || (entry.resident && distanceSquared <= unloadRangeSquared);
-				if (entry.resident) addResident(object);
-			}
-			if (camera->owner->parent) addResident(camera->owner->parent);
-			addResident(camera->owner);
-			for (auto* object : alwaysResidentObjects) addResident(object);
-		}
 
-		const std::vector<Object*>& Objects() const { return residentObjects; }
-		const std::vector<Object*>& RenderObjects() const { return residentRenderObjects; }
+			const std::vector<Object*>& Objects() const { return residentObjects; }
+			const std::vector<Object*>& RenderObjects() const { return residentRenderObjects; }
 	};
 
 	class Scene {
@@ -2000,7 +2183,7 @@ namespace Sapphire {
 			Vector3 velocity;
 			float age = 0.0f;
 		};
-	
+
 		std::vector<Particle> particles;
 		std::vector<Particle> sortedParticles;
 		std::vector<MeshInstance> sortedInstances;
@@ -2008,7 +2191,7 @@ namespace Sapphire {
 		std::mt19937 random;
 		float emissionRemainder = 0.0f;
 		std::size_t pendingBurst = 0;
-	
+
 		public:
 			float rate = 24.0f;
 			float lifetime = 1.0f;
@@ -2026,9 +2209,9 @@ namespace Sapphire {
 			Vector4 colorEnd{-1.0f, -1.0f, -1.0f, 1.0f};
 			Material material;
 			using Object::Object;
-	
+
 			void Emit(std::size_t count) { pendingBurst = std::min(maxParticles, pendingBurst + count); }
-	
+
 			void Initialize() override {
 				renderStatic = false;
 				auto& mesh = AddComponent<Mesh>();
@@ -2041,7 +2224,7 @@ namespace Sapphire {
 				particles.reserve(maxParticles);
 				mesh.instances.reserve(maxParticles);
 			}
-	
+
 			void Update() override {
 				auto& mesh = *GetComponent<Mesh>();
 				const float deltaTime = Time::deltaTime;
@@ -2344,64 +2527,64 @@ namespace Sapphire {
 			std::size_t offset = 0;
 			std::filesystem::path path;
 
-		public:
-			explicit S3DReader(const std::string& fileName) {
-				path = fileName;
-				std::ifstream file(path, std::ios::binary | std::ios::ate);
-				if (!file && path.is_relative()) {
-					const char* base = SDL_GetBasePath();
-					if (base) {
-						path = ResourceDirectory() / path;
-						file.clear();
-						file.open(path, std::ios::binary | std::ios::ate);
+			public:
+				explicit S3DReader(const std::string& fileName) {
+					path = fileName;
+					std::ifstream file(path, std::ios::binary | std::ios::ate);
+					if (!file && path.is_relative()) {
+						const char* base = SDL_GetBasePath();
+						if (base) {
+							path = ResourceDirectory() / path;
+							file.clear();
+							file.open(path, std::ios::binary | std::ios::ate);
+						}
+					}
+					if (!file) throw std::runtime_error("Could not open asset file");
+					const auto length = file.tellg();
+					if (length < 8 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("Invalid asset file size");
+					data.resize(static_cast<std::size_t>(length));
+					file.seekg(0);
+					file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+					if (!file) throw std::runtime_error("Could not read asset file");
+					path = std::filesystem::absolute(path);
+				}
+
+				template <typename T> T Read() {
+					if constexpr (std::is_floating_point_v<T>) {
+						static_assert(sizeof(T) == sizeof(std::uint32_t));
+						const std::uint32_t bits = Read<std::uint32_t>();
+						T value;
+						std::memcpy(&value, &bits, sizeof(value));
+						if (!std::isfinite(value)) throw std::runtime_error("Non-finite asset value");
+						return value;
+					}
+					else {
+						if (sizeof(T) > data.size() - offset) throw std::runtime_error("Truncated asset file");
+						using Unsigned = std::make_unsigned_t<T>;
+						Unsigned value = 0;
+						for (std::size_t index = 0; index < sizeof(T); ++index) value |= static_cast<Unsigned>(data[offset++]) << (index * 8);
+						return static_cast<T>(value);
 					}
 				}
-				if (!file) throw std::runtime_error("Could not open asset file");
-				const auto length = file.tellg();
-				if (length < 8 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("Invalid asset file size");
-				data.resize(static_cast<std::size_t>(length));
-				file.seekg(0);
-				file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-				if (!file) throw std::runtime_error("Could not read asset file");
-				path = std::filesystem::absolute(path);
-			}
 
-			template <typename T> T Read() {
-				if constexpr (std::is_floating_point_v<T>) {
-					static_assert(sizeof(T) == sizeof(std::uint32_t));
-					const std::uint32_t bits = Read<std::uint32_t>();
-					T value;
-					std::memcpy(&value, &bits, sizeof(value));
-					if (!std::isfinite(value)) throw std::runtime_error("Non-finite asset value");
+				std::uint32_t Count(std::size_t itemSize) {
+					const auto count = Read<std::uint32_t>();
+					if (itemSize && count > (data.size() - offset) / itemSize) throw std::runtime_error("Invalid S3D count");
+					return count;
+				}
+
+				std::string String() {
+					const auto size = Count(1);
+					std::string value(reinterpret_cast<const char*>(data.data() + offset), size);
+					offset += size;
 					return value;
 				}
-				else {
-					if (sizeof(T) > data.size() - offset) throw std::runtime_error("Truncated asset file");
-					using Unsigned = std::make_unsigned_t<T>;
-					Unsigned value = 0;
-					for (std::size_t index = 0; index < sizeof(T); ++index) value |= static_cast<Unsigned>(data[offset++]) << (index * 8);
-					return static_cast<T>(value);
-				}
-			}
 
-			std::uint32_t Count(std::size_t itemSize) {
-				const auto count = Read<std::uint32_t>();
-				if (itemSize && count > (data.size() - offset) / itemSize) throw std::runtime_error("Invalid S3D count");
-				return count;
-			}
-
-			std::string String() {
-				const auto size = Count(1);
-				std::string value(reinterpret_cast<const char*>(data.data() + offset), size);
-				offset += size;
-				return value;
-			}
-
-			Vector3 Vector() { return {Read<float>(), Read<float>(), Read<float>()}; }
-			Transform TransformValue() { return {Vector(), Vector(), Vector()}; }
-			const std::filesystem::path& FilePath() const { return path; }
-			std::size_t Remaining() const { return data.size() - offset; }
-			bool Finished() const { return offset == data.size(); }
+				Vector3 Vector() { return {Read<float>(), Read<float>(), Read<float>()}; }
+				Transform TransformValue() { return {Vector(), Vector(), Vector()}; }
+				const std::filesystem::path& FilePath() const { return path; }
+				std::size_t Remaining() const { return data.size() - offset; }
+				bool Finished() const { return offset == data.size(); }
 		};
 
 		void ReadS3DModel(S3DReader& reader, S3DRecord& record) {
