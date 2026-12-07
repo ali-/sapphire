@@ -443,11 +443,11 @@ namespace Sapphire::Graphics::Shaders {
 			float nDotV;
 			float viewVisibility;
 		};
-		float3 EvaluateLight(Surface surface, float3 light, bool twoSided, float nDotL) {
+		float3 EvaluateLight(Surface surface, float3 light, float nDotL) {
 			if (nDotL <= 0.0) return (0.0).xxx;
 			float3 halfVector = surface.view + light;
 			halfVector *= rsqrt(max(dot(halfVector, halfVector), 0.000001));
-			float nDotH = clamp(twoSided ? abs(dot(surface.normal, halfVector)) : dot(surface.normal, halfVector), 0.0, 1.0);
+			float nDotH = clamp(dot(surface.normal, halfVector), 0.0, 1.0);
 			float vDotH = clamp(dot(surface.view, halfVector), 0.0, 1.0);
 			float denominator = nDotH * nDotH * (surface.alphaSquared - 1.0) + 1.0;
 			float distribution = surface.alphaSquared / max(3.14159265 * denominator * denominator, 0.000000000001);
@@ -488,6 +488,7 @@ namespace Sapphire::Graphics::Shaders {
 		Texture2D<uint2> layerVisibility : register(SAPPHIRE_REGISTER(t, SINGLE_LAYER_VISIBILITY_SLOT), space2);
 		#endif
 		float4 main0(FragmentInput input
+			, bool frontFacing : SV_IsFrontFace
 
 		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 			, uint primitiveID : SV_PrimitiveID
@@ -582,12 +583,13 @@ namespace Sapphire::Graphics::Shaders {
 			#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 			if (behindNearest) discard;
 			#endif
-			float nDotV = max(twoSided ? abs(dot(normal, view)) : dot(normal, view), 0.0001);
+			if (twoSided && !frontFacing) normal = -normal;
+			float nDotV = max(dot(normal, view), 0.0001);
 			float ao = (materialFlags & 4u) != 0u ? lerp(1.0, aoMap.Sample(aoSampler, input.uv).r, uniforms.surfaceParameters.z) : 1.0;
 			float metallic = uniforms.baseColor.w;
 			float alphaSquared = roughness * roughness * roughness * roughness;
 			Surface surface = {normal, view, albedo, lerp((0.04).xxx, albedo, metallic), metallic, alphaSquared, nDotV, sqrt(nDotV * nDotV * (1.0 - alphaSquared) + alphaSquared)};
-			float diffuse = max(twoSided ? abs(dot(normal, -frame.directionalDirection.xyz)) : dot(normal, -frame.directionalDirection.xyz), 0.0);
+			float diffuse = max(dot(normal, -frame.directionalDirection.xyz), 0.0);
 			bool directionalShadow = uniforms.lightingParameters.z > 0.5 && diffuse > 0.0 && frame.directionalDirection.w > 0.0;
 			float staticShadow = 0.0;
 			if (directionalShadow) {
@@ -599,7 +601,7 @@ namespace Sapphire::Graphics::Shaders {
 			}
 			float dynamicShadow = 0.0;
 			if (directionalShadow) dynamicShadow = ShadowAmount(input.shadowPosition, uniforms.shadowScale[2], uniforms.shadowOffset[2], dynamicMap, dynamicSampler, uniforms.shadowParameters[2]);
-			float3 direct = frame.directionalDirection.w > 0.0 ? EvaluateLight(surface, -frame.directionalDirection.xyz, twoSided, diffuse) * frame.directionalColor.rgb * frame.directionalDirection.w * (1.0 - staticShadow) * (1.0 - dynamicShadow) : (0.0).xxx;
+			float3 direct = frame.directionalDirection.w > 0.0 ? EvaluateLight(surface, -frame.directionalDirection.xyz, diffuse) * frame.directionalColor.rgb * frame.directionalDirection.w * (1.0 - staticShadow) * (1.0 - dynamicShadow) : (0.0).xxx;
 			float3 pointLighting = (0.0).xxx;
 			uint lightMask = uniforms.pointLightMask;
 			while (lightMask != 0u) {
@@ -612,7 +614,7 @@ namespace Sapphire::Graphics::Shaders {
 				if (distanceSquared < positionRange.w * positionRange.w) {
 					float distanceToLight = sqrt(distanceSquared);
 					float3 lightDirection = toLight / max(distanceToLight, 0.0001);
-					float pointDiffuse = max(twoSided ? abs(dot(normal, lightDirection)) : dot(normal, lightDirection), 0.0);
+					float pointDiffuse = max(dot(normal, lightDirection), 0.0);
 					if (pointDiffuse <= 0.0) continue;
 					float rangeFade = clamp(1.0 - distanceToLight / positionRange.w, 0.0, 1.0);
 					float radius = frame.pointLightShadowBias[index].y;
@@ -623,7 +625,7 @@ namespace Sapphire::Graphics::Shaders {
 					bool dynamicShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.w > 0.5;
 					float4 activeShadowInfo = float4(shadowInfo.xy, staticShadowValid ? shadowInfo.z : 0.0, dynamicShadowValid ? shadowInfo.w : 0.0);
 					float pointShadow = staticShadowValid || dynamicShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, activeShadowInfo, pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
-					pointLighting += EvaluateLight(surface, lightDirection, twoSided, pointDiffuse) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - pointShadow);
+					pointLighting += EvaluateLight(surface, lightDirection, pointDiffuse) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - pointShadow);
 				}
 			}
 			float3 ambient = frame.ambientLight.a > 0.5 ? frame.ambientLight.rgb : (0.0).xxx;
