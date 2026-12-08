@@ -171,7 +171,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string vertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float3 shadowPosition : TEXCOORD4;
+	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3;
 		#if SINGLE_LAYER
 		nointerpolation uint layerInstance : TEXCOORD9;
 		#endif
@@ -184,7 +184,6 @@ namespace Sapphire::Graphics::Shaders {
 	};
 	struct ObjectUniforms { float4x4 mvp; float4x4 model; float4x4 normal; float4 displacementParameters; float4 uvTransform; float4 modifierTime; uint4 layerParameters; };
 	ConstantBuffer<ObjectUniforms> uniforms : register(b0, space1);
-	cbuffer ShadowBasis : register(b1, space1) { float4 shadowBasis[3]; };
 	MaterialTexture heightMap : register(t0, space0);
 	SamplerState heightSampler : register(s0, space0);
 	MaterialTexture maskMap : register(t1, space0);
@@ -225,7 +224,6 @@ namespace Sapphire::Graphics::Shaders {
 		output.color = color;
 		output.worldPosition = (mul(uniforms.model, float4(position, 1.0))).xyz;
 		output.worldNormal = normalize((mul(uniforms.normal, float4(localNormal, 0.0))).xyz);
-		output.shadowPosition = float3(dot(output.worldPosition, shadowBasis[0].xyz), dot(output.worldPosition, shadowBasis[1].xyz), dot(output.worldPosition, shadowBasis[2].xyz));
 		return output;
 	}
 	)";
@@ -237,9 +235,7 @@ namespace Sapphire::Graphics::Shaders {
 		float4 cameraPosition; float4 modifierTime; float4 fogColor; float4 fogParameters; float4 fogHeightParameters;
 		float4 fogVolumeParameters; float4 fogSliceParameters; float4 fogScreenParameters; float4 fogViewParameters;
 		float4 cameraRight; float4 cameraUp; float4 cameraForward;
-		float4 ambientLight; float4 directionalDirection; float4 directionalColor;
-		float4 pointLightPositionRange[16]; float4 pointLightColorIntensity[16];
-		float4 pointLightShadowInfo[16]; float4 pointLightShadowBias[16];
+		float4 ambientLight;
 	};
 	float HeightFogProfileRay(float verticalDirection, float rayLength, FrameUniforms frame, float4 profile) {
 		float endDistance = min(rayLength, profile.w);
@@ -280,7 +276,7 @@ namespace Sapphire::Graphics::Shaders {
 
 	inline const std::string fogComputeShaderSource = fogCommonShaderSource + R"(
 	struct FogDensityInputUniforms { float4 boundsMinimum; float4 boundsMaximum; float4 parameters; float4 grid; };
-	struct FogComputeUniforms { FrameUniforms frame; uint4 densityInputCount; FogDensityInputUniforms densityInputs[5]; uint4 sliceMasks[64]; float4 sliceDistances[64]; };
+	struct FogComputeUniforms { FrameUniforms frame; uint4 densityInputCount; FogDensityInputUniforms densityInputs[5]; float4 sliceDistances[64]; };
 	ConstantBuffer<FogComputeUniforms> uniforms : register(b0, space2);
 	Texture3D<float4> densityMap0 : register(t0, space0);
 	SamplerState densitySampler0 : register(s0, space0);
@@ -308,8 +304,6 @@ namespace Sapphire::Graphics::Shaders {
 		float transmittance = 1.0;
 		float3 scattering = (0.0).xxx;
 		float3 baseLighting = frame.ambientLight.rgb * frame.ambientLight.a;
-		float directionalIntensity = frame.directionalDirection.w;
-		if (directionalIntensity > 0.0) baseLighting += frame.directionalColor.rgb * directionalIntensity;
 		for (uint slice = 0; slice < sliceCount; ++slice) {
 			float distance = uniforms.sliceDistances[slice / 4][slice % 4];
 			float3 position = frame.cameraPosition.xyz + ray * distance;
@@ -339,21 +333,6 @@ namespace Sapphire::Graphics::Shaders {
 			segmentTransmittance = clamp(segmentTransmittance, 0.0, 1.0);
 			float segmentScattering = transmittance * (1.0 - segmentTransmittance) * frame.fogVolumeParameters.y;
 			float3 lighting = baseLighting;
-			uint mask = uniforms.sliceMasks[slice / 4][slice % 4];
-			while (mask != 0u) {
-				uint light = firstbitlow(mask);
-				mask &= mask - 1u;
-				float4 positionRange = frame.pointLightPositionRange[light];
-				float4 colorIntensity = frame.pointLightColorIntensity[light];
-				if (positionRange.w <= 0.0 || colorIntensity.w <= 0.0) continue;
-				float3 toLight = positionRange.xyz - position;
-				float distanceSquared = dot(toLight, toLight);
-				if (distanceSquared >= positionRange.w * positionRange.w) continue;
-				float rangeFade = clamp(1.0 - sqrt(distanceSquared) / positionRange.w, 0.0, 1.0);
-				float coreRadius = max(2.0, positionRange.w * 0.25);
-				float attenuation = rangeFade * rangeFade / (distanceSquared + coreRadius * coreRadius);
-				lighting += colorIntensity.rgb * colorIntensity.w * attenuation;
-			}
 			scattering += frame.fogColor.rgb * lighting * segmentScattering;
 			transmittance *= segmentTransmittance;
 			previousDistance = distance;
@@ -390,7 +369,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string fragmentShaderSource = fogCommonShaderSource + R"(
-	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float3 shadowPosition : TEXCOORD4;
+	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3;
 		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 		nointerpolation uint layerInstance : TEXCOORD9;
 		#endif
@@ -401,123 +380,24 @@ namespace Sapphire::Graphics::Shaders {
 		float4 modifierData : TEXCOORD8;
 		#endif
 	};
-	struct FragmentUniforms { float4 shadowParameters[3]; float4 shadowScale[3]; float4 shadowOffset[3]; float3 lightingParameters; uint pointLightMask; float4 baseColor; float4 surfaceParameters; float4 customData[4]; };
+	struct FragmentUniforms { float4 lightingParameters; float4 baseColor; float4 surfaceParameters; float4 customData[4]; };
 	#ifndef CUSTOM_FRAGMENT_NORMAL
 	void ModifyFragmentNormal(inout float3 normal, float3 baseWorldPosition, float3 worldPosition, float2 uv, float time) {}
 	#endif
-	float ShadowProjection(float3 position, float4 scale, float4 offset, float4 parameters, inout float2 uv, inout float depth) {
-		if (parameters.x < 0.5) return 0.0;
-		float3 projected = position * scale.xyz + offset.xyz;
-		uv = projected.xy;
-		depth = projected.z;
-		float border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-		if (projected.z < 0.0 || (projected.z > 1.0 && parameters.w < 0.5)) return 0.0;
-		return smoothstep(parameters.z * 2.0, parameters.z * 6.0, border);
-	}
-	float ShadowTaps(float depth, float2 uv, Texture2D<float> shadowMap, SamplerComparisonState shadowSampler, float4 parameters) {
-		float visibility = 0.0;
-		for (int y = 0; y < 2; ++y) {
-			for (int x = 0; x < 2; ++x) visibility += shadowMap.SampleCmpLevelZero(shadowSampler, uv + (float2(x, y) - 0.5) * parameters.z, min(depth, 1.0) - parameters.y);
-		}
-		return 1.0 - visibility * 0.25;
-	}
-	float ShadowAmount(float3 position, float4 scale, float4 offset, Texture2D<float> shadowMap, SamplerComparisonState shadowSampler, float4 parameters) {
-		float2 uv;
-		float depth;
-		if (ShadowProjection(position, scale, offset, parameters, uv, depth) == 0.0) return 0.0;
-		return ShadowTaps(depth, uv, shadowMap, shadowSampler, parameters);
-	}
-	float2 PointShadowVisibility(float3 direction, float receiverDistance, float range, float bias, float4 shadowInfo, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler) {
-		float faceDepth = max(max(abs(direction.x), abs(direction.y)), abs(direction.z)) * receiverDistance;
-		float nearClip = min(0.1, range * 0.01);
-		float compareDistance = max(faceDepth - bias, nearClip);
-		float compareDepth = range / (range - nearClip) - nearClip * range / ((range - nearClip) * compareDistance);
-		float3 magnitude = abs(direction);
-		float2 uv;
-		uint face;
-		if (magnitude.x >= magnitude.y && magnitude.x >= magnitude.z) {
-			face = direction.x > 0.0 ? 0u : 1u;
-			uv = float2(direction.x > 0.0 ? -direction.z : direction.z, -direction.y) / magnitude.x;
-		}
-		else if (magnitude.y >= magnitude.z) {
-			face = direction.y > 0.0 ? 2u : 3u;
-			uv = float2(direction.x, direction.y > 0.0 ? direction.z : -direction.z) / magnitude.y;
-		}
-		else {
-			face = direction.z > 0.0 ? 4u : 5u;
-			uv = float2(direction.z > 0.0 ? direction.x : -direction.x, -direction.y) / magnitude.z;
-		}
-		uv = uv * 0.5 + 0.5;
-		float staticVisibility = (uint(shadowInfo.z) & (1u << face)) != 0u ? shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv, uint(shadowInfo.x) * 6u + face), compareDepth) : 1.0;
-		float dynamicVisibility = (uint(shadowInfo.w) & (1u << face)) != 0u ? shadowMap.SampleCmpLevelZero(shadowSampler, float3(uv, uint(shadowInfo.y) * 6u + face), compareDepth) : 1.0;
-		return float2(staticVisibility, dynamicVisibility);
-	}
-	float PointShadowAmount(float3 direction, float receiverDistance, float range, float bias, float4 shadowInfo, Texture2DArray<float> shadowMap, SamplerComparisonState shadowSampler, float texelSize) {
-		if (receiverDistance <= 0.0001 || receiverDistance >= range) return 0.0;
-		float3 normalizedDirection = direction / receiverDistance;
-		float3 axis = abs(normalizedDirection.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-		float3 tangent = normalize(cross(normalizedDirection, axis));
-		float3 bitangent = cross(normalizedDirection, tangent);
-		float filterSize = texelSize * 2.0;
-		float2 visibility = float2(0.0, 0.0);
-		visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-		visibility += PointShadowVisibility(normalize(normalizedDirection + (tangent - bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-		visibility += PointShadowVisibility(normalize(normalizedDirection + (-tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-		visibility += PointShadowVisibility(normalize(normalizedDirection - (tangent + bitangent) * filterSize), receiverDistance, range, bias, shadowInfo, shadowMap, shadowSampler);
-		float2 averageVisibility = visibility * 0.25;
-		return 1.0 - averageVisibility.x * averageVisibility.y;
-	}
-
-	struct Surface {
-		float3 normal;
-		float3 view;
-		float3 albedo;
-		float3 f0;
-		float metallic;
-		float alphaSquared;
-		float nDotV;
-		float viewVisibility;
-	};
-	float3 EvaluateLight(Surface surface, float3 light, float nDotL) {
-		if (nDotL <= 0.0) return (0.0).xxx;
-		float3 halfVector = surface.view + light;
-		halfVector *= rsqrt(max(dot(halfVector, halfVector), 0.000001));
-		float nDotH = clamp(dot(surface.normal, halfVector), 0.0, 1.0);
-		float vDotH = clamp(dot(surface.view, halfVector), 0.0, 1.0);
-		float denominator = nDotH * nDotH * (surface.alphaSquared - 1.0) + 1.0;
-		float distribution = surface.alphaSquared / max(3.14159265 * denominator * denominator, 0.000000000001);
-		float visibility = 0.5 / max(nDotL * surface.viewVisibility + surface.nDotV * sqrt(nDotL * nDotL * (1.0 - surface.alphaSquared) + surface.alphaSquared), 0.00000001);
-		float fresnelFactor = 1.0 - vDotH;
-		float fresnelSquared = fresnelFactor * fresnelFactor;
-		float fresnelWeight = fresnelSquared * fresnelSquared * fresnelFactor;
-		float3 fresnel = surface.f0 + (1.0 - surface.f0) * fresnelWeight;
-		float3 diffuse = (1.0 - fresnel) * (1.0 - surface.metallic) * surface.albedo / 3.14159265;
-		return (diffuse + distribution * visibility * fresnel) * nDotL;
-	}
-
-
 	ConstantBuffer<FragmentUniforms> uniforms : register(b0, space3);
 	ConstantBuffer<FrameUniforms> frame : register(b1, space3);
 	MaterialTexture image : register(t0, space2);
 	SamplerState imageSampler : register(s0, space2);
-	Texture2D<float> detailMap : register(t1, space2);
-	SamplerComparisonState detailSampler : register(s1, space2);
-	Texture2D<float> fallbackMap : register(t2, space2);
-	SamplerComparisonState fallbackSampler : register(s2, space2);
-	Texture2D<float> dynamicMap : register(t3, space2);
-	SamplerComparisonState dynamicSampler : register(s3, space2);
-	Texture2DArray<float> pointShadowMap : register(t4, space2);
-	SamplerComparisonState pointShadowSampler : register(s4, space2);
-	MaterialTexture normalMap : register(t5, space2);
-	SamplerState normalSampler : register(s5, space2);
-	MaterialTexture roughnessMap : register(t6, space2);
-	SamplerState roughnessSampler : register(s6, space2);
-	MaterialTexture aoMap : register(t7, space2);
-	SamplerState aoSampler : register(s7, space2);
-	Texture3D<float4> fogVolumeMap : register(t8, space2);
-	SamplerState fogVolumeSampler : register(s8, space2);
+	MaterialTexture normalMap : register(t1, space2);
+	SamplerState normalSampler : register(s1, space2);
+	MaterialTexture roughnessMap : register(t2, space2);
+	SamplerState roughnessSampler : register(s2, space2);
+	MaterialTexture aoMap : register(t3, space2);
+	SamplerState aoSampler : register(s3, space2);
+	Texture3D<float4> fogVolumeMap : register(t4, space2);
+	SamplerState fogVolumeSampler : register(s4, space2);
 	#if CUSTOM_DEPTH_SURFACE
-	Texture2D<float> sceneDepth : register(t9, space2);
+	Texture2D<float> sceneDepth : register(t5, space2);
 	#endif
 	#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 	Texture2D<uint2> layerVisibility : register(SAPPHIRE_REGISTER(t, SINGLE_LAYER_VISIBILITY_SLOT), space2);
@@ -619,107 +499,13 @@ namespace Sapphire::Graphics::Shaders {
 		if (behindNearest) discard;
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
-		float nDotV = max(dot(normal, view), 0.0001);
 		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
-		float metallic = (materialFlags & 64u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).g : uniforms.baseColor.w;
-		float alphaSquared = roughness * roughness * roughness * roughness;
-		Surface surface = {normal, view, albedo, lerp((0.04).xxx, albedo, metallic), metallic, alphaSquared, nDotV, sqrt(nDotV * nDotV * (1.0 - alphaSquared) + alphaSquared)};
-		float diffuse = max(dot(normal, -frame.directionalDirection.xyz), 0.0);
-		bool directionalShadow = uniforms.lightingParameters.z > 0.5 && diffuse > 0.0 && frame.directionalDirection.w > 0.0;
-		float staticShadow = 0.0;
-		if (directionalShadow) {
-			float2 detailUV;
-			float detailDepth;
-			float detailCoverage = ShadowProjection(input.shadowPosition, uniforms.shadowScale[0], uniforms.shadowOffset[0], uniforms.shadowParameters[0], detailUV, detailDepth);
-			if (detailCoverage < 1.0) staticShadow = ShadowAmount(input.shadowPosition, uniforms.shadowScale[1], uniforms.shadowOffset[1], fallbackMap, fallbackSampler, uniforms.shadowParameters[1]);
-			if (detailCoverage > 0.0) staticShadow = lerp(staticShadow, ShadowTaps(detailDepth, detailUV, detailMap, detailSampler, uniforms.shadowParameters[0]), detailCoverage);
-		}
-		float dynamicShadow = 0.0;
-		if (directionalShadow) dynamicShadow = ShadowAmount(input.shadowPosition, uniforms.shadowScale[2], uniforms.shadowOffset[2], dynamicMap, dynamicSampler, uniforms.shadowParameters[2]);
-		float3 direct = frame.directionalDirection.w > 0.0 ? EvaluateLight(surface, -frame.directionalDirection.xyz, diffuse) * frame.directionalColor.rgb * frame.directionalDirection.w * (1.0 - staticShadow) * (1.0 - dynamicShadow) : (0.0).xxx;
-		float3 pointLighting = (0.0).xxx;
-		uint lightMask = uniforms.pointLightMask;
-		while (lightMask != 0u) {
-			uint index = firstbitlow(lightMask);
-			lightMask &= lightMask - 1u;
-			float4 positionRange = frame.pointLightPositionRange[index];
-			float4 colorIntensity = frame.pointLightColorIntensity[index];
-			float3 toLight = positionRange.xyz - input.worldPosition;
-			float distanceSquared = dot(toLight, toLight);
-			if (distanceSquared < positionRange.w * positionRange.w) {
-				float distanceToLight = sqrt(distanceSquared);
-				float3 lightDirection = toLight / max(distanceToLight, 0.0001);
-				float pointDiffuse = max(dot(normal, lightDirection), 0.0);
-				if (pointDiffuse <= 0.0) continue;
-				float rangeFade = clamp(1.0 - distanceToLight / positionRange.w, 0.0, 1.0);
-				float radius = frame.pointLightShadowBias[index].y;
-				float attenuation = rangeFade * rangeFade / max(distanceSquared, radius * radius);
-				float4 shadowInfo = frame.pointLightShadowInfo[index];
-				float shadowBias = frame.pointLightShadowBias[index].x;
-				bool staticShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.z > 0.5;
-				bool dynamicShadowValid = uniforms.lightingParameters.z > 0.5 && shadowInfo.w > 0.5;
-				float4 activeShadowInfo = float4(shadowInfo.xy, staticShadowValid ? shadowInfo.z : 0.0, dynamicShadowValid ? shadowInfo.w : 0.0);
-				float pointShadow = staticShadowValid || dynamicShadowValid ? PointShadowAmount(-toLight, distanceToLight, positionRange.w, shadowBias, activeShadowInfo, pointShadowMap, pointShadowSampler, uniforms.shadowParameters[0].z) : 0.0;
-				pointLighting += EvaluateLight(surface, lightDirection, pointDiffuse) * colorIntensity.rgb * colorIntensity.a * attenuation * (1.0 - pointShadow);
-			}
-		}
-		float3 ambient = frame.ambientLight.a > 0.5 ? frame.ambientLight.rgb : (0.0).xxx;
-		float3 color = albedo * ambient * ao * (1.0 - metallic) + direct + pointLighting + surfaceRadiance;
+		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
+		float3 color = albedo * ambient * ao + surfaceRadiance;
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : lerp(color, frame.fogColor.rgb, fog);
 		return float4(EncodeColor(color, frame, input.position.xy), opacity);
 	}
-	)";
-
-	inline const std::string shadowVertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float3 worldNormal : TEXCOORD1; };
-	struct ShadowUniforms { float4x4 mvp; float4x4 model; float4 displacementParameters; float4 uvTransform; float4 modifierTime; };
-	ConstantBuffer<ShadowUniforms> uniforms : register(b0, space1);
-	MaterialTexture heightMap : register(t0, space0);
-	SamplerState heightSampler : register(s0, space0);
-	MaterialTexture maskMap : register(t1, space0);
-	SamplerState maskSampler : register(s1, space0);
-	#if SKINNED
-	StructuredBuffer<float4x4> boneMatrices : register(t2, space0);
-	#endif
-	VertexOutput main0(VertexInput input) {
-		VertexOutput output;
-		float2 uv;
-		float3 localNormal;
-		float4 color;
-		float3 position;
-		float4 instanceData;
-		PrepareVertex(input, uniforms.uvTransform, uniforms.displacementParameters, uniforms.model,
-		#if SKINNED
-		boneMatrices,
-		#endif
-		heightMap, heightSampler, maskMap, maskSampler, position, localNormal, uv, color, instanceData);
-		#ifdef SAMPLED_MODIFIER
-		float4 modifierData;
-		ModifySampledVertex(position, uniforms.modifierTime.x, uniforms.model, heightMap, heightSampler, modifierData);
-		#else
-		ModifyVertex(position, localNormal, color, instanceData, uniforms.modifierTime.x, uniforms.model);
-		#endif
-		output.position = mul(uniforms.mvp, float4(position, 1.0));
-		output.uv = uv;
-		#if ALIGNED_BLEND
-		output.worldNormal = MaterialWorldNormal(localNormal, uniforms.model);
-		#endif
-		return output;
-	}
-	)";
-
-	inline constexpr const char* shadowFragmentShaderSource = R"(
-	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float3 worldNormal : TEXCOORD1; };
-	#if ALPHA_MASKED
-	MaterialTexture image : register(t0, space2);
-	SamplerState imageSampler : register(s0, space2);
-	void main0(FragmentInput input) {
-		if (SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a < 0.5) discard;
-	}
-	#else
-	void main0() {}
-	#endif
 	)";
 
 	inline constexpr const char* layerDepthFragmentShaderSource = R"(
@@ -730,7 +516,6 @@ namespace Sapphire::Graphics::Shaders {
 		float4 color : TEXCOORD1;
 		float3 worldPosition : TEXCOORD2;
 		float3 worldNormal : TEXCOORD3;
-		float3 shadowPosition : TEXCOORD4;
 		nointerpolation uint layerInstance : TEXCOORD9;
 	};
 	cbuffer opacityBuffer : register(b0, space3) { float4 opacity; };
@@ -853,8 +638,7 @@ namespace Sapphire::Graphics::Shaders {
 		float grazingSquared = grazing * grazing;
 		float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
-		float3 daylight = frame.directionalColor.rgb * frame.directionalDirection.w * saturate(-frame.directionalDirection.z);
-		float3 scatter = waterColor * (ambient + daylight) * (0.35 + 0.45 * shallows);
+		float3 scatter = waterColor * ambient * (0.35 + 0.45 * shallows);
 		float horizon = 1.0 - saturate(reflect(-view, normal).z);
 		radiance = lerp(scatter, ambient * (0.4 + 0.6 * horizon), fresnel) * (1.0 - foam);
 	}

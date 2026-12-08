@@ -46,15 +46,11 @@ namespace Sapphire::Graphics {
 	namespace {
 		using namespace Math;
 		using namespace Shaders;
-		constexpr int shadowMapCount = 3;
-		constexpr int maxPointLights = 16;
-		constexpr float shadowSlopeFactor = 3.0f;
 		constexpr Uint32 fogSliceCount = 64;
 		constexpr Uint32 fogMaxGridWidth = 240;
 		constexpr Uint32 fogMaxGridHeight = 135;
 		constexpr Uint32 maxFogDensityInputs = 4;
 		constexpr std::uint64_t maxFogDensityGridSamples = 1'048'576;
-		Uint32 shadowMapResolution = 2048;
 		using CellKey = std::tuple<int, int, int>;
 
 
@@ -73,7 +69,6 @@ namespace Sapphire::Graphics {
 		struct GpuMesh;
 		struct GpuSkeleton;
 
-		struct StaticShadowMap;
 
 		struct DrawState {
 			Mesh* mesh;
@@ -87,11 +82,6 @@ namespace Sapphire::Graphics {
 			mutable GpuMesh* gpu = nullptr;
 			mutable GpuSkeleton* gpuSkeleton = nullptr;
 			mutable std::uint64_t gpuGeneration = 0;
-			mutable Uint32 lightMask = 0;
-			mutable StaticShadowMap* shadowDetail = nullptr;
-			mutable Vector3 shadowDirection{};
-			mutable Bounds lightBounds{};
-			mutable bool lightBoundsReady = false;
 			mutable float viewDepth = 0.0f;
 			mutable float depthBucket = 0.0f;
 			mutable std::uint64_t visibleGeneration = 0;
@@ -125,11 +115,7 @@ namespace Sapphire::Graphics {
 		};
 
 		struct FragmentUniforms {
-			float shadowParameters[shadowMapCount][4];
-			float shadowScale[shadowMapCount][4];
-			float shadowOffset[shadowMapCount][4];
-			float lightingParameters[3];
-			Uint32 pointLightMask;
+			float lightingParameters[4];
 			float baseColor[4];
 			float surfaceParameters[4];
 			float customData[4][4];
@@ -149,12 +135,6 @@ namespace Sapphire::Graphics {
 			float cameraUp[4];
 			float cameraForward[4];
 			float ambientLight[4];
-			float directionalDirection[4];
-			float directionalColor[4];
-			float pointLightPositionRange[maxPointLights][4];
-			float pointLightColorIntensity[maxPointLights][4];
-			float pointLightShadowInfo[maxPointLights][4];
-			float pointLightShadowBias[maxPointLights][4];
 		};
 
 		struct FogDensityInputUniforms {
@@ -168,15 +148,10 @@ namespace Sapphire::Graphics {
 			FrameUniforms frame;
 			Uint32 densityInputCount[4];
 			FogDensityInputUniforms densityInputs[maxFogDensityInputs + 1];
-			Uint32 sliceMasks[64][4];
 			float sliceDistances[64][4];
 		};
 
-		static_assert(offsetof(FragmentUniforms, pointLightMask) == 156);
-		static_assert(offsetof(FragmentUniforms, baseColor) == 160);
-		static_assert(sizeof(FragmentUniforms) == 256);
-		static_assert(offsetof(FogComputeUniforms, sliceMasks) == sizeof(FrameUniforms) + 16 + sizeof(FogDensityInputUniforms) * (maxFogDensityInputs + 1));
-		static_assert(offsetof(FogComputeUniforms, sliceDistances) == offsetof(FogComputeUniforms, sliceMasks) + 64 * 4 * sizeof(Uint32));
+		static_assert(offsetof(FogComputeUniforms, sliceDistances) == sizeof(FrameUniforms) + 16 + sizeof(FogDensityInputUniforms) * (maxFogDensityInputs + 1));
 		static_assert(sizeof(FogComputeUniforms) == offsetof(FogComputeUniforms, sliceDistances) + 64 * 4 * sizeof(float));
 
 		struct CachedFogDensityTexture {
@@ -188,64 +163,6 @@ namespace Sapphire::Graphics {
 			Uint32 height = 0;
 			Uint32 depth = 0;
 			Bounds bounds;
-		};
-
-		struct LightData {
-			Vector3 direction;
-			Vector3 color;
-			float intensity;
-			bool castShadows;
-			float shadowBias;
-			bool renderStatic;
-			const Light* source = nullptr;
-		};
-
-		struct PointLightData {
-			Vector3 position;
-			Vector3 color;
-			float intensity;
-			float range;
-			float shadowBias;
-			bool castShadows;
-			bool renderStatic;
-			int staticShadowIndex = -1;
-			int dynamicShadowIndex = -1;
-			Uint32 staticShadowFaces = 0;
-			Uint32 dynamicShadowFaces = 0;
-			const Light* source = nullptr;
-		};
-
-		struct PointShadowState {
-			const Light* source = nullptr;
-			Vector3 position;
-			float range = 0.0f;
-			bool renderStatic = false;
-			bool staticReady = false;
-			bool staticValid = false;
-			bool dynamicValid = false;
-			bool relevant = false;
-			Uint32 staticFaces = 0;
-			int staticSlot = -1;
-			int dynamicSlot = -1;
-			std::vector<const RenderItem*> staticCasters;
-			std::vector<const RenderItem*> dynamicCasters;
-		};
-
-		struct PreparedShadowTerms { float scale[4]{}, offset[4]{}, parameters[4]{}; };
-		struct ShadowMapData {
-			PreparedShadowTerms terms;
-			float preparedBasis[3][4]{};
-			bool termsReady = false;
-			Matrix4 mvp;
-			float depthRange = 1.0f;
-			bool valid = false;
-		};
-
-		struct StaticShadowMap {
-			std::uint64_t generation = 0;
-			SDL_GPUTexture* texture = nullptr;
-			ShadowMapData data;
-			bool ready = false;
 		};
 
 		using MaterialTextures = std::array<std::string, 7>;
@@ -272,10 +189,8 @@ namespace Sapphire::Graphics {
 			bool preparedMasked = false, preparedTransparent = false, preparedLayer = false;
 			int sortKey = 0;
 			SDL_GPUShader* mainVertex = nullptr;
-			SDL_GPUShader* shadowVertex = nullptr;
 			SDL_GPUShader* mainFragment = nullptr;
-			SDL_GPUShader* shadowFragment = nullptr;
-			std::array<SDL_GPUGraphicsPipeline*, 2> mainPipelines{}, shadowPipelines{}, layerPipelines{};
+			std::array<SDL_GPUGraphicsPipeline*, 2> mainPipelines{}, layerPipelines{};
 		};
 
 		struct GpuMesh {
@@ -371,8 +286,8 @@ namespace Sapphire::Graphics {
 		SDL_GPUBuffer* colliderDebugBuffer = nullptr;
 		Uint32 colliderDebugCapacity = 0;
 		BufferTransferSlot colliderDebugTransfer;
-		enum class MeshPass { Opaque, Transparent, Shadow, Layer };
-		enum class StageKind { MainVertex, ShadowVertex, MainFragment, ShadowFragment, LayerFragment };
+		enum class MeshPass { Opaque, Transparent, Layer };
+		enum class StageKind { MainVertex, MainFragment, LayerFragment };
 		using StageKey = std::tuple<StageKind, int, bool, bool, bool, std::string, std::string, std::string, std::string>;
 		struct StageLess {
 			using is_transparent = void;
@@ -404,23 +319,10 @@ namespace Sapphire::Graphics {
 		SDL_GPUTexture* layerDepthTexture = nullptr;
 		SDL_GPUTexture* layerVisibilityTexture = nullptr;
 		constexpr SDL_GPUTextureFormat layerVisibilityFormat = SDL_GPU_TEXTUREFORMAT_R32G32_UINT;
-		SDL_GPUTexture* emptyShadowTexture = nullptr;
-		SDL_GPUTexture* dynamicShadowTexture = nullptr;
-		SDL_GPUTexture* fallbackShadowTexture = nullptr;
-		SDL_GPUTexture* pointShadowTexture = nullptr;
-		Uint32 pointShadowResolution = 0;
-		std::vector<const Light*> pointShadowSlots;
-		std::vector<PointShadowState> pointShadowStates;
-		ShadowMapData fallbackShadowMap;
-		bool fallbackShadowReady = false;
 		int batchCellSize = -1;
-		const Light* shadowLight = nullptr;
-		std::map<CellKey, StaticShadowMap> staticShadowMaps;
-		Vector3 staticShadowDirection{};
 		SDL_GPUTexture* whiteTexture = nullptr;
 		SDL_GPUSampler* sampler = nullptr;
 		int samplerAnisotropy = 0;
-		SDL_GPUSampler* shadowSampler = nullptr;
 		Uint32 depthWidth = 0;
 		Uint32 depthHeight = 0;
 		float fpsElapsed = 0.0f;
@@ -429,8 +331,6 @@ namespace Sapphire::Graphics {
 		std::uint64_t renderTimeNanoseconds = 0;
 		std::uint64_t drawCallCount = 0;
 		std::uint64_t sceneTriangleCount = 0;
-		std::uint64_t shadowDrawCount = 0;
-		std::uint64_t shadowTriangleCount = 0;
 		std::uint64_t meshRebuildCount = 0;
 		std::uint64_t renderGeneration = 0;
 		std::uint64_t uploadedBytes = 0;
@@ -466,12 +366,7 @@ namespace Sapphire::Graphics {
 		std::deque<PendingGpuSubmission> pendingGpuSubmissions;
 		std::vector<std::unique_ptr<StaticBatch>> staticBatches;
 		std::vector<const RenderItem*> renderItems;
-		std::vector<const RenderItem*> staticItems;
-		std::vector<const RenderItem*> dynamicItems;
 		std::vector<const RenderItem*> visibleItems;
-		std::vector<const RenderItem*> shadowCasters;
-		std::vector<const RenderItem*> faceCasters;
-		std::vector<PointLightData> pointLights;
 		struct MeshSource {
 			Mesh* mesh = nullptr;
 			PhysicsBody* body = nullptr;
@@ -479,11 +374,10 @@ namespace Sapphire::Graphics {
 			Transform observedTransform;
 			std::vector<std::shared_ptr<const Material>> observedMaterials;
 			std::vector<MeshSection> observedSections;
-			bool observedStatic = false, observedInstanced = false, observedCull = false, observedCast = false, observedAnimated = false;
+			bool observedStatic = false, observedInstanced = false, observedCull = false, observedAnimated = false;
 			Vector3 observedPadding;
 			Skeleton* observedSkeleton = nullptr;
 			bool batched = false;
-			bool staticCaster = false;
 			bool seen = false;
 			const MeshInstance* instanceData = nullptr;
 			std::size_t instanceCount = 0;
@@ -496,21 +390,14 @@ namespace Sapphire::Graphics {
 			DrawState state;
 			std::vector<RenderItem> draws;
 			bool drawReady = false;
-			Bounds shadowBounds{};
 		};
 		std::unordered_map<const Object*, MeshSource> meshSources;
 		struct MeshEntry {
 			const Object* object;
 			MeshSource* source;
 		};
-		struct LightEntry {
-			const Object* object;
-			Light* light;
-		};
 		std::vector<MeshEntry> meshEntries;
-		std::vector<LightEntry> lightEntries;
 		std::set<CellKey> dirtyCells;
-		std::vector<Bounds> shadowChanges;
 
 		std::unordered_map<SDL_GPUTexture*, CachedTexture*> textureEntries;
 		SDL_GPUCommandBuffer* uploadCommandBuffer = nullptr;
@@ -711,10 +598,7 @@ namespace Sapphire::Graphics {
 			for (std::size_t index = 0; index < a.size(); ++index) if (std::tie(a[index].firstIndex, a[index].indexCount, a[index].materialIndex) != std::tie(b[index].firstIndex, b[index].indexCount, b[index].materialIndex)) return false;
 			return true;
 		}
-		bool SameShadowMaterial(const Material& a, const Material& b) {
-			if ((a.HasShaderModifiers() || b.HasShaderModifiers()) && a.Key() != b.Key()) return false;
-			return std::tie(a.baseTexturePath, a.displacementTexturePath, a.displacementMaskTexturePath, a.displacementScale, a.uvScale[0], a.uvScale[1], a.uvOffset[0], a.uvOffset[1], a.transparent, a.opacity) == std::tie(b.baseTexturePath, b.displacementTexturePath, b.displacementMaskTexturePath, b.displacementScale, b.uvScale[0], b.uvScale[1], b.uvOffset[0], b.uvOffset[1], b.transparent, b.opacity);
-		}
+
 		Bounds ExpandBounds(const Mesh& mesh, Bounds bounds) {
 			bounds.minimum = Subtract(bounds.minimum, mesh.vertexBoundsPadding);
 			bounds.maximum = Add(bounds.maximum, mesh.vertexBoundsPadding);
@@ -774,27 +658,6 @@ namespace Sapphire::Graphics {
 			const Vector3 right = Normalize(Cross(upDirection, forward));
 			const Vector3 up = Cross(forward, right);
 			return ViewAxes(position, right, up, forward);
-		}
-
-		LightData CollectLights() {
-			LightData directional{};
-			pointLights.clear();
-			for (const auto& entry : lightEntries) {
-				const Object* object = entry.object;
-				Light* light = entry.light;
-				if (!light || !light->enabled || light->intensity <= 0.0f) continue;
-				if (light->type == Light::Type::Directional && !directional.source) {
-					Vector3 axes[3];
-					GetAxes(object->transform, axes);
-					directional = {Scale(axes[2], -1.0f), light->color, light->intensity, light->castShadows, light->shadowBias, object->renderStatic, light};
-				}
-				else if (light->type == Light::Type::Point && light->range > 0.0f && pointLights.size() < maxPointLights) {
-					PointLightData data{object->transform.position, light->color, light->intensity, light->range, light->shadowBias, light->castShadows, object->renderStatic};
-					data.source = light;
-					pointLights.push_back(data);
-				}
-			}
-			return directional;
 		}
 
 		namespace Culling {
@@ -889,185 +752,6 @@ namespace Sapphire::Graphics {
 				}
 				return true;
 			}
-		}
-
-		void PointShadowCasters(const std::vector<const RenderItem*>& items, const Vector3& position, float range, std::vector<const RenderItem*>& casters) {
-			casters.clear();
-			for (const auto* item : items) if (item->state->mesh->castShadows && IntersectsSphere(item->state->bounds, position, range)) casters.push_back(item);
-		}
-
-		const Vector3 pointDirections[6] = {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}};
-		const Vector3 pointRights[6] = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}};
-		const Vector3 pointUps[6] = {{0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
-
-		ShadowMapData BuildPointShadowMap(const Vector3& position, float range, int face, const Matrix4& projection, float depthRange) {
-			ShadowMapData map{};
-			map.mvp = Multiply(projection, ViewAxes(position, pointRights[face], pointUps[face], pointDirections[face]));
-			map.depthRange = depthRange;
-			map.valid = true;
-			return map;
-		}
-
-		Matrix4 DirectionalShadowMatrix(const Vector3& right, const Vector3& up, const Vector3& direction, const Vector3& center, float radius, float minimumDepth, float maximumDepth) {
-			Matrix4 matrix{};
-			const float depthRange = std::max(maximumDepth - minimumDepth, 0.01f);
-			matrix.values[0] = right.x / radius;
-			matrix.values[4] = right.y / radius;
-			matrix.values[8] = right.z / radius;
-			matrix.values[12] = -Dot(right, center) / radius;
-			matrix.values[1] = up.x / radius;
-			matrix.values[5] = up.y / radius;
-			matrix.values[9] = up.z / radius;
-			matrix.values[13] = -Dot(up, center) / radius;
-			matrix.values[2] = direction.x / depthRange;
-			matrix.values[6] = direction.y / depthRange;
-			matrix.values[10] = direction.z / depthRange;
-			matrix.values[14] = -minimumDepth / depthRange;
-			matrix.values[15] = 1.0f;
-			return matrix;
-		}
-
-		std::array<Vector3, 8> FrustumCorners(const Culling::Frustum& frustum, float nearDepth, float farDepth) {
-			std::array<Vector3, 8> corners{};
-			int index = 0;
-			for (float depth : {nearDepth, farDepth}) {
-				const float halfHeight = depth * frustum.tanHalfFov;
-				const float halfWidth = halfHeight * frustum.aspectRatio;
-				for (int vertical : {-1, 1}) {
-					for (int horizontal : {-1, 1}) {
-						corners[index++] = Add(Add(frustum.position, Scale(frustum.forward, depth)), Add(Scale(frustum.right, halfWidth * horizontal), Scale(frustum.up, halfHeight * vertical)));
-					}
-				}
-			}
-			return corners;
-		}
-
-		struct ShadowBasis {
-			Vector3 source;
-			Vector3 direction;
-			Vector3 right;
-			Vector3 up;
-			bool ready = false;
-		};
-
-		const ShadowBasis& GetShadowBasis(const Vector3& direction) {
-			static ShadowBasis basis;
-			if (!basis.ready || basis.source.x != direction.x || basis.source.y != direction.y || basis.source.z != direction.z) {
-				basis.source = direction;
-				basis.direction = Normalize(direction);
-				const Vector3 referenceUp = std::abs(basis.direction.z) > 0.99f ? Vector3{1.0f, 0.0f, 0.0f} : Vector3{0.0f, 0.0f, 1.0f};
-				basis.right = Normalize(Cross(referenceUp, basis.direction));
-				basis.up = Normalize(Cross(basis.direction, basis.right));
-				basis.ready = true;
-			}
-			return basis;
-		}
-
-		const Bounds& LightBounds(const RenderItem& item, const Vector3& direction, const Vector3& right, const Vector3& up) {
-			if (!item.state->lightBoundsReady || item.state->shadowDirection.x != direction.x || item.state->shadowDirection.y != direction.y || item.state->shadowDirection.z != direction.z) {
-				const auto x = ProjectBounds(item.state->bounds, right);
-				const auto y = ProjectBounds(item.state->bounds, up);
-				const auto z = ProjectBounds(item.state->bounds, direction);
-				item.state->lightBounds = {{x.first, y.first, z.first}, {x.second, y.second, z.second}};
-				item.state->shadowDirection = direction;
-				item.state->lightBoundsReady = true;
-			}
-			return item.state->lightBounds;
-		}
-
-		Bounds EmptyShadowBounds() {
-			const float high = std::numeric_limits<float>::max();
-			const float low = std::numeric_limits<float>::lowest();
-			return {{high, high, high}, {low, low, low}};
-		}
-
-		void IncludeShadowBounds(Bounds& bounds, const Bounds& other) {
-			bounds.minimum.x = std::min(bounds.minimum.x, other.minimum.x);
-			bounds.minimum.y = std::min(bounds.minimum.y, other.minimum.y);
-			bounds.minimum.z = std::min(bounds.minimum.z, other.minimum.z);
-			bounds.maximum.x = std::max(bounds.maximum.x, other.maximum.x);
-			bounds.maximum.y = std::max(bounds.maximum.y, other.maximum.y);
-			bounds.maximum.z = std::max(bounds.maximum.z, other.maximum.z);
-		}
-
-		bool ShadowCasterOverlaps(const Bounds& caster, const Bounds& receiver) {
-			return caster.maximum.x >= receiver.minimum.x && caster.minimum.x <= receiver.maximum.x &&
-			caster.maximum.y >= receiver.minimum.y && caster.minimum.y <= receiver.maximum.y && caster.minimum.z <= receiver.maximum.z;
-		}
-
-		ShadowMapData FinishDirectionalShadow(const ShadowBasis& basis, const Bounds& bounds, float radius) {
-			const float texel = radius * 2.0f / shadowMapResolution;
-			const float centerX = std::round((bounds.minimum.x + bounds.maximum.x) * 0.5f / texel) * texel;
-			const float centerY = std::round((bounds.minimum.y + bounds.maximum.y) * 0.5f / texel) * texel;
-			const Vector3 center = Add(Scale(basis.right, centerX), Scale(basis.up, centerY));
-			ShadowMapData map{};
-			map.depthRange = std::max(bounds.maximum.z - bounds.minimum.z + 2.0f, 0.01f);
-			map.mvp = DirectionalShadowMatrix(basis.right, basis.up, basis.direction, center, radius, bounds.minimum.z - 1.0f, bounds.maximum.z + 1.0f);
-			map.valid = true;
-			return map;
-		}
-
-		ShadowMapData BuildStaticShadowMap(const Vector3& lightDirection, int cellX, int cellY, int cellZ, int cellSize, const std::vector<const RenderItem*>& items, std::vector<const RenderItem*>& casters) {
-			casters.clear();
-			if (items.empty()) return {};
-			const auto& basis = GetShadowBasis(lightDirection);
-			Bounds receiver = EmptyShadowBounds();
-			if (cellSize > 0) {
-				const Bounds cell{{cellX * static_cast<float>(cellSize), cellY * static_cast<float>(cellSize), cellZ * static_cast<float>(cellSize)},
-					{(cellX + 1) * static_cast<float>(cellSize), (cellY + 1) * static_cast<float>(cellSize), (cellZ + 1) * static_cast<float>(cellSize)}};
-				const auto x = ProjectBounds(cell, basis.right);
-				const auto y = ProjectBounds(cell, basis.up);
-				const auto z = ProjectBounds(cell, basis.direction);
-				receiver = {{x.first, y.first, z.first}, {x.second, y.second, z.second}};
-			}
-			else {
-				for (const auto* item : items) IncludeShadowBounds(receiver, LightBounds(*item, basis.direction, basis.right, basis.up));
-			}
-			const float extent = std::max(receiver.maximum.x - receiver.minimum.x, receiver.maximum.y - receiver.minimum.y);
-			const float radius = extent * 0.5f + std::max(1.0f, extent * 4.0f / shadowMapResolution);
-			const float texel = radius * 2.0f / shadowMapResolution;
-			const float centerX = std::round((receiver.minimum.x + receiver.maximum.x) * 0.5f / texel) * texel;
-			const float centerY = std::round((receiver.minimum.y + receiver.maximum.y) * 0.5f / texel) * texel;
-			Bounds coverage{{centerX - radius, centerY - radius, receiver.minimum.z}, {centerX + radius, centerY + radius, receiver.maximum.z}};
-			for (const auto* item : items) {
-				if (!item->state->mesh->castShadows) continue;
-				const Bounds& projected = LightBounds(*item, basis.direction, basis.right, basis.up);
-				if (!ShadowCasterOverlaps(projected, coverage)) continue;
-				receiver.minimum.z = std::min(receiver.minimum.z, projected.minimum.z);
-				casters.push_back(item);
-			}
-			if (casters.empty()) return {};
-			return FinishDirectionalShadow(basis, receiver, radius);
-		}
-
-		ShadowMapData BuildDynamicShadowMap(const Camera& camera, const Culling::Frustum& frustum, float shadowFar, const LightData& light, const std::vector<const RenderItem*>& items, std::vector<const RenderItem*>& casters) {
-			casters.clear();
-			const float near = std::max(camera.near, 0.01f);
-			const auto corners = FrustumCorners(frustum, near, std::max(near + 0.1f, std::min(camera.far, shadowFar)));
-			const auto& basis = GetShadowBasis(light.direction);
-			Bounds receiver = EmptyShadowBounds();
-			for (const auto& point : corners) {
-				const Vector3 projected{Dot(basis.right, point), Dot(basis.up, point), Dot(basis.direction, point)};
-				IncludeShadowBounds(receiver, {projected, projected});
-			}
-			Bounds cropped = EmptyShadowBounds();
-			cropped.maximum.z = receiver.maximum.z;
-			for (const auto* item : items) {
-				if (!item->state->mesh->castShadows) continue;
-				const Bounds& projected = LightBounds(*item, basis.direction, basis.right, basis.up);
-				if (!ShadowCasterOverlaps(projected, receiver)) continue;
-				Bounds overlap = projected;
-				overlap.minimum.x = std::max(overlap.minimum.x, receiver.minimum.x);
-				overlap.maximum.x = std::min(overlap.maximum.x, receiver.maximum.x);
-				overlap.minimum.y = std::max(overlap.minimum.y, receiver.minimum.y);
-				overlap.maximum.y = std::min(overlap.maximum.y, receiver.maximum.y);
-				overlap.maximum.z = receiver.maximum.z;
-				IncludeShadowBounds(cropped, overlap);
-				casters.push_back(item);
-			}
-			if (casters.empty()) return {};
-			const float radius = std::ceil((std::max(cropped.maximum.x - cropped.minimum.x, cropped.maximum.y - cropped.minimum.y) * 0.5f + 0.25f) * 16.0f) / 16.0f;
-			return FinishDirectionalShadow(basis, cropped, radius);
 		}
 
 		GpuMaterial* AcquireMaterial(const Material& material) {
@@ -1244,7 +928,7 @@ namespace Sapphire::Graphics {
 			}
 			staticBatches.resize(destination);
 
-			using GroupKey = std::tuple<Material, bool, bool, bool>;
+			using GroupKey = std::tuple<Material, bool, bool>;
 			using BatchKey = std::tuple<int, int, int, std::size_t>;
 			std::map<GroupKey, std::size_t> groups;
 			std::vector<GroupKey> groupData;
@@ -1276,7 +960,7 @@ namespace Sapphire::Graphics {
 						const CellKey cell = scene.cellSize > 0 ? source.triangleCells[index / 3] : CellKey{};
 						if (!rebuildAll && !dirtyCells.count(cell)) continue;
 						if (sectionGroup == std::numeric_limits<std::size_t>::max()) {
-							const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->castShadows, mesh->vertexAnimated};
+							const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->vertexAnimated};
 							const auto [entry, inserted] = groups.try_emplace(group, groupData.size());
 							if (inserted) groupData.push_back(group);
 							sectionGroup = entry->second;
@@ -1316,8 +1000,7 @@ namespace Sapphire::Graphics {
 				const auto& group = groupData[std::get<3>(key)];
 				batch->mesh.material = std::get<0>(group);
 				batch->mesh.cullBackfaces = std::get<1>(group);
-				batch->mesh.castShadows = std::get<2>(group);
-				batch->mesh.vertexAnimated = std::get<3>(group);
+				batch->mesh.vertexAnimated = std::get<2>(group);
 				batch->cell = {std::get<0>(key), std::get<1>(key), std::get<2>(key)};
 				batch->owner = output.owner;
 				batch->contributors = std::move(output.contributors);
@@ -1428,70 +1111,6 @@ namespace Sapphire::Graphics {
 			}
 		}
 
-		SDL_GPUTexture* CreateShadowTexture(Uint32 resolution, Uint32 layers = 1) {
-			SDL_GPUTextureCreateInfo textureInfo{};
-			textureInfo.type = layers == 1 ? SDL_GPU_TEXTURETYPE_2D : SDL_GPU_TEXTURETYPE_2D_ARRAY;
-			textureInfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-			textureInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-			textureInfo.width = resolution;
-			textureInfo.height = resolution;
-			textureInfo.layer_count_or_depth = layers;
-			textureInfo.num_levels = 1;
-			textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-			return CreateTextureResource(gpuDevice, textureInfo);
-		}
-
-		void EnsurePointShadowTexture(bool layoutChanged) {
-			const Uint32 resolution = pointShadowSlots.empty() ? 1 : shadowMapResolution;
-			if (!layoutChanged && resolution == pointShadowResolution && pointShadowTexture) return;
-			SDL_GPUTexture* nextTexture = CreateShadowTexture(resolution, static_cast<Uint32>(std::max<std::size_t>(pointShadowSlots.size(), 1) * 6));
-			if (pointShadowTexture) ReleaseTexture(gpuDevice, pointShadowTexture);
-			pointShadowTexture = nextTexture;
-			pointShadowResolution = resolution;
-			for (auto& state : pointShadowStates) state.staticReady = false;
-		}
-
-		void EnsureShadowResolution(int requestedResolution) {
-			const Uint32 resolution = static_cast<Uint32>(std::max(requestedResolution, 1));
-			if (resolution == shadowMapResolution) return;
-			if (dynamicShadowTexture) ReleaseTexture(gpuDevice, dynamicShadowTexture);
-			if (fallbackShadowTexture) ReleaseTexture(gpuDevice, fallbackShadowTexture);
-			if (pointShadowTexture) ReleaseTexture(gpuDevice, pointShadowTexture);
-			pointShadowTexture = nullptr;
-			pointShadowResolution = 0;
-			pointShadowSlots.clear();
-			pointShadowStates.clear();
-			for (auto& [key, map] : staticShadowMaps) if (map.texture) ReleaseTexture(gpuDevice, map.texture);
-			staticShadowMaps.clear();
-			shadowMapResolution = resolution;
-			dynamicShadowTexture = nullptr;
-			fallbackShadowTexture = nullptr;
-			fallbackShadowMap = {};
-			fallbackShadowReady = false;
-		}
-
-		void EnsureDirectionalShadowTextures(bool enabled, bool staticEnabled) {
-			if (enabled) {
-				if (!dynamicShadowTexture) dynamicShadowTexture = CreateShadowTexture(shadowMapResolution);
-			}
-			else if (dynamicShadowTexture) {
-				ReleaseTexture(gpuDevice, dynamicShadowTexture);
-				dynamicShadowTexture = nullptr;
-			}
-			if (staticEnabled) {
-				if (!fallbackShadowTexture) fallbackShadowTexture = CreateShadowTexture(shadowMapResolution);
-			}
-			else {
-				if (fallbackShadowTexture) ReleaseTexture(gpuDevice, fallbackShadowTexture);
-				fallbackShadowTexture = nullptr;
-				for (auto& [key, map] : staticShadowMaps) if (map.texture) ReleaseTexture(gpuDevice, map.texture);
-				staticShadowMaps.clear();
-				fallbackShadowMap = {};
-				fallbackShadowReady = false;
-				shadowLight = nullptr;
-			}
-		}
-
 		bool MatchesMaterial(const GpuMaterial* gpu, const Material& material) {
 			if (!gpu || !gpu->source) return false;
 			const auto& paths = materialTexturePaths;
@@ -1507,9 +1126,7 @@ namespace Sapphire::Graphics {
 			const bool vertexChanged = modeChanged || previous.vertexModifierSource != material.vertexModifierSource;
 			const bool interfaceChanged = previous.fragmentNormalSource.empty() != material.fragmentNormalSource.empty() || gpu.preparedLayer != material.UsesSingleLayer();
 			if (vertexChanged || interfaceChanged) { gpu.mainVertex = nullptr; gpu.mainPipelines = {}; gpu.layerPipelines = {}; }
-			if (vertexChanged) { gpu.shadowVertex = nullptr; gpu.shadowPipelines = {}; }
 			if (modeChanged || previous.fragmentNormalSource != material.fragmentNormalSource || previous.depthSurfaceSource != material.depthSurfaceSource || gpu.preparedLayer != material.UsesSingleLayer() || gpu.preparedMasked != gpu.material->masked || gpu.preparedTransparent != material.transparent) { gpu.mainFragment = nullptr; gpu.mainPipelines = {}; }
-			if (gpu.preparedMasked != gpu.material->masked) { gpu.shadowFragment = nullptr; gpu.shadowPipelines = {}; }
 			gpu.mode = mode; gpu.preparedMasked = gpu.material->masked; gpu.preparedTransparent = material.transparent; gpu.preparedLayer = material.UsesSingleLayer();
 			gpu.cachedMaterial = snapshot ? snapshot : std::make_shared<Material>(material);
 			gpu.uniformsReady = true;
@@ -1663,25 +1280,22 @@ namespace Sapphire::Graphics {
 			const bool instancesChanged = meshChanged || source.observedInstanced != mesh->instanced || source.instanceData != mesh->instances.data() || source.instanceCount != mesh->instances.size() || source.instanceRevision != mesh->instanceRevision || source.instanceGeometryRevision != mesh->revision;
 			const bool sectionsChanged = inserted || !SameSections(source.observedSections, mesh->sections);
 			const bool paddingChanged = inserted || !SameVector(source.observedPadding, mesh->vertexBoundsPadding);
-			const bool flagsChanged = inserted || source.observedStatic != object.renderStatic || source.observedInstanced != mesh->instanced || source.observedCull != mesh->cullBackfaces || source.observedCast != mesh->castShadows || source.observedAnimated != mesh->vertexAnimated;
+			const bool flagsChanged = inserted || source.observedStatic != object.renderStatic || source.observedInstanced != mesh->instanced || source.observedCull != mesh->cullBackfaces || source.observedAnimated != mesh->vertexAnimated;
 			bool materialsChanged = inserted || source.observedMaterials.size() != mesh->MaterialCount();
-			bool shadowMaterialChanged = materialsChanged, displacementChanged = materialsChanged;
+			bool displacementChanged = materialsChanged;
 			if (!materialsChanged) for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) {
 				const auto& before = *source.observedMaterials[index]; const auto& after = mesh->GetMaterial(index);
 				if (before.Key() == after.Key()) continue;
 				materialsChanged = true;
-				shadowMaterialChanged = shadowMaterialChanged || !SameShadowMaterial(before, after);
 				displacementChanged = displacementChanged || before.displacementTexturePath != after.displacementTexturePath || before.displacementScale != after.displacementScale;
 			}
 			const bool pairingChanged = geometryChanged || source.observedSkeleton != skeleton;
 			const bool spatialChanged = geometryChanged || transformChanged;
-			const bool shadowChanged = spatialChanged || instancesChanged || sectionsChanged || flagsChanged || paddingChanged || shadowMaterialChanged;
 			const bool batched = object.renderStatic && !mesh->instanced && IsBatchable(*mesh);
 			const bool batchChanged = source.batched != batched || (batched && (geometryChanged || transformChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged || rebuildAll));
 			bool reusedBatchMaterial = false;
-			if (source.batched && batched && materialsChanged && !rebuildAll && !shadowChanged && !spatialChanged && !sectionsChanged && !flagsChanged && !paddingChanged) reusedBatchMaterial = UpdateBatchMaterial(object, *mesh, source);
+			if (source.batched && batched && materialsChanged && !rebuildAll && !spatialChanged && !sectionsChanged && !flagsChanged && !paddingChanged) reusedBatchMaterial = UpdateBatchMaterial(object, *mesh, source);
 			if (batchChanged && !reusedBatchMaterial) dirtyCells.insert(source.cells.begin(), source.cells.end());
-			if (shadowChanged && source.staticCaster) shadowChanges.push_back(source.shadowBounds);
 			if (geometryChanged) mesh->Validate();
 			else if (sectionsChanged || materialsChanged) mesh->ValidateSections();
 			if (source.mesh && (meshChanged || source.batched != batched)) ReleaseMesh(source.mesh);
@@ -1692,11 +1306,6 @@ namespace Sapphire::Graphics {
 			if (pairingChanged || spatialChanged || instancesChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged) source.drawReady = false;
 			source.mesh = mesh;
 			source.batched = batched;
-			source.staticCaster = object.renderStatic && mesh->castShadows && !mesh->vertexAnimated && !mesh->IsSkinned() && !mesh->data.vertices.empty() && !mesh->data.indices.empty();
-			if (source.staticCaster && (shadowChanged || inserted)) {
-				source.shadowBounds = TransformBounds(Culling::GetBounds(mesh), Model(object.transform));
-				shadowChanges.push_back(source.shadowBounds);
-			}
 			if (spatialChanged || rebuildAll || !batched) {
 				source.cells.clear(); source.triangleCells.clear(); source.positionReady.clear(); source.normalReady.clear();
 			}
@@ -1708,50 +1317,26 @@ namespace Sapphire::Graphics {
 				for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) if (!source.observedMaterials[index] || source.observedMaterials[index]->Key() != mesh->GetMaterial(index).Key()) source.observedMaterials[index] = std::make_shared<Material>(mesh->GetMaterial(index));
 			}
 			if (sectionsChanged) source.observedSections = mesh->sections;
-			source.observedStatic = object.renderStatic; source.observedInstanced = mesh->instanced; source.observedCull = mesh->cullBackfaces; source.observedCast = mesh->castShadows; source.observedAnimated = mesh->vertexAnimated;
+			source.observedStatic = object.renderStatic; source.observedInstanced = mesh->instanced; source.observedCull = mesh->cullBackfaces; source.observedAnimated = mesh->vertexAnimated;
 			source.observedPadding = mesh->vertexBoundsPadding; source.observedSkeleton = skeleton;
 			source.instanceData = mesh->instances.data(); source.instanceCount = mesh->instances.size(); source.instanceRevision = mesh->instanceRevision; source.instanceGeometryRevision = mesh->revision;
 			return &source;
 		}
 
-		void InvalidateShadows(bool rebuildAll) {
-			if (!rebuildAll && shadowChanges.empty()) return;
-			fallbackShadowReady = false;
-			for (auto& [key, map] : staticShadowMaps) {
-				if (rebuildAll || !map.data.valid) map.ready = false;
-				else {
-					for (const auto& bounds : shadowChanges) {
-						const Bounds projected = TransformBounds(bounds, map.data.mvp);
-						if (projected.maximum.x < -1.0f || projected.minimum.x > 1.0f || projected.maximum.y < -1.0f || projected.minimum.y > 1.0f) continue;
-						map.ready = false;
-						break;
-					}
-				}
-			}
-			for (auto& state : pointShadowStates) {
-				if (rebuildAll || std::any_of(shadowChanges.begin(), shadowChanges.end(), [&](const Bounds& bounds) { return IntersectsSphere(bounds, state.position, state.range); })) state.staticReady = false;
-			}
-		}
-
 		void UpdateSceneResources(Scene& scene) {
-			renderItems.clear(); staticItems.clear(); dynamicItems.clear(); visibleItems.clear(); shadowCasters.clear(); faceCasters.clear();
-			for (auto& state : pointShadowStates) { state.staticCasters.clear(); state.dynamicCasters.clear(); }
+			renderItems.clear(); visibleItems.clear();
 			scene.UpdateWorldPartition();
 			const bool rebuildAll = batchCellSize != scene.cellSize;
-			shadowChanges.clear();
 			dirtyCells.clear();
 			sceneTriangleCount = 0;
 			for (auto& [object, source] : meshSources) source.seen = false;
 			meshEntries.clear();
-			lightEntries.clear();
 			for (auto* object : scene.ResidentRenderObjects()) {
 				if (auto* source = UpdateMeshSource(*object, scene.cellSize, rebuildAll)) meshEntries.push_back({object, source});
 			}
-			for (auto* object : scene.ResidentObjects()) if (auto* light = object->GetComponent<Light>()) lightEntries.push_back({object, light});
 			for (auto entry = meshSources.begin(); entry != meshSources.end();) {
 				if (!entry->second.seen) {
 					dirtyCells.insert(entry->second.cells.begin(), entry->second.cells.end());
-					if (entry->second.staticCaster) shadowChanges.push_back(entry->second.shadowBounds);
 					ReleaseMesh(entry->second.mesh);
 					entry = meshSources.erase(entry);
 				}
@@ -1759,188 +1344,8 @@ namespace Sapphire::Graphics {
 			}
 			if (rebuildAll || !dirtyCells.empty()) BuildStaticBatches(scene, rebuildAll);
 			batchCellSize = scene.cellSize;
-			InvalidateShadows(rebuildAll);
 		}
 
-		void RenderShadowMap(SDL_GPUCommandBuffer* commandBuffer, SDL_GPUTexture* texture, const ShadowMapData& shadowMap, const std::vector<const RenderItem*>& items, float time, std::uint64_t generation, Uint8 layer = 0, bool cullBackfaces = true) {
-			if (!shadowMap.valid) return;
-			for (const auto* item : items) {
-				PrepareGpuDraw(*item->state, generation);
-				auto& material = item->state->gpu->materials.at(item->materialIndex);
-				ResolvePipeline(material, MeshPass::Shadow, cullBackfaces && item->state->mesh->cullBackfaces);
-			}
-			FlushUploads();
-			SDL_GPUDepthStencilTargetInfo depthInfo{};
-			depthInfo.texture = texture;
-			depthInfo.layer = layer;
-			depthInfo.clear_depth = 1.0f;
-			depthInfo.load_op = SDL_GPU_LOADOP_CLEAR;
-			depthInfo.store_op = SDL_GPU_STOREOP_STORE;
-			depthInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
-			depthInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
-			SDL_GPURenderPass* shadowPass = SDL_BeginGPURenderPass(commandBuffer, nullptr, 0, &depthInfo);
-			if (!shadowPass) throw std::runtime_error(std::string("Begin shadow render pass: ") + SDL_GetError());
-			RenderPassOwner shadowOwner{shadowPass};
-			SDL_GPUGraphicsPipeline* activePipeline = nullptr;
-			GpuMaterial* activeMaterial = nullptr;
-			BufferBindings buffers;
-			for (const RenderItem* itemPointer : items) {
-				const RenderItem& item = *itemPointer;
-				Mesh* mesh = item.state->mesh;
-				if (!mesh->castShadows || !item.state->gpu || !item.state->gpu->indexCount || (mesh->instanced && !item.state->gpu->uploadedInstanceCount)) continue;
-				GpuMesh& gpuMesh = *item.state->gpu;
-				const Material& material = mesh->GetMaterial(item.materialIndex);
-				GpuMeshMaterial& gpuMeshMaterial = gpuMesh.materials.at(item.materialIndex);
-				GpuMaterial* activeGpuMaterial = gpuMeshMaterial.material;
-				SDL_GPUGraphicsPipeline* meshPipeline = gpuMeshMaterial.shadowPipelines[cullBackfaces && mesh->cullBackfaces ? 1 : 0];
-				if (!meshPipeline) continue;
-				if (meshPipeline != activePipeline) {
-					SDL_BindGPUGraphicsPipeline(shadowPass, meshPipeline);
-					activePipeline = meshPipeline;
-				}
-				struct ShadowUniforms {
-					float mvp[16];
-					float model[16];
-					float displacementParameters[4];
-					float uvTransform[4];
-					float modifierTime[4];
-				} uniforms{};
-				const Matrix4 mvp = Multiply(shadowMap.mvp, item.state->model);
-				std::memcpy(uniforms.mvp, mvp.values, sizeof(uniforms.mvp));
-				std::memcpy(uniforms.model, item.state->model.values, sizeof(uniforms.model));
-				uniforms.displacementParameters[0] = gpuMeshMaterial.displacementScale;
-				std::memcpy(uniforms.uvTransform, gpuMeshMaterial.uv, sizeof(uniforms.uvTransform));
-				uniforms.modifierTime[0] = time;
-				SDL_PushGPUVertexUniformData(commandBuffer, 0, &uniforms, sizeof(uniforms));
-				buffers.Bind(shadowPass, *item.state);
-				SDL_GPUTextureSamplerBinding textureBinding{};
-				textureBinding.texture = activeGpuMaterial->textures[0];
-				textureBinding.sampler = sampler;
-				if (activeMaterial != activeGpuMaterial && activeGpuMaterial->masked) SDL_BindGPUFragmentSamplers(shadowPass, 0, &textureBinding, 1);
-				SDL_GPUTextureSamplerBinding vertexTextureBindings[2]{};
-				vertexTextureBindings[0].texture = activeGpuMaterial->textures[4];
-				vertexTextureBindings[0].sampler = sampler;
-				vertexTextureBindings[1].texture = activeGpuMaterial->textures[5];
-				vertexTextureBindings[1].sampler = sampler;
-				if (activeMaterial != activeGpuMaterial) SDL_BindGPUVertexSamplers(shadowPass, 0, vertexTextureBindings, 2);
-				activeMaterial = activeGpuMaterial;
-				SDL_DrawGPUIndexedPrimitives(shadowPass, item.indexCount, mesh->instanced ? gpuMesh.uploadedInstanceCount : 1, item.firstIndex, 0, 0);
-				++drawCallCount;
-				++shadowDrawCount;
-				shadowTriangleCount += item.indexCount / 3 * (mesh->instanced ? mesh->instances.size() : 1);
-			}
-		}
-
-		Uint32 RenderPointShadowMap(SDL_GPUCommandBuffer* commandBuffer, int slot, const PointLightData& light, const std::vector<const RenderItem*>& casters, float time, std::uint64_t generation) {
-			const float nearClip = std::min(0.1f, light.range * 0.01f);
-			const Matrix4 projection = Perspective(90.0f, 1.0f, nearClip, light.range);
-			const float depthRange = light.range - nearClip;
-			Uint32 faces = 0;
-			for (int face = 0; face < 6; ++face) {
-				faceCasters.clear();
-				Culling::Frustum frustum{light.position, Cross(pointUps[face], pointDirections[face]), pointUps[face], pointDirections[face], 1.0f, 1.0f, light.range};
-				Culling::PrepareFrustum(frustum);
-				for (const auto* item : casters) if (Culling::IsVisible(item->state->bounds, frustum)) faceCasters.push_back(item);
-				if (faceCasters.empty()) continue;
-				faces |= 1u << face;
-				RenderShadowMap(commandBuffer, pointShadowTexture, BuildPointShadowMap(light.position, light.range, face, projection, depthRange), faceCasters, time, generation, static_cast<Uint8>(slot * 6 + face), false);
-			}
-			return faces;
-		}
-
-		void RenderPointShadows(Scene& scene, SDL_GPUCommandBuffer* commandBuffer, float time, std::uint64_t generation) {
-			Uint32 unresolvedMask = 0;
-			for (std::size_t index = 0; index < pointLights.size(); ++index) if (scene.shadowsEnabled && pointLights[index].castShadows) unresolvedMask |= 1u << index;
-			Uint32 relevantMask = 0;
-			for (const auto* item : visibleItems) {
-				if (!unresolvedMask) break;
-				const Uint32 relevant = item->state->lightMask & unresolvedMask;
-				if (relevant && !item->state->mesh->GetMaterial(item->materialIndex).unlit) {
-					relevantMask |= relevant;
-					unresolvedMask &= ~relevant;
-				}
-			}
-			auto releaseSlot = [&](int& slot) {
-				if (slot >= 0) pointShadowSlots[slot] = nullptr;
-				slot = -1;
-			};
-			for (auto state = pointShadowStates.begin(); state != pointShadowStates.end();) {
-				const auto light = std::find_if(pointLights.begin(), pointLights.end(), [&](const PointLightData& value) { return scene.shadowsEnabled && value.castShadows && value.source == state->source; });
-				if (light != pointLights.end()) { ++state; continue; }
-				releaseSlot(state->staticSlot);
-				releaseSlot(state->dynamicSlot);
-				state = pointShadowStates.erase(state);
-			}
-			for (std::size_t index = 0; index < pointLights.size(); ++index) {
-				auto& light = pointLights[index];
-				if (!scene.shadowsEnabled || !light.castShadows) continue;
-				auto state = std::find_if(pointShadowStates.begin(), pointShadowStates.end(), [&](const PointShadowState& value) { return value.source == light.source; });
-				if (state == pointShadowStates.end()) {
-					pointShadowStates.emplace_back();
-					state = pointShadowStates.end() - 1;
-					state->source = light.source;
-				}
-				if (state->position.x != light.position.x || state->position.y != light.position.y || state->position.z != light.position.z || state->range != light.range || state->renderStatic != light.renderStatic) {
-					state->position = light.position;
-					state->range = light.range;
-					state->renderStatic = light.renderStatic;
-					state->staticReady = false;
-					state->staticValid = false;
-				}
-				state->relevant = (relevantMask & (1u << index)) != 0;
-				state->dynamicValid = false;
-				state->dynamicCasters.clear();
-				if (state->relevant) {
-					if (light.renderStatic && !state->staticReady) {
-						PointShadowCasters(staticItems, light.position, light.range, state->staticCasters);
-						state->staticValid = !state->staticCasters.empty();
-						if (!state->staticValid) state->staticReady = true;
-					}
-					PointShadowCasters(light.renderStatic ? dynamicItems : renderItems, light.position, light.range, state->dynamicCasters);
-					state->dynamicValid = !state->dynamicCasters.empty();
-				}
-				if (!state->relevant || !light.renderStatic || !state->staticValid) {
-					if (state->staticSlot >= 0) state->staticReady = false;
-					releaseSlot(state->staticSlot);
-				}
-				if (!state->relevant || !state->dynamicValid) releaseSlot(state->dynamicSlot);
-			}
-			const std::size_t previousCapacity = pointShadowSlots.size();
-			auto allocateSlot = [&](int& slot, const Light* source) {
-				if (slot >= 0) return;
-				auto free = std::find_if(pointShadowSlots.begin(), pointShadowSlots.end(), [](const Light* entry) { return entry == nullptr; });
-				if (free == pointShadowSlots.end()) {
-					pointShadowSlots.push_back(source);
-					slot = static_cast<int>(pointShadowSlots.size() - 1);
-				}
-				else {
-					slot = static_cast<int>(free - pointShadowSlots.begin());
-					*free = source;
-				}
-			};
-			for (auto& state : pointShadowStates) {
-				if (!state.relevant) continue;
-				if (state.renderStatic && state.staticValid) allocateSlot(state.staticSlot, state.source);
-				if (state.dynamicValid) allocateSlot(state.dynamicSlot, state.source);
-			}
-			if (std::none_of(pointShadowSlots.begin(), pointShadowSlots.end(), [](const Light* entry) { return entry != nullptr; })) pointShadowSlots.clear();
-			EnsurePointShadowTexture(previousCapacity != pointShadowSlots.size());
-			for (auto& light : pointLights) {
-				if (!scene.shadowsEnabled || !light.castShadows) continue;
-				auto state = std::find_if(pointShadowStates.begin(), pointShadowStates.end(), [&](const PointShadowState& value) { return value.source == light.source; });
-				if (state == pointShadowStates.end() || !state->relevant) continue;
-				light.staticShadowIndex = state->staticSlot;
-				light.dynamicShadowIndex = state->dynamicSlot;
-				if (light.renderStatic && state->staticSlot >= 0 && !state->staticReady) {
-					if (state->staticCasters.empty()) PointShadowCasters(staticItems, light.position, light.range, state->staticCasters);
-					state->staticFaces = RenderPointShadowMap(commandBuffer, state->staticSlot, light, state->staticCasters, time, generation);
-					state->staticReady = true;
-					state->staticCasters.clear();
-				}
-				if (state->staticSlot >= 0 && state->staticReady) light.staticShadowFaces = state->staticFaces;
-				if (state->dynamicSlot >= 0) light.dynamicShadowFaces = RenderPointShadowMap(commandBuffer, state->dynamicSlot, light, state->dynamicCasters, time, generation);
-			}
-		}
 
 	}
 
@@ -2478,10 +1883,10 @@ namespace Sapphire::Graphics {
 
 		SDL_GPUShader* AcquireStage(StageKind kind, const GpuMeshMaterial& gpu) {
 			const auto& material = *gpu.cachedMaterial;
-			const bool mainVertex = kind == StageKind::MainVertex, shadowVertex = kind == StageKind::ShadowVertex, mainFragment = kind == StageKind::MainFragment;
-			const bool vertex = mainVertex || shadowVertex;
+			const bool mainVertex = kind == StageKind::MainVertex, mainFragment = kind == StageKind::MainFragment;
+			const bool vertex = mainVertex;
 			const int mode = vertex ? gpu.mode : 0;
-			const bool masked = (mainFragment && !material.transparent) || kind == StageKind::ShadowFragment ? gpu.preparedMasked : false;
+			const bool masked = (mainFragment && !material.transparent) ? gpu.preparedMasked : false;
 			const bool normalInterface = mainVertex && !material.fragmentNormalSource.empty();
 			const bool singleLayer = (mainVertex || mainFragment) && material.UsesSingleLayer();
 			const std::string_view vertexSource = vertex ? std::string_view(material.vertexModifierSource) : std::string_view{};
@@ -2502,20 +1907,19 @@ namespace Sapphire::Graphics {
 				source += materialShaderDefaults;
 				source += deformationShaderSource;
 				source += vertexSource;
-				source += (mainVertex ? vertexShaderSource : shadowVertexShaderSource).substr(deformationShaderSource.size());
-				samplers = 2; uniforms = mainVertex ? 2 : 1; storageBuffers = mode == 2 ? 1 : 0;
+				source += vertexShaderSource.substr(deformationShaderSource.size());
+				samplers = 2; uniforms = 1; storageBuffers = mode == 2 ? 1 : 0;
 			}
 			else if (mainFragment) {
 				source = masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n";
 				if (!normalSource.empty()) source += "#define CUSTOM_FRAGMENT_NORMAL 1\n";
 				if (!surfaceSource.empty()) source += "#define CUSTOM_DEPTH_SURFACE 1\n";
-				const Uint32 layerSlot = surfaceSource.empty() ? 9 : 10;
+				const Uint32 layerSlot = surfaceSource.empty() ? 5 : 6;
 				if (singleLayer) source += "#define SINGLE_LAYER_VISIBILITY_SLOT " + std::to_string(layerSlot) + "\n";
 				source += materialShaderDefaults; source += fogCommonShaderSource; source += blendSource; source += normalSource; source += surfaceSource;
 				source += fragmentShaderSource.substr(fogCommonShaderSource.size());
 				samplers = VisibilitySamplerCount(layerSlot, singleLayer); uniforms = 2; storageTextures = VisibilityStorageCount(singleLayer);
 			}
-			else if (kind == StageKind::ShadowFragment) { source = std::string(masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n") + materialShaderDefaults + blendSource + shadowFragmentShaderSource; samplers = masked ? 1 : 0; }
 			else { source = materialShaderDefaults + blendSource + layerDepthFragmentShaderSource; samplers = 1; uniforms = 1; }
 			ShaderArrayOwner<1> owner;
 			owner.shaders[0] = CreateShaderFromSource(gpuDevice, source.c_str(), vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, storageBuffers, storageTextures);
@@ -2529,15 +1933,10 @@ namespace Sapphire::Graphics {
 		SDL_GPUGraphicsPipeline* ResolvePipeline(GpuMeshMaterial& gpu, MeshPass pass, bool cull) {
 			if (!gpu.material->valid) return nullptr;
 			try {
-				auto& slot = pass == MeshPass::Shadow ? gpu.shadowPipelines[cull ? 1 : 0] : pass == MeshPass::Layer ? gpu.layerPipelines[cull ? 1 : 0] : gpu.mainPipelines[cull ? 1 : 0];
+				auto& slot = pass == MeshPass::Layer ? gpu.layerPipelines[cull ? 1 : 0] : gpu.mainPipelines[cull ? 1 : 0];
 				if (slot) return slot;
 				SDL_GPUShader *vertex, *fragment;
-				if (pass == MeshPass::Shadow) {
-					if (!gpu.shadowVertex) gpu.shadowVertex = AcquireStage(StageKind::ShadowVertex, gpu);
-					if (!gpu.shadowFragment) gpu.shadowFragment = AcquireStage(StageKind::ShadowFragment, gpu);
-					vertex = gpu.shadowVertex; fragment = gpu.shadowFragment;
-				}
-				else {
+				{
 					if (!gpu.mainVertex) gpu.mainVertex = AcquireStage(StageKind::MainVertex, gpu);
 					vertex = gpu.mainVertex;
 					if (pass == MeshPass::Layer) fragment = AcquireStage(StageKind::LayerFragment, gpu);
@@ -2555,15 +1954,14 @@ namespace Sapphire::Graphics {
 				info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
 				info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
 				info.rasterizer_state.cull_mode = cull ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-				info.rasterizer_state.front_face = pass == MeshPass::Shadow ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-				if (pass == MeshPass::Shadow) { info.rasterizer_state.enable_depth_bias = true; info.rasterizer_state.depth_bias_constant_factor = 2.0f; info.rasterizer_state.depth_bias_slope_factor = shadowSlopeFactor; }
+				info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
 				info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
 				info.depth_stencil_state.enable_depth_test = true;
 				info.depth_stencil_state.enable_depth_write = pass != MeshPass::Transparent;
 				info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
 				info.target_info.has_depth_stencil_target = true;
 				info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-				if (pass != MeshPass::Shadow) { info.target_info.num_color_targets = 1; info.target_info.color_target_descriptions = &color; }
+				info.target_info.num_color_targets = 1; info.target_info.color_target_descriptions = &color;
 				PipelineOwner owner{CreatePipeline(gpuDevice, info)};
 				auto [entry, inserted] = pipelineCache.emplace(key, owner.pipeline);
 				if (inserted) owner.pipeline = nullptr;
@@ -2638,18 +2036,6 @@ namespace Sapphire::Graphics {
 			const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
 			whiteTexture = CreateTexture(gpuDevice, 1, 1, whitePixel);
 			sampler = CreateMaterialSampler(0);
-			SDL_GPUSamplerCreateInfo shadowSamplerInfo{};
-			shadowSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-			shadowSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-			shadowSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-			shadowSamplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-			shadowSamplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-			shadowSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-			shadowSamplerInfo.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-			shadowSamplerInfo.enable_compare = true;
-			shadowSampler = CreateSampler(gpuDevice, shadowSamplerInfo);
-			shadowMapResolution = 2048;
-			emptyShadowTexture = CreateShadowTexture(1);
 			SDL_GPUColorTargetDescription colorTarget{};
 			colorTarget.format = window ? SDL_GetGPUSwapchainTextureFormat(gpuDevice, window) : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 			pipelineColorFormat = colorTarget.format;
@@ -2657,13 +2043,12 @@ namespace Sapphire::Graphics {
 			catch (const std::exception& error) { SDL_Log("Volumetric fog background pass unavailable: %s", error.what()); }
 		}
 		catch (...) { throw; }
-		if (!whiteTexture || !sampler || !shadowSampler || !emptyShadowTexture) return false;
+		if (!whiteTexture || !sampler) return false;
 		return true;
 	}
 
 	static void ReleaseSceneResources() {
-		renderItems.clear(); staticItems.clear(); dynamicItems.clear(); visibleItems.clear(); shadowCasters.clear(); faceCasters.clear();
-		for (auto& state : pointShadowStates) { state.staticCasters.clear(); state.dynamicCasters.clear(); }
+		renderItems.clear(); visibleItems.clear();
 		while (!gpuMeshes.empty()) ReleaseMesh(gpuMeshes.begin()->first);
 		for (auto& [skeleton, gpuSkeleton] : gpuSkeletons) {
 			ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
@@ -2675,35 +2060,17 @@ namespace Sapphire::Graphics {
 		skinBounds.clear();
 		meshSources.clear();
 		meshEntries.clear();
-		lightEntries.clear();
 		sceneTriangleCount = 0;
 		dirtyCells.clear();
-		shadowChanges.clear();
 		staticBatches.clear();
 		renderItems.clear();
-		staticItems.clear();
-		dynamicItems.clear();
 		visibleItems.clear();
-		shadowCasters.clear();
-		faceCasters.clear();
-		pointLights.clear();
 		batchCellSize = -1;
-		for (auto& [key, shadowMap] : staticShadowMaps) if (shadowMap.texture) ReleaseTexture(gpuDevice, shadowMap.texture);
-		staticShadowMaps.clear();
 	}
 
 	void PrepareScene(Scene& scene) {
 		ReleaseSceneResources();
 		UpdateSceneResources(scene);
-		fallbackShadowReady = false;
-		fallbackShadowMap = {};
-		for (auto& state : pointShadowStates) {
-			state.staticReady = false;
-			state.staticValid = false;
-			state.dynamicValid = false;
-		}
-		staticShadowDirection = {};
-		shadowLight = nullptr;
 		renderItems.reserve(staticBatches.size() + scene.ResidentRenderObjects().size());
 		FlushUploads();
 	}
@@ -2764,43 +2131,26 @@ namespace Sapphire::Graphics {
 		UpdateSceneResources(scene);
 		if (++renderGeneration == 0) {
 			for (auto& [mesh, gpuMesh] : gpuMeshes) gpuMesh.renderGeneration = 0;
-			for (auto& [key, map] : staticShadowMaps) map.generation = 0;
 			for (auto& [object, source] : meshSources) { source.state.visibleGeneration = 0; source.state.gpuGeneration = 0; source.state.mvpGeneration = 0; }
 			for (auto& batch : staticBatches) { batch->state.visibleGeneration = 0; batch->state.gpuGeneration = 0; batch->state.mvpGeneration = 0; }
 			renderGeneration = 1;
 		}
-		EnsureShadowResolution(scene.shadowResolution);
 		const float frameTime = static_cast<float>(renderStart / 1000000000ull) + static_cast<float>(renderStart % 1000000000ull) / 1000000000.0f;
 		cullingTimeNanoseconds = 0;
 		drawCallCount = 0;
-		shadowDrawCount = 0;
-		shadowTriangleCount = 0;
 		RecordFrameStatistics();
 		std::uint64_t visibleTriangles = 0;
-		const LightData lightData = CollectLights();
-		const LightData* light = lightData.source ? &lightData : nullptr;
-		const bool directionalShadowsActive = scene.shadowsEnabled && light && light->castShadows;
-		const bool pointShadowsActive = scene.shadowsEnabled && std::any_of(pointLights.begin(), pointLights.end(), [](const PointLightData& pointLight) { return pointLight.castShadows; });
-		const bool shadowsActive = directionalShadowsActive || pointShadowsActive;
-		EnsureDirectionalShadowTextures(directionalShadowsActive, directionalShadowsActive && light->renderStatic);
 
 		renderItems.clear();
-		staticItems.clear();
-		dynamicItems.clear();
 		visibleItems.clear();
 		Transform cameraTransform{};
 		const float aspectRatio = static_cast<float>(width) / height;
-		ShadowMapData dynamicMap{};
 		Culling::Frustum frustum{};
 		if (scene.activeCamera && scene.activeCamera->owner) {
 			cameraTransform = CameraWorldTransform(*scene.activeCamera);
 			for (const auto& batch : staticBatches) {
 				const auto& item = batch->draw;
 				renderItems.push_back(&item);
-				if (shadowsActive) {
-					if (item.state->mesh->vertexAnimated) dynamicItems.push_back(&item);
-					else staticItems.push_back(&item);
-				}
 			}
 			for (const auto& entry : meshEntries) {
 				const Object* object = entry.object;
@@ -2825,10 +2175,6 @@ namespace Sapphire::Graphics {
 				}
 				for (const auto& item : source.draws) {
 					renderItems.push_back(&item);
-					if (shadowsActive) {
-						if (object->renderStatic && !mesh->vertexAnimated && !mesh->IsSkinned()) staticItems.push_back(&item);
-						else dynamicItems.push_back(&item);
-					}
 				}
 			}
 			FlushUploads();
@@ -2838,11 +2184,8 @@ namespace Sapphire::Graphics {
 				const RenderItem& item = *itemPointer;
 				if (item.state->visibleGeneration != renderGeneration) {
 					item.state->visibleGeneration = renderGeneration;
-					item.state->lightMask = 0;
-					item.state->shadowDetail = nullptr;
 					item.state->visible = Culling::IsVisible(item.state->bounds, frustum);
 					if (item.state->visible) {
-						for (std::size_t index = 0; index < pointLights.size(); ++index) if (IntersectsSphere(item.state->bounds, pointLights[index].position, pointLights[index].range)) item.state->lightMask |= 1u << index;
 						const Vector3 center = Scale(Add(item.state->bounds.minimum, item.state->bounds.maximum), 0.5f);
 						item.state->viewDepth = Dot(Subtract(center, frustum.position), frustum.forward);
 						const float nearDepth = ProjectBounds(item.state->bounds, frustum.forward).first - Dot(frustum.position, frustum.forward);
@@ -2857,48 +2200,8 @@ namespace Sapphire::Graphics {
 				PrepareGpuDraw(*item->state, renderGeneration);
 			}
 			FlushUploads();
-			if (directionalShadowsActive) {
-				if (light->renderStatic) {
-					const Vector3 direction = Normalize(light->direction);
-					if (shadowLight != light->source || direction.x != staticShadowDirection.x || direction.y != staticShadowDirection.y || direction.z != staticShadowDirection.z) {
-						fallbackShadowReady = false;
-						for (auto& [key, map] : staticShadowMaps) map.ready = false;
-						shadowLight = light->source;
-						staticShadowDirection = direction;
-					}
-					auto& casters = shadowCasters;
-					if (!fallbackShadowReady) {
-						fallbackShadowMap = BuildStaticShadowMap(direction, 0, 0, 0, 0, staticItems, casters);
-						RenderShadowMap(commandBuffer, fallbackShadowTexture, fallbackShadowMap, casters, frameTime, renderGeneration);
-						fallbackShadowReady = true;
-					}
-					for (const auto* item : visibleItems) {
-						if (item->state->mesh->GetMaterial(item->materialIndex).unlit) continue;
-						const CellKey key{item->state->cellX, item->state->cellY, item->state->cellZ};
-						auto& map = staticShadowMaps[key];
-						item->state->shadowDetail = &map;
-						if (map.generation == renderGeneration) continue;
-						map.generation = renderGeneration;
-						if (map.ready) continue;
-						map.data = BuildStaticShadowMap(direction, item->state->cellX, item->state->cellY, item->state->cellZ, scene.cellSize, staticItems, casters);
-						if (map.data.valid) {
-							if (!map.texture) map.texture = CreateShadowTexture(shadowMapResolution);
-							RenderShadowMap(commandBuffer, map.texture, map.data, casters, frameTime, renderGeneration);
-						}
-						map.ready = true;
-					}
-					for (auto map = staticShadowMaps.begin(); map != staticShadowMaps.end();) {
-						if (map->second.generation == renderGeneration) { ++map; continue; }
-						if (map->second.texture) ReleaseTexture(gpuDevice, map->second.texture);
-						map = staticShadowMaps.erase(map);
-					}
-				}
-				const auto& casters = light->renderStatic ? dynamicItems : renderItems;
-				dynamicMap = BuildDynamicShadowMap(*scene.activeCamera, frustum, scene.shadowFar, *light, casters, shadowCasters);
-				RenderShadowMap(commandBuffer, dynamicShadowTexture, dynamicMap, shadowCasters, frameTime, renderGeneration);
-			}
+
 		}
-		RenderPointShadows(scene, commandBuffer, frameTime, renderGeneration);
 		Uint32 colliderDebugVertices = 0;
 		if (scene.debugMode && scene.activeCamera) {
 			const auto& lines = Physics::PreparedColliderDebugLines(scene);
@@ -3016,32 +2319,6 @@ namespace Sapphire::Graphics {
 		frame.ambientLight[1] = scene.ambientLightColor.y;
 		frame.ambientLight[2] = scene.ambientLightColor.z;
 		frame.ambientLight[3] = scene.ambientLight ? 1.0f : 0.0f;
-		if (light) {
-			frame.directionalDirection[0] = light->direction.x;
-			frame.directionalDirection[1] = light->direction.y;
-			frame.directionalDirection[2] = light->direction.z;
-			frame.directionalDirection[3] = light->intensity;
-			frame.directionalColor[0] = light->color.x;
-			frame.directionalColor[1] = light->color.y;
-			frame.directionalColor[2] = light->color.z;
-		}
-		for (std::size_t index = 0; index < pointLights.size(); ++index) {
-			frame.pointLightPositionRange[index][0] = pointLights[index].position.x;
-			frame.pointLightPositionRange[index][1] = pointLights[index].position.y;
-			frame.pointLightPositionRange[index][2] = pointLights[index].position.z;
-			frame.pointLightPositionRange[index][3] = pointLights[index].range;
-			frame.pointLightColorIntensity[index][0] = pointLights[index].color.x;
-			frame.pointLightColorIntensity[index][1] = pointLights[index].color.y;
-			frame.pointLightColorIntensity[index][2] = pointLights[index].color.z;
-			frame.pointLightColorIntensity[index][3] = pointLights[index].intensity;
-			frame.pointLightShadowInfo[index][0] = static_cast<float>(pointLights[index].staticShadowIndex);
-			frame.pointLightShadowInfo[index][1] = static_cast<float>(pointLights[index].dynamicShadowIndex);
-			frame.pointLightShadowInfo[index][2] = static_cast<float>(pointLights[index].staticShadowFaces);
-			frame.pointLightShadowInfo[index][3] = static_cast<float>(pointLights[index].dynamicShadowFaces);
-			frame.pointLightShadowBias[index][0] = std::max(pointLights[index].shadowBias, 0.0f);
-			frame.pointLightShadowBias[index][1] = std::max(pointLights[index].source->radius, 0.0001f);
-		}
-		frame.fogParameters[0] = static_cast<float>(pointLights.size());
 		const Matrix4 view = scene.activeCamera ? frustum.view : Identity();
 		Matrix4 projection = scene.activeCamera ? PerspectiveFromTangent(frustum.tanHalfFov, aspectRatio, scene.activeCamera->near, scene.activeCamera->far) : Identity();
 		if (scene.activeCamera) projection.values[0] = -projection.values[0];
@@ -3049,9 +2326,6 @@ namespace Sapphire::Graphics {
 		if (volumetricFogActive) {
 			FogComputeUniforms fogComputeUniforms{};
 			fogComputeUniforms.frame = frame;
-			if (light) fogComputeUniforms.frame.directionalDirection[3] *= std::max(0.0f, light->source->fogIntensity);
-			for (std::size_t index = 0; index < pointLights.size(); ++index)
-			fogComputeUniforms.frame.pointLightColorIntensity[index][3] *= std::max(0.0f, pointLights[index].source->fogIntensity);
 			fogComputeUniforms.densityInputCount[0] = densityInputCount;
 			if (fogSliceNear != nearClip || fogSliceFar != farClip || fogSliceDistanceCount != frameFogSlices) {
 				const float fogLogRange = std::log(farClip / nearClip);
@@ -3063,22 +2337,6 @@ namespace Sapphire::Graphics {
 				fogSliceDistanceCount = frameFogSlices;
 			}
 			for (Uint32 slice = 0; slice < frameFogSlices; ++slice) fogComputeUniforms.sliceDistances[slice / 4][slice % 4] = fogSliceDistances[slice];
-			for (Uint32 index = 0; index < pointLights.size(); ++index) {
-				if (fogComputeUniforms.frame.pointLightColorIntensity[index][3] <= 0.0f) continue;
-				const auto& point = pointLights[index];
-				const float centerDistance = Length(Subtract(point.position, cameraTransform.position));
-				const float margin = std::max(0.001f, (centerDistance + point.range) * 0.0001f);
-				auto begin = std::lower_bound(fogSliceDistances.begin(), fogSliceDistances.begin() + frameFogSlices, centerDistance - point.range - margin);
-				auto end = std::upper_bound(begin, fogSliceDistances.begin() + frameFogSlices, centerDistance + point.range + margin);
-				if (begin != end) {
-					if (begin != fogSliceDistances.begin()) --begin;
-					if (end != fogSliceDistances.begin() + frameFogSlices) ++end;
-					for (auto slice = begin; slice != end; ++slice) {
-						const auto offset = static_cast<Uint32>(slice - fogSliceDistances.begin());
-						fogComputeUniforms.sliceMasks[offset / 4][offset % 4] |= 1u << index;
-					}
-				}
-			}
 
 			auto setExponentialInput = [](FogDensityInputUniforms& target, float density, float height, float falloff, float endDistance) {
 				target.parameters[0] = static_cast<float>(FogDensityInput::Encoding::ExponentialHeight);
@@ -3183,39 +2441,7 @@ namespace Sapphire::Graphics {
 			return uniforms;
 		};
 
-		float shadowBasis[3][4]{};
-		if (directionalShadowsActive) {
-			const auto& basis = GetShadowBasis(light->direction);
-			const Vector3 axes[] = {basis.right, basis.up, basis.direction};
-			for (int index = 0; index < 3; ++index) {
-				shadowBasis[index][0] = axes[index].x;
-				shadowBasis[index][1] = axes[index].y;
-				shadowBasis[index][2] = axes[index].z;
-			}
-		}
-		auto prepareShadowTerms = [&](ShadowMapData& map) {
-			if (!map.termsReady || std::memcmp(map.preparedBasis, shadowBasis, sizeof(shadowBasis)) != 0) {
-				map.terms.scale[0] = map.terms.scale[1] = map.terms.scale[2] = 0.0f;
-				map.terms.offset[0] = map.terms.offset[1] = map.terms.offset[2] = 0.0f;
-				if (map.valid) {
-					const float* matrix = map.mvp.values;
-					for (int axis = 0; axis < 3; ++axis) {
-						const float value = matrix[axis] * shadowBasis[axis][0] + matrix[axis + 4] * shadowBasis[axis][1] + matrix[axis + 8] * shadowBasis[axis][2];
-						map.terms.scale[axis] = value * (axis == 0 ? 0.5f : axis == 1 ? -0.5f : 1.0f);
-					}
-					map.terms.offset[0] = 0.5f + matrix[12] * 0.5f; map.terms.offset[1] = 0.5f - matrix[13] * 0.5f; map.terms.offset[2] = matrix[14];
-				}
-				std::memcpy(map.preparedBasis, shadowBasis, sizeof(shadowBasis)); map.termsReady = true;
-			}
-			map.terms.parameters[1] = directionalShadowsActive ? std::max(light->shadowBias, 0.0f) / std::max(map.depthRange, 0.01f) : 0.0f;
-			map.terms.parameters[2] = 1.0f / shadowMapResolution;
-		};
-		ShadowMapData emptyMap{};
-		prepareShadowTerms(emptyMap); prepareShadowTerms(fallbackShadowMap); prepareShadowTerms(dynamicMap);
-		for (auto& [key, map] : staticShadowMaps) prepareShadowTerms(map.data);
-
 		if (needsSingleLayer) {
-			SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
 			if (!layerDepthTexture) layerDepthTexture = CreateDepthTexture(width, height);
 			if (!layerVisibilityTexture) layerVisibilityTexture = CreateLayerVisibilityTexture(width, height);
 			SDL_GPUColorTargetInfo visibilityInfo{};
@@ -3264,7 +2490,6 @@ namespace Sapphire::Graphics {
 			}
 		}
 		SDL_PushGPUFragmentUniformData(commandBuffer, 1, &frame, sizeof(frame));
-		SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
 
 		auto depthBoundary = visibleItems.end();
 		if (needsSceneDepth) {
@@ -3305,7 +2530,7 @@ namespace Sapphire::Graphics {
 			++drawCallCount;
 		}
 		SDL_GPUGraphicsPipeline* activePipeline = nullptr;
-		std::array<SDL_GPUTexture*, 9> activeTextures{};
+		std::array<SDL_GPUTexture*, 5> activeTextures{};
 		GpuMaterial* activeMaterial = nullptr;
 		BufferBindings buffers;
 		for (auto draw = visibleItems.begin(); draw != visibleItems.end(); ++draw) {
@@ -3327,7 +2552,6 @@ namespace Sapphire::Graphics {
 				if (!pass) throw std::runtime_error(std::string("Resume main render pass: ") + SDL_GetError());
 				passOwner.emplace(pass);
 				SDL_PushGPUFragmentUniformData(commandBuffer, 1, &frame, sizeof(frame));
-				SDL_PushGPUVertexUniformData(commandBuffer, 1, shadowBasis, sizeof(shadowBasis));
 				activePipeline = nullptr;
 				activeTextures = {};
 				activeMaterial = nullptr;
@@ -3335,10 +2559,6 @@ namespace Sapphire::Graphics {
 			}
 			const RenderItem& item = **draw;
 			Mesh* mesh = item.state->mesh;
-			const StaticShadowMap* detail = mesh->GetMaterial(item.materialIndex).unlit ? nullptr : item.state->shadowDetail;
-			const bool staticEnabled = directionalShadowsActive && light->renderStatic;
-			const ShadowMapData* maps[3] = {detail ? &detail->data : &emptyMap, &fallbackShadowMap, &dynamicMap};
-			const bool enabled[3] = {staticEnabled && detail && detail->data.valid, staticEnabled && fallbackShadowMap.valid, directionalShadowsActive && dynamicMap.valid};
 			GpuMesh& gpuMesh = *item.state->gpu;
 			const Material& material = mesh->GetMaterial(item.materialIndex);
 			GpuMeshMaterial& gpuMeshMaterial = gpuMesh.materials.at(item.materialIndex);
@@ -3358,38 +2578,24 @@ namespace Sapphire::Graphics {
 			if (singleLayer) vertex.layerParameters[0] = item.layerBase;
 			FragmentUniforms fragment = gpuMeshMaterial.fragment;
 			if (!mesh->cullBackfaces) fragment.lightingParameters[0] = static_cast<float>(static_cast<Uint32>(fragment.lightingParameters[0]) | 32u);
-			fragment.pointLightMask = item.state->lightMask;
-			for (int index = 0; index < 3; ++index) {
-				const auto& terms = maps[index]->terms;
-				std::memcpy(fragment.shadowScale[index], terms.scale, sizeof(terms.scale));
-				std::memcpy(fragment.shadowOffset[index], terms.offset, sizeof(terms.offset));
-				std::memcpy(fragment.shadowParameters[index], terms.parameters, sizeof(terms.parameters));
-				fragment.shadowParameters[index][0] = enabled[index] ? 1.0f : 0.0f;
-			}
-			fragment.shadowParameters[1][3] = 1.0f;
-			fragment.lightingParameters[2] = shadowsActive ? 1.0f : 0.0f;
 			SDL_PushGPUVertexUniformData(commandBuffer, 0, &vertex, sizeof(vertex));
 			SDL_PushGPUFragmentUniformData(commandBuffer, 0, &fragment, sizeof(fragment));
 			buffers.Bind(pass, *item.state);
-			SDL_GPUTextureSamplerBinding bindings[9]{};
+			SDL_GPUTextureSamplerBinding bindings[5]{};
 			bindings[0] = {activeGpuMaterial->textures[0], sampler};
-			bindings[1] = {enabled[0] ? detail->texture : emptyShadowTexture, shadowSampler};
-			bindings[2] = {enabled[1] ? fallbackShadowTexture : emptyShadowTexture, shadowSampler};
-			bindings[3] = {enabled[2] ? dynamicShadowTexture : emptyShadowTexture, shadowSampler};
-			bindings[4] = {pointShadowTexture, shadowSampler};
-			bindings[5] = {activeGpuMaterial->textures[1], sampler};
-			bindings[6] = {activeGpuMaterial->textures[2], sampler};
-			bindings[7] = {activeGpuMaterial->textures[3], sampler};
-			bindings[8] = {volumetricFogActive ? fogVolumeTexture : emptyFogVolumeTexture, fogSampler ? fogSampler : sampler};
+			bindings[1] = {activeGpuMaterial->textures[1], sampler};
+			bindings[2] = {activeGpuMaterial->textures[2], sampler};
+			bindings[3] = {activeGpuMaterial->textures[3], sampler};
+			bindings[4] = {volumetricFogActive ? fogVolumeTexture : emptyFogVolumeTexture, fogSampler ? fogSampler : sampler};
 			bool texturesChanged = false;
 			for (std::size_t index = 0; index < activeTextures.size(); ++index) {
 				texturesChanged = texturesChanged || activeTextures[index] != bindings[index].texture;
 				activeTextures[index] = bindings[index].texture;
 			}
-			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 9);
+			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 5);
 			if (!material.depthSurfaceSource.empty()) {
 				const SDL_GPUTextureSamplerBinding depthBinding{sceneDepthTexture, sampler};
-				SDL_BindGPUFragmentSamplers(pass, 9, &depthBinding, 1);
+				SDL_BindGPUFragmentSamplers(pass, 5, &depthBinding, 1);
 			}
 			if (singleLayer) {
 				BindVisibilityTexture(pass, layerVisibilityTexture, sampler, !material.depthSurfaceSource.empty());
@@ -3421,8 +2627,6 @@ namespace Sapphire::Graphics {
 	std::string GPUCompletionTime() { return hasGpuCompletionLatency ? Milliseconds(gpuCompletionLatencyNanoseconds / 1000000.0) : "pending"; }
 	std::string DrawCalls() { return std::to_string(drawCallCount); }
 	std::string TriangleCount() { return triangleCountString; }
-	std::string ShadowDrawCalls() { return std::to_string(shadowDrawCount); }
-	std::string ShadowTriangles() { return std::to_string(shadowTriangleCount); }
 	std::string UploadBytes() { return std::to_string(frameUploadedBytes); }
 	std::string PeakUploadBytes() { return std::to_string(peakUploadBytes); }
 	std::string TextureBytes() { return std::to_string(textureBytes); }
@@ -3493,41 +2697,22 @@ namespace Sapphire::Graphics {
 			entry.references = 1;
 			ReleaseTexture(gpuDevice, texture);
 		}
-		staticShadowDirection = {};
 		if (whiteTexture) ReleaseTexture(gpuDevice, whiteTexture);
 		if (sampler) SDL_ReleaseGPUSampler(gpuDevice, sampler);
-		if (shadowSampler) SDL_ReleaseGPUSampler(gpuDevice, shadowSampler);
 		if (depthTexture) ReleaseTexture(gpuDevice, depthTexture);
 		if (sceneDepthTexture) ReleaseTexture(gpuDevice, sceneDepthTexture);
 		if (layerDepthTexture) ReleaseTexture(gpuDevice, layerDepthTexture);
 		if (layerVisibilityTexture) ReleaseTexture(gpuDevice, layerVisibilityTexture);
-		if (emptyShadowTexture) ReleaseTexture(gpuDevice, emptyShadowTexture);
-		if (dynamicShadowTexture) ReleaseTexture(gpuDevice, dynamicShadowTexture);
-		if (fallbackShadowTexture) ReleaseTexture(gpuDevice, fallbackShadowTexture);
-		if (pointShadowTexture) ReleaseTexture(gpuDevice, pointShadowTexture);
 		depthTexture = nullptr;
 		sceneDepthTexture = nullptr;
 		layerDepthTexture = nullptr;
 		layerVisibilityTexture = nullptr;
-		emptyShadowTexture = nullptr;
-		dynamicShadowTexture = nullptr;
-		fallbackShadowTexture = nullptr;
-		pointShadowTexture = nullptr;
-		pointShadowResolution = 0;
-		pointShadowSlots.clear();
-		pointShadowStates.clear();
-		fallbackShadowReady = false;
-		fallbackShadowMap = {};
-		shadowLight = nullptr;
-		shadowMapResolution = 2048;
 		batchCellSize = -1;
 		depthWidth = 0;
 		depthHeight = 0;
 		fpsElapsed = 0.0f;
 		fpsFrames = 0;
 		hasGpuCompletionLatency = false;
-		shadowDrawCount = 0;
-		shadowTriangleCount = 0;
 		meshRebuildCount = 0;
 		uploadedBytes = 0;
 		previousUploadedBytes = 0;
@@ -3544,7 +2729,6 @@ namespace Sapphire::Graphics {
 		whiteTexture = nullptr;
 		sampler = nullptr;
 		samplerAnisotropy = 0;
-		shadowSampler = nullptr;
 		gpuDevice = nullptr;
 	}
 }

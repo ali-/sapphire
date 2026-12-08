@@ -1157,7 +1157,6 @@ namespace Sapphire {
 			std::vector<Material> materials;
 			std::vector<MeshSection> sections;
 			bool cullBackfaces = true;
-			bool castShadows = true;
 			Vector3 vertexBoundsPadding{};
 			bool vertexAnimated = false;
 			std::uint64_t revision = 0;
@@ -1755,7 +1754,6 @@ namespace Sapphire {
 			bool spatiallyLoaded;
 			bool instanced;
 			bool cullBackfaces;
-			bool castShadows;
 			Vector3 padding;
 			bool animated;
 			std::size_t firstCell = 0, cellCount = 0;
@@ -1798,7 +1796,7 @@ namespace Sapphire {
 				if (!object->initializedForApp) continue;
 				object->worldPartitionedMesh = false;
 				Mesh* mesh = object->GetComponent<Mesh>();
-				SourceSnapshot snapshot{object.get(), object->transform, mesh, {}, Material{}, {}, mesh ? mesh->sections : std::vector<MeshSection>{}, object->renderStatic, object->spatiallyLoaded, mesh && mesh->instanced, mesh && mesh->cullBackfaces, mesh && mesh->castShadows, mesh ? mesh->vertexBoundsPadding : Vector3{}, mesh && mesh->vertexAnimated};
+				SourceSnapshot snapshot{object.get(), object->transform, mesh, {}, Material{}, {}, mesh ? mesh->sections : std::vector<MeshSection>{}, object->renderStatic, object->spatiallyLoaded, mesh && mesh->instanced, mesh && mesh->cullBackfaces, mesh ? mesh->vertexBoundsPadding : Vector3{}, mesh && mesh->vertexAnimated};
 				if (mesh) {
 					mesh->Validate();
 					if (mesh->IsSkinned()) {
@@ -1893,7 +1891,6 @@ namespace Sapphire {
 					cellMesh.materials = mesh->materials;
 					cellMesh.sections = std::move(cellData.sections);
 					cellMesh.cullBackfaces = mesh->cullBackfaces;
-					cellMesh.castShadows = mesh->castShadows;
 					cellMesh.vertexBoundsPadding = mesh->vertexBoundsPadding;
 					cellMesh.vertexAnimated = mesh->vertexAnimated;
 					cells[key].members.push_back(object.get());
@@ -1963,7 +1960,7 @@ namespace Sapphire {
 						if (!source.cellCount) continue;
 						bool materialsChanged = source.material.Key() != mesh->material.Key() || source.materials.size() != mesh->materials.size();
 						for (std::size_t index = 0; !materialsChanged && index < source.materials.size(); ++index) materialsChanged = source.materials[index].Key() != mesh->materials[index].Key();
-						if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.castShadows != mesh->castShadows || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
+						if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
 					}
 				}
 				if (!needsRebuild && sourceIndex != sources.size()) dirty = true;
@@ -1975,11 +1972,10 @@ namespace Sapphire {
 							cellMesh->material = sourceMesh->material;
 							cellMesh->materials = sourceMesh->materials;
 							cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
-							cellMesh->castShadows = sourceMesh->castShadows;
 							cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
 							cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
 						}
-						source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.castShadows = sourceMesh->castShadows; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
+						source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
 						source.materialDirty = false;
 					}
 				}
@@ -2109,9 +2105,6 @@ namespace Sapphire {
 			bool worldPartition = true;
 			int partitionSize = 200;
 			float partitionBuffer = 1.50f;
-			bool shadowsEnabled = true;
-			float shadowFar = 10.0f;
-			int shadowResolution = 2048;
 			int anisotropy = 0;
 			bool ambientLight = true;
 			Vector3 ambientLightColor{1.0f, 1.0f, 1.0f};
@@ -2351,7 +2344,6 @@ namespace Sapphire {
 				mesh.material.vertexModifierSource = Graphics::Shaders::particleVertexModifierSource;
 				mesh.instanced = true;
 				mesh.cullBackfaces = false;
-				mesh.castShadows = false;
 				particles.reserve(maxParticles);
 				mesh.instances.reserve(maxParticles);
 			}
@@ -2627,7 +2619,6 @@ namespace Sapphire {
 				mesh.vertexAnimated = true;
 				const float padding = 0.707107f * chop * transform.scale.z;
 				mesh.vertexBoundsPadding = {padding / std::abs(transform.scale.x), padding / std::abs(transform.scale.y), 0.5f};
-				mesh.castShadows = false;
 			}
 	};
 
@@ -3114,7 +3105,6 @@ namespace Sapphire {
 						else if (value == "True" || value == "true" || value == "1") light->castShadows = true;
 					}
 				}
-				if (light->type == Light::Type::Directional) object->spatiallyLoaded = false;
 			}
 			created.emplace(record.name, object);
 		}
