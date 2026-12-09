@@ -8,8 +8,195 @@
 #include <windows.h>
 #include <dxcapi.h>
 #include <wrl/client.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <new>
+#include <cstdint>
+#include <limits>
+#include <cmath>
 #undef near
 #undef far
+
+namespace Sapphire::Graphics::RayTracing {
+	struct Context {
+		Microsoft::WRL::ComPtr<ID3D12Device5> device;
+		Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+		Microsoft::WRL::ComPtr<ID3D12RootSignature> lightingRoot;
+		Microsoft::WRL::ComPtr<ID3D12PipelineState> lightingPipeline;
+		HANDLE completionEvent = nullptr;
+		std::uint64_t fenceValue = 0;
+		~Context() {
+			if (completionEvent) CloseHandle(completionEvent);
+		}
+	};
+
+	Context* CreateContext() {
+		Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
+		if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())))) return nullptr;
+		Context* context = new (std::nothrow) Context{};
+		if (!context) return nullptr;
+		for (UINT index = 0; ; ++index) {
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+			if (factory->EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(adapter.GetAddressOf())) == DXGI_ERROR_NOT_FOUND) break;
+			if (!adapter) break;
+			Microsoft::WRL::ComPtr<ID3D12Device5> device;
+			if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device.GetAddressOf())))) continue;
+			D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+			if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) || options.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) continue;
+			context->device = device;
+			break;
+		}
+		if (!context->device) {
+			delete context;
+			return nullptr;
+		}
+		D3D12_COMMAND_QUEUE_DESC queue{};
+		queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+		if (FAILED(context->device->CreateCommandQueue(&queue, IID_PPV_ARGS(context->queue.GetAddressOf()))) || FAILED(context->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(context->fence.GetAddressOf())))) {
+			delete context;
+			return nullptr;
+		}
+		context->completionEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (!context->completionEvent) {
+			delete context;
+			return nullptr;
+		}
+		return context;
+	}
+
+	void DestroyContext(Context* context) {
+		delete context;
+	}
+
+	struct Geometry {
+		Microsoft::WRL::ComPtr<ID3D12Resource> vertices;
+		Microsoft::WRL::ComPtr<ID3D12Resource> indices;
+		Microsoft::WRL::ComPtr<ID3D12Resource> structure;
+		Microsoft::WRL::ComPtr<ID3D12Resource> scene;
+	};
+
+	Microsoft::WRL::ComPtr<ID3D12Resource> CreateBuffer(Context* context, std::uint64_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+		Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+		if (!size) return buffer;
+		D3D12_HEAP_PROPERTIES heap{};
+		heap.Type = heapType;
+		D3D12_RESOURCE_DESC description{};
+		description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+		description.Width = size;
+		description.Height = 1;
+		description.DepthOrArraySize = 1;
+		description.MipLevels = 1;
+		description.SampleDesc.Count = 1;
+		description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+		description.Flags = flags;
+		context->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr, IID_PPV_ARGS(buffer.GetAddressOf()));
+		return buffer;
+	}
+
+	Geometry* CreateGeometry(Context* context, const float* positions, std::size_t vertexCount, const std::uint32_t* indices, std::size_t indexCount) {
+		if (!context || !positions || !indices || !vertexCount || !indexCount || indexCount % 3 || vertexCount > UINT_MAX || indexCount > UINT_MAX) return nullptr;
+		if (vertexCount > std::numeric_limits<std::size_t>::max() / (3 * sizeof(float)) || indexCount > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) return nullptr;
+		for (std::size_t index = 0; index < indexCount; ++index) if (indices[index] >= vertexCount) return nullptr;
+		for (std::size_t index = 0; index < vertexCount * 3; ++index) if (!std::isfinite(positions[index])) return nullptr;
+		Geometry* geometry = new (std::nothrow) Geometry{};
+		if (!geometry) return nullptr;
+		geometry->vertices = CreateBuffer(context, vertexCount * 3 * sizeof(float), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		geometry->indices = CreateBuffer(context, indexCount * sizeof(std::uint32_t), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		void* mapped = nullptr;
+		D3D12_RANGE readRange{};
+		if (!geometry->vertices || !geometry->indices || FAILED(geometry->vertices->Map(0, &readRange, &mapped))) {
+			delete geometry;
+			return nullptr;
+		}
+		std::memcpy(mapped, positions, vertexCount * 3 * sizeof(float));
+		geometry->vertices->Unmap(0, nullptr);
+		if (FAILED(geometry->indices->Map(0, &readRange, &mapped))) {
+			delete geometry;
+			return nullptr;
+		}
+		std::memcpy(mapped, indices, indexCount * sizeof(std::uint32_t));
+		geometry->indices->Unmap(0, nullptr);
+		D3D12_RAYTRACING_GEOMETRY_DESC triangles{};
+		triangles.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+		triangles.Triangles.VertexBuffer = {geometry->vertices->GetGPUVirtualAddress(), 3 * sizeof(float)};
+		triangles.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+		triangles.Triangles.VertexCount = static_cast<UINT>(vertexCount);
+		triangles.Triangles.IndexBuffer = geometry->indices->GetGPUVirtualAddress();
+		triangles.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+		triangles.Triangles.IndexCount = static_cast<UINT>(indexCount);
+		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+		build.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+		build.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+		build.Inputs.NumDescs = 1;
+		build.Inputs.pGeometryDescs = &triangles;
+		build.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+		context->device->GetRaytracingAccelerationStructurePrebuildInfo(&build.Inputs, &sizes);
+		geometry->structure = CreateBuffer(context, sizes.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		auto scratch = CreateBuffer(context, sizes.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> commands;
+		if (!geometry->structure || !scratch || FAILED(context->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) || FAILED(context->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(commands.GetAddressOf())))) {
+			delete geometry;
+			return nullptr;
+		}
+		build.DestAccelerationStructureData = geometry->structure->GetGPUVirtualAddress();
+		build.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+		commands->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		barrier.UAV.pResource = geometry->structure.Get();
+		commands->ResourceBarrier(1, &barrier);
+		D3D12_RAYTRACING_INSTANCE_DESC instance{};
+		instance.Transform[0][0] = 1.0f;
+		instance.Transform[1][1] = 1.0f;
+		instance.Transform[2][2] = 1.0f;
+		instance.InstanceMask = 255;
+		instance.AccelerationStructure = geometry->structure->GetGPUVirtualAddress();
+		auto instances = CreateBuffer(context, sizeof(instance), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+		if (!instances || FAILED(instances->Map(0, &readRange, &mapped))) {
+			delete geometry;
+			return nullptr;
+		}
+		std::memcpy(mapped, &instance, sizeof(instance));
+		instances->Unmap(0, nullptr);
+		D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC sceneBuild{};
+		sceneBuild.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+		sceneBuild.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+		sceneBuild.Inputs.NumDescs = 1;
+		sceneBuild.Inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+		D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sceneSizes{};
+		context->device->GetRaytracingAccelerationStructurePrebuildInfo(&sceneBuild.Inputs, &sceneSizes);
+		geometry->scene = CreateBuffer(context, sceneSizes.ResultDataMaxSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		auto sceneScratch = CreateBuffer(context, sceneSizes.ScratchDataSizeInBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		if (!geometry->scene || !sceneScratch) {
+			delete geometry;
+			return nullptr;
+		}
+		sceneBuild.DestAccelerationStructureData = geometry->scene->GetGPUVirtualAddress();
+		sceneBuild.ScratchAccelerationStructureData = sceneScratch->GetGPUVirtualAddress();
+		commands->BuildRaytracingAccelerationStructure(&sceneBuild, 0, nullptr);
+		barrier.UAV.pResource = geometry->scene.Get();
+		commands->ResourceBarrier(1, &barrier);
+		if (FAILED(commands->Close())) {
+			delete geometry;
+			return nullptr;
+		}
+		ID3D12CommandList* submitted[] = {commands.Get()};
+		context->queue->ExecuteCommandLists(1, submitted);
+		const auto value = ++context->fenceValue;
+		if (FAILED(context->queue->Signal(context->fence.Get(), value)) || FAILED(context->fence->SetEventOnCompletion(value, context->completionEvent)) || WaitForSingleObject(context->completionEvent, INFINITE) != WAIT_OBJECT_0) {
+			delete geometry;
+			return nullptr;
+		}
+		return geometry;
+	}
+
+	void DestroyGeometry(Geometry* geometry) {
+		delete geometry;
+	}
+}
 
 namespace Sapphire::Graphics {
 	struct GPUBackend { const char* driver; SDL_GPUShaderFormat shaderFormat; };
@@ -59,6 +246,217 @@ namespace Sapphire::Graphics {
 	}
 }
 
+
+
+namespace Sapphire::Graphics::RayTracing {
+	struct SurfaceSample {
+		float position[4];
+		float normal[4];
+	};
+
+	struct TriangleSurface {
+		float normal[4];
+		float diffuse[4];
+		float parameters[4];
+	};
+
+	struct TraceLight {
+		float positionRange[4];
+		float directionType[4];
+		float colorIntensity[4];
+		float shape[4];
+		std::uint32_t flags[4]{};
+	};
+
+	struct LightingResult {
+		float radiance[4];
+		float mask[4];
+	};
+
+	bool TraceLighting(Context* context, Geometry* geometry, const SurfaceSample* surfaces, std::size_t count, const TriangleSurface* triangles, std::size_t triangleCount, const TraceLight* lights, std::size_t lightCount, std::uint32_t samples, std::uint32_t seed, LightingResult* output) {
+		if (!context || !geometry || !surfaces || !output || !count || !triangles || !triangleCount || !samples || (lightCount && !lights)) return false;
+		if (count > std::size_t(65535) * 64 || triangleCount > UINT_MAX || lightCount > UINT_MAX || count > std::numeric_limits<std::size_t>::max() / sizeof(LightingResult) || triangleCount > std::numeric_limits<std::size_t>::max() / sizeof(TriangleSurface) || lightCount > std::numeric_limits<std::size_t>::max() / sizeof(TraceLight)) return false;
+		if (!context->lightingPipeline) {
+			const char* source = R"(
+				struct Surface { float4 position; float4 normal; };
+				struct Triangle { float4 normal; float4 diffuse; float4 parameters; };
+				struct Light { float4 positionRange; float4 directionType; float4 colorIntensity; float4 shape; uint4 flags; };
+				struct Result { float4 radiance; float4 mask; };
+				StructuredBuffer<Surface> surfaces : register(t0);
+				RaytracingAccelerationStructure geometry : register(t1);
+				StructuredBuffer<Triangle> triangles : register(t2);
+				StructuredBuffer<Light> lights : register(t3);
+				RWStructuredBuffer<Result> output : register(u0);
+				cbuffer Arguments : register(b0) { uint lightCount; uint sampleCount; uint seed; uint triangleCount; uint surfaceCount; };
+				float Random(inout uint state) {
+					state = state * 747796405u + 2891336453u;
+					uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+					return float((word >> 22u) ^ word) * (1.0 / 4294967296.0);
+				}
+				float3 Hemisphere(float3 n, inout uint state) {
+					float a = 6.28318530718 * Random(state);
+					float r = sqrt(Random(state));
+					float3 tangent = normalize(cross(abs(n.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), n));
+					return tangent * (r * cos(a)) + cross(n,tangent) * (r * sin(a)) + n * sqrt(max(0.0,1.0-r*r));
+				}
+				bool Trace(float3 origin, float3 direction, float distance, bool anyHit, out float hitDistance, out uint primitive) {
+					RayDesc ray;
+					ray.Origin = origin;
+					ray.Direction = direction;
+					ray.TMin = 0.0;
+					ray.TMax = distance;
+					RayQuery<RAY_FLAG_NONE> query;
+					query.TraceRayInline(geometry, anyHit ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 255, ray);
+					while (query.Proceed()) {
+						if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) query.CommitNonOpaqueTriangleHit();
+					}
+					bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+					hitDistance = hit ? query.CommittedRayT() : -1.0;
+					primitive = hit ? query.CommittedPrimitiveIndex() : 0xffffffffu;
+					return hit;
+				}
+				float3 Direct(float3 position, float3 normal, inout uint state, inout float4 mask, bool primary) {
+					float3 result = 0.0;
+					float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
+					for (uint index = 0; index < lightCount; ++index) {
+						Light light = lights[index];
+						float3 toLight = light.positionRange.xyz - position;
+						float distance = length(toLight);
+						bool directional = light.directionType.w < 0.5;
+						float3 direction = directional ? -light.directionType.xyz : toLight / max(distance, 1e-6);
+						float attenuation = 1.0;
+						if (!directional) {
+							if (distance >= light.positionRange.w) continue;
+							float ratio = distance / light.positionRange.w;
+							float fade = max(1.0 - ratio * ratio * ratio * ratio, 0.0);
+							attenuation = fade * fade / max(distance * distance, max(light.shape.x * light.shape.x, 0.0001));
+							if (light.directionType.w > 1.5) {
+								float cosine = dot(light.directionType.xyz, -direction);
+								attenuation *= light.shape.y > light.shape.z ? smoothstep(light.shape.z, light.shape.y, cosine) : step(light.shape.z, cosine);
+							}
+						}
+						float cosine = dot(normal, direction);
+						if (cosine <= 0.0 || attenuation <= 0.0) continue;
+						if (light.shape.w > 0.5) {
+							float3 axis = normalize(cross(abs(direction.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), direction));
+							float angle = 6.28318530718 * Random(state);
+							float radius = sqrt(Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
+							float3 disk = axis * (radius * cos(angle)) + cross(direction, axis) * (radius * sin(angle));
+							float hitDistance;
+							uint primitive;
+							if (Trace(position + normal * epsilon, directional ? normalize(direction + disk) : normalize(toLight + disk), directional ? 1e20 : max(length(toLight + disk) - epsilon, epsilon), true, hitDistance, primitive)) continue;
+						}
+						if (primary && light.flags.z < 4u) mask[light.flags.z] += 1.0;
+						result += light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * cosine * 0.31830988618);
+					}
+					return result;
+				}
+				[numthreads(64,1,1)]
+				void main0(uint index : SV_DispatchThreadID) {
+					if (index >= surfaceCount) return;
+					uint state = (index + 1u) * 9781u ^ seed;
+					float3 accumulated = 0.0;
+					float4 mask = 0.0;
+					float3 startNormal = normalize(surfaces[index].normal.xyz);
+					for (uint sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
+						float3 position = surfaces[index].position.xyz;
+						float3 normal = startNormal;
+						float3 throughput = 1.0;
+						for (uint bounce = 0; bounce < 4; ++bounce) {
+							accumulated += throughput * Direct(position, normal, state, mask, bounce == 0);
+							if (bounce == 3) break;
+							float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
+							float3 origin = position + normal * epsilon;
+							float3 direction = Hemisphere(normal, state);
+							float hitDistance;
+							uint primitive;
+							if (!Trace(origin, direction, 1e20, false, hitDistance, primitive) || primitive >= triangleCount) break;
+							Triangle surface = triangles[primitive];
+							position = origin + direction * hitDistance;
+							normal = normalize(surface.normal.xyz);
+							if (dot(normal, direction) > 0.0) normal = -normal;
+							float metallic = clamp(surface.parameters.y, 0.0, 1.0);
+							float3 f0 = lerp(float3(0.04, 0.04, 0.04), surface.diffuse.rgb, metallic);
+							throughput *= (1.0 - f0) * (1.0 - metallic) * surface.diffuse.rgb;
+							if (max(throughput.x, max(throughput.y, throughput.z)) <= 0.0) break;
+						}
+					}
+					Result result;
+					result.radiance = float4(accumulated / float(sampleCount), 1.0);
+					result.mask = mask / float(sampleCount);
+					output[index] = result;
+				}
+			)";
+			auto shader = CompileShader(source, L"cs_6_5");
+			if (!shader) return false;
+			D3D12_ROOT_PARAMETER parameters[6]{};
+			for (UINT index = 0; index < 4; ++index) {
+				parameters[index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+				parameters[index].Descriptor.ShaderRegister = index;
+			}
+			parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+			parameters[4].Descriptor.ShaderRegister = 0;
+			parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+			parameters[5].Constants.Num32BitValues = 5;
+			parameters[5].Constants.ShaderRegister = 0;
+			D3D12_ROOT_SIGNATURE_DESC root{};
+			root.NumParameters = 6;
+			root.pParameters = parameters;
+			Microsoft::WRL::ComPtr<ID3DBlob> serialized;
+			if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, serialized.GetAddressOf(), nullptr))) return false;
+			if (FAILED(context->device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(context->lightingRoot.ReleaseAndGetAddressOf())))) return false;
+			D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+			pipeline.pRootSignature = context->lightingRoot.Get();
+			pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+			if (FAILED(context->device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(context->lightingPipeline.GetAddressOf())))) return false;
+		}
+		TraceLight empty{};
+		const void* sources[] = {surfaces, triangles, lightCount ? lights : &empty};
+		const std::size_t lengths[] = {count * sizeof(SurfaceSample), triangleCount * sizeof(TriangleSurface), (lightCount ? lightCount : 1) * sizeof(TraceLight)};
+		Microsoft::WRL::ComPtr<ID3D12Resource> inputs[3];
+		D3D12_RANGE unread{};
+		for (unsigned index = 0; index < 3; ++index) {
+			inputs[index] = CreateBuffer(context, lengths[index], D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+			void* mapped = nullptr;
+			if (!inputs[index] || FAILED(inputs[index]->Map(0, &unread, &mapped))) return false;
+			std::memcpy(mapped, sources[index], lengths[index]);
+			inputs[index]->Unmap(0, nullptr);
+		}
+		auto result = CreateBuffer(context, count * sizeof(LightingResult), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		auto readback = CreateBuffer(context, count * sizeof(LightingResult), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
+		if (!result || !readback || FAILED(context->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) || FAILED(context->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), context->lightingPipeline.Get(), IID_PPV_ARGS(commands.GetAddressOf())))) return false;
+		commands->SetComputeRootSignature(context->lightingRoot.Get());
+		commands->SetComputeRootShaderResourceView(0, inputs[0]->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(1, geometry->scene->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(2, inputs[1]->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(3, inputs[2]->GetGPUVirtualAddress());
+		commands->SetComputeRootUnorderedAccessView(4, result->GetGPUVirtualAddress());
+		const std::uint32_t parameters[] = {static_cast<std::uint32_t>(lightCount), samples, seed, static_cast<std::uint32_t>(triangleCount), static_cast<std::uint32_t>(count)};
+		commands->SetComputeRoot32BitConstants(5, 5, parameters, 0);
+		commands->Dispatch(static_cast<UINT>((count + 63) / 64), 1, 1);
+		D3D12_RESOURCE_BARRIER barrier{};
+		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		barrier.Transition.pResource = result.Get();
+		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		commands->ResourceBarrier(1, &barrier);
+		commands->CopyResource(readback.Get(), result.Get());
+		if (FAILED(commands->Close())) return false;
+		ID3D12CommandList* submitted[] = {commands.Get()};
+		context->queue->ExecuteCommandLists(1, submitted);
+		const auto value = ++context->fenceValue;
+		if (FAILED(context->queue->Signal(context->fence.Get(), value)) || FAILED(context->fence->SetEventOnCompletion(value, context->completionEvent)) || WaitForSingleObject(context->completionEvent, INFINITE) != WAIT_OBJECT_0) return false;
+		void* mapped = nullptr;
+		D3D12_RANGE range{0, count * sizeof(LightingResult)};
+		if (FAILED(readback->Map(0, &range, &mapped))) return false;
+		std::memcpy(output, mapped, count * sizeof(LightingResult));
+		readback->Unmap(0, &unread);
+		return true;
+	}
+}
 
 namespace Sapphire::Graphics::Shaders {
 	inline const std::string materialBlendPreamble = R"(
@@ -129,7 +527,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string meshVertexPreparationSource = R"(
-	struct VertexInput { float3 position: TEXCOORD0; float3 normal: TEXCOORD1; float2 uv: TEXCOORD2; float4 color: TEXCOORD3;
+	struct VertexInput { float3 position: TEXCOORD0; float3 normal: TEXCOORD1; float2 uv: TEXCOORD2; float4 color: TEXCOORD3; float2 lightingUV: TEXCOORD8;
 		#if SKINNED
 		uint4 boneIndices: TEXCOORD4; float4 boneWeights: TEXCOORD5;
 		#endif
@@ -171,7 +569,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string vertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3;
+	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float2 lightingUV : TEXCOORD10;
 		#if SINGLE_LAYER
 		nointerpolation uint layerInstance : TEXCOORD9;
 		#endif
@@ -221,6 +619,7 @@ namespace Sapphire::Graphics::Shaders {
 		output.layerInstance = uniforms.layerParameters.x + instanceID;
 		#endif
 		output.uv = uv;
+		output.lightingUV = input.lightingUV;
 		output.color = color;
 		output.worldPosition = (mul(uniforms.model, float4(position, 1.0))).xyz;
 		output.worldNormal = normalize((mul(uniforms.normal, float4(localNormal, 0.0))).xyz);
@@ -236,6 +635,8 @@ namespace Sapphire::Graphics::Shaders {
 		float4 fogVolumeParameters; float4 fogSliceParameters; float4 fogScreenParameters; float4 fogViewParameters;
 		float4 cameraRight; float4 cameraUp; float4 cameraForward;
 		float4 ambientLight;
+		float4 lightInfo;
+		uint4 lightTiles;
 	};
 	float HeightFogProfileRay(float verticalDirection, float rayLength, FrameUniforms frame, float4 profile) {
 		float endDistance = min(rayLength, profile.w);
@@ -369,7 +770,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string fragmentShaderSource = fogCommonShaderSource + R"(
-	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3;
+	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float2 lightingUV : TEXCOORD10;
 		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 		nointerpolation uint layerInstance : TEXCOORD9;
 		#endif
@@ -386,6 +787,11 @@ namespace Sapphire::Graphics::Shaders {
 	#endif
 	ConstantBuffer<FragmentUniforms> uniforms : register(b0, space3);
 	ConstantBuffer<FrameUniforms> frame : register(b1, space3);
+	#define SAPPHIRE_LIGHT_REGISTER_INNER(slot) t##slot
+	#define SAPPHIRE_LIGHT_REGISTER(slot) SAPPHIRE_LIGHT_REGISTER_INNER(slot)
+	StructuredBuffer<SceneLight> sceneLights : register(SAPPHIRE_LIGHT_REGISTER(LIGHT_BUFFER_SLOT), space2);
+	StructuredBuffer<uint> lightTiles : register(SAPPHIRE_LIGHT_REGISTER(LIGHT_TILE_SLOT), space2);
+	StructuredBuffer<ShadowView> shadowViews : register(SAPPHIRE_LIGHT_REGISTER(SHADOW_VIEW_SLOT), space2);
 	MaterialTexture image : register(t0, space2);
 	SamplerState imageSampler : register(s0, space2);
 	MaterialTexture normalMap : register(t1, space2);
@@ -396,8 +802,14 @@ namespace Sapphire::Graphics::Shaders {
 	SamplerState aoSampler : register(s3, space2);
 	Texture3D<float4> fogVolumeMap : register(t4, space2);
 	SamplerState fogVolumeSampler : register(s4, space2);
+	Texture2D<float4> lightingMap : register(t5, space2);
+	SamplerState lightingSampler : register(s5, space2);
+	Texture2D<float4> shadowMaskMap : register(t6, space2);
+	Texture2DArray<float> cascadeShadowMap : register(t7, space2);
+	SamplerComparisonState shadowSampler : register(s7, space2);
+	Texture2DArray<float> localShadowMap : register(t8, space2);
 	#if CUSTOM_DEPTH_SURFACE
-	Texture2D<float> sceneDepth : register(t5, space2);
+	Texture2D<float> sceneDepth : register(t9, space2);
 	#endif
 	#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 	Texture2D<uint2> layerVisibility : register(SAPPHIRE_REGISTER(t, SINGLE_LAYER_VISIBILITY_SLOT), space2);
@@ -414,6 +826,7 @@ namespace Sapphire::Graphics::Shaders {
 		bool behindNearest = nearest.x != 0u && any(nearest != uint2(input.layerInstance, primitiveID));
 		#endif
 		uint materialFlags = uint(uniforms.lightingParameters.x);
+		if (!frontFacing) materialFlags &= ~128u;
 		bool twoSided = (materialFlags & 32u) != 0u;
 		float2 duvdx = ddx(input.uv);
 		float2 duvdy = ddy(input.uv);
@@ -502,6 +915,20 @@ namespace Sapphire::Graphics::Shaders {
 		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
 		float3 color = albedo * ambient * ao + surfaceRadiance;
+		float3 geometricNormal = cross(ddx(input.worldPosition), ddy(input.worldPosition));
+		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
+		if (dot(geometricNormal, normal) < 0.0) geometricNormal = -geometricNormal;
+		bool baked = (materialFlags & 128u) != 0u;
+		float4 shadowMask = float4(1.0, 1.0, 1.0, 1.0);
+		if (baked) {
+			color += DiffuseColor(albedo, uniforms.baseColor.a) * lightingMap.SampleLevel(lightingSampler, input.lightingUV, 0.0).rgb;
+			shadowMask = shadowMaskMap.SampleLevel(lightingSampler, input.lightingUV, 0.0);
+		}
+		bool tiled = frame.lightTiles.z != 0u;
+		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
+		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;
+		uint lightCount = tiled ? lightTiles[tile * 2u + 1u] : uint(frame.lightInfo.x);
+		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, uniforms.baseColor.a, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : lerp(color, frame.fogColor.rgb, fog);
 		return float4(EncodeColor(color, frame, input.position.xy), opacity);
@@ -525,6 +952,27 @@ namespace Sapphire::Graphics::Shaders {
 		if (input.color.a * SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a * opacity.x <= 0.0) discard;
 		return uint2(input.layerInstance, primitiveID);
 	}
+	)";
+
+	inline constexpr const char* lightingShaderPrelude = R"(
+	#define LIGHT_BUFFER(T) StructuredBuffer<T>
+	#define SHADOW_MAP Texture2DArray<float>
+	#define SHADOW_SAMPLER SamplerComparisonState
+	#define SHADOW_TAP(map, shadowSampler, uv, layer, depth) map.SampleCmpLevelZero(shadowSampler, float3(uv, float(layer)), depth)
+	#define LIGHT_MUL(matrix, value) mul(matrix, value)
+	)";
+
+	inline constexpr const char* shadowFragmentShaderSource = R"(
+	struct FragmentInput { float4 position : SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; };
+	#if ALPHA_MASKED
+	MaterialTexture image : register(t0, space2);
+	SamplerState imageSampler : register(s0, space2);
+	void main0(FragmentInput input) {
+		if (SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a < 0.5) discard;
+	}
+	#else
+	void main0() {}
+	#endif
 	)";
 
 	inline constexpr const char* vertexSource = R"(	struct Input { float3 position: TEXCOORD0; };

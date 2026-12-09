@@ -33,6 +33,8 @@ namespace Sapphire {
 
 	int App(const char* windowTitle, Scene& scene, float targetFPS = 0.0f, SDL_WindowFlags windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN) {
 		running = true;
+		const bool bakeLighting = SDL_getenv("SAPPHIRE_BAKE_LIGHTING") != nullptr;
+		if (bakeLighting) windowFlags = SDL_WINDOW_HIDDEN;
 		if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) { SDL_Log("Could not initialize SDL: %s", SDL_GetError()); return 1; }
 		if (!Audio::Initialize()) { SDL_Quit(); return 1; }
 
@@ -111,7 +113,11 @@ namespace Sapphire {
 			initializeObjects();
 			scene.SelectFirstCamera();
 			Physics::Initialize(scene);
-			Graphics::PrepareScene(scene);
+			if (bakeLighting) {
+				Graphics::BakeLighting(scene);
+				running = false;
+			}
+			else Graphics::PrepareScene(scene);
 			const Uint32 windowID = SDL_GetWindowID(window);
 			Uint64 previous_time = SDL_GetTicksNS();
 			while (running) {

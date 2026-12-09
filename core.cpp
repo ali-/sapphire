@@ -7,6 +7,7 @@
 #include <cmath>
 #include <complex>
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -397,6 +398,7 @@ namespace Sapphire {
 		public:
 			enum class Type { Directional, Point, Spot };
 			bool enabled = true;
+			bool isStatic = false;
 			Type type = Type::Directional;
 			Vector3 color{1.0f, 1.0f, 1.0f};
 			float intensity = 1.0f;
@@ -407,6 +409,9 @@ namespace Sapphire {
 			float outerSpotAngle = 30.0f;
 			bool castShadows = true;
 			float shadowBias = 0.04f;
+			auto LightingKey() const {
+				return std::tie(enabled, isStatic, type, color.x, color.y, color.z, intensity, range, radius, innerSpotAngle, outerSpotAngle, castShadows, shadowBias);
+			}
 	};
 
 	struct Bone {
@@ -624,6 +629,7 @@ namespace Sapphire {
 		Vector3 normal;
 		float uv[2];
 		float color[4]{1.0f, 1.0f, 1.0f, 1.0f};
+		float lightingUV[2]{};
 	};
 
 	struct MeshData;
@@ -1148,9 +1154,12 @@ namespace Sapphire {
 		float customData[4]{};
 	};
 
+	struct BakedLighting;
+
 	class Mesh : public Component {
 		public:
 			MeshData data;
+			std::shared_ptr<const BakedLighting> bakedLighting;
 			std::vector<MeshInstance> instances;
 			bool instanced = false;
 			Material material;
@@ -1205,13 +1214,29 @@ namespace Sapphire {
 		void Set(const Mesh& mesh) { revision = mesh.revision; vertices = mesh.data.vertices.data(); indices = mesh.data.indices.data(); skinWeights = mesh.data.skinWeights.data(); vertexCount = mesh.data.vertices.size(); indexCount = mesh.data.indices.size(); skinWeightCount = mesh.data.skinWeights.size(); }
 	};
 
+	struct LightingPage {
+		int resolution = 0;
+		std::vector<std::uint32_t> irradiance;
+		std::vector<std::uint32_t> shadowMask;
+	};
+
+	struct BakedLighting {
+		std::shared_ptr<const LightingPage> page;
+		MeshData sourceData;
+		std::uint64_t attachedRevision = 0;
+		std::vector<std::array<float, 2>> triangleUVs;
+	};
+
 	class Object {
 		public:
 			std::string name;
 			Object* parent = nullptr;
 			Scene* scene = nullptr;
 			Transform transform;
-			bool renderStatic = true;
+			bool isStatic = true;
+			bool& renderStatic = isStatic;
+			int mapResolution = 0;
+			std::shared_ptr<const BakedLighting> bakedLighting;
 			bool spatiallyLoaded = true;
 			bool worldPartitionedMesh = false;
 			bool worldPartitionCell = false;
@@ -1220,6 +1245,10 @@ namespace Sapphire {
 			Object* worldPartitionSourceObject = nullptr;
 			std::uint64_t transformGeneration = 0;
 			explicit Object(std::string name) : name(std::move(name)) {}
+			Object(const Object&) = delete;
+			Object& operator=(const Object&) = delete;
+			Object(Object&&) = delete;
+			Object& operator=(Object&&) = delete;
 			virtual void Initialize() {}
 			virtual void Update() {}
 			virtual void OnAnimatorIK() {}
@@ -1235,6 +1264,59 @@ namespace Sapphire {
 				for (auto* child : children) child->Delete();
 			}
 			bool LoadS3D(const std::string& fileName);
+
+			bool SetBakedLighting(std::shared_ptr<BakedLighting> lighting) {
+				try {
+					auto* mesh = GetComponent<Mesh>();
+					if (!mesh) return false;
+					const bool attached = bakedLighting && mesh->revision == bakedLighting->attachedRevision;
+					if (!lighting) {
+						if (attached) {
+							MeshData restored = bakedLighting->sourceData;
+							mesh->data = std::move(restored);
+							mesh->MarkDirty();
+						}
+						mesh->bakedLighting.reset();
+						bakedLighting.reset();
+						return true;
+					}
+					const auto& source = attached ? bakedLighting->sourceData : mesh->data;
+					if (source.indices.size() != lighting->triangleUVs.size() || source.indices.size() > UINT32_MAX || !source.skinWeights.empty()) return false;
+					MeshData expanded;
+					expanded.vertices.reserve(source.vertices.size());
+					expanded.indices.reserve(source.indices.size());
+					std::vector<std::vector<std::pair<std::uint64_t, std::uint32_t>>> variants(source.vertices.size());
+					for (std::size_t index = 0; index < source.indices.size(); ++index) {
+						const auto sourceIndex = source.indices[index];
+						if (sourceIndex >= source.vertices.size()) return false;
+						std::uint32_t u = 0, v = 0;
+						std::memcpy(&u, &lighting->triangleUVs[index][0], sizeof(u));
+						std::memcpy(&v, &lighting->triangleUVs[index][1], sizeof(v));
+						const std::uint64_t key = (static_cast<std::uint64_t>(u) << 32) | v;
+						auto& candidates = variants[sourceIndex];
+						auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& entry) { return entry.first == key; });
+						if (found == candidates.end()) {
+							if (expanded.vertices.size() >= UINT32_MAX) return false;
+							auto vertex = source.vertices[sourceIndex];
+							vertex.lightingUV[0] = lighting->triangleUVs[index][0];
+							vertex.lightingUV[1] = lighting->triangleUVs[index][1];
+							candidates.emplace_back(key, static_cast<std::uint32_t>(expanded.vertices.size()));
+							expanded.vertices.push_back(vertex);
+							found = candidates.end() - 1;
+						}
+						expanded.indices.push_back(found->second);
+					}
+					MeshData original = source;
+					mesh->data = std::move(expanded);
+					mesh->MarkDirty();
+					lighting->sourceData = std::move(original);
+					lighting->attachedRevision = mesh->revision;
+					mesh->bakedLighting = lighting;
+					bakedLighting = std::move(lighting);
+					return true;
+				}
+				catch (...) { return false; }
+			}
 
 			void UpdateWorldTransform() {
 				if (parent) parent->UpdateWorldTransform();
@@ -1883,6 +1965,7 @@ namespace Sapphire {
 					cellObject->scene = object->scene;
 					cellObject->transform = object->transform;
 					cellObject->renderStatic = true;
+					cellObject->mapResolution = object->mapResolution;
 					cellObject->worldPartitionCell = true;
 					cellObject->worldPartitionSourceObject = object.get();
 					Mesh& cellMesh = cellObject->AddComponent<Mesh>();
@@ -1893,6 +1976,7 @@ namespace Sapphire {
 					cellMesh.cullBackfaces = mesh->cullBackfaces;
 					cellMesh.vertexBoundsPadding = mesh->vertexBoundsPadding;
 					cellMesh.vertexAnimated = mesh->vertexAnimated;
+					cellMesh.bakedLighting = mesh->bakedLighting;
 					cells[key].members.push_back(object.get());
 					cells[key].members.push_back(cellObject.get());
 					const Math::Bounds cellMeshBoundsValue = cellData.bounds;
@@ -2096,8 +2180,32 @@ namespace Sapphire {
 			const std::vector<Object*>& RenderObjects() const { return residentRenderObjects; }
 	};
 
+	namespace Graphics {
+		void PrepareScene(Scene& scene);
+		void BakeLighting(Scene& scene);
+	}
+
 	class Scene {
 		public:
+			bool ValidateLighting();
+			void ClearLighting() {
+				bool changed = hasLightingState;
+				hasLightingState = false;
+				lightingMeshes.clear();
+				lightingLights.clear();
+				lightingChannels.clear();
+				for (auto& object : objects) {
+					if (!object->bakedLighting) continue;
+					changed = true;
+					if (object->SetBakedLighting(nullptr)) continue;
+					object->bakedLighting.reset();
+				}
+				if (changed) worldPartitioner.MarkDirty();
+			}
+			int LightingChannel(const Object* object) const {
+				const auto found = lightingChannels.find(object);
+				return found == lightingChannels.end() ? -2 : found->second;
+			}
 			Camera* activeCamera = nullptr;
 			Object* soundListener = nullptr;
 			Vector3 gravity{0.0f, 0.0f, -9.81f};
@@ -2106,6 +2214,7 @@ namespace Sapphire {
 			int partitionSize = 200;
 			float partitionBuffer = 1.50f;
 			int anisotropy = 0;
+			int mapResolution = 4096;
 			bool ambientLight = true;
 			Vector3 ambientLightColor{1.0f, 1.0f, 1.0f};
 			bool fogEnabled = false;
@@ -2179,13 +2288,16 @@ namespace Sapphire {
 
 			void CollectDeleted() {
 				std::size_t deletedCount = 0;
+				bool lightingDeleted = false;
 				for (auto& object : objects) if (object->deleteRequested) {
 					++deletedCount;
+					lightingDeleted = lightingDeleted || lightingChannels.count(object.get()) || object->bakedLighting;
 					if (activeCamera && activeCamera->owner == object.get()) activeCamera = nullptr;
 					if (soundListener == object.get()) soundListener = nullptr;
 					if (object->parent) object->SetParent(nullptr);
 				}
 				if (!deletedCount) return;
+				if (lightingDeleted) ClearLighting();
 				if (deletedCount > retiredObjects.max_size() - retiredObjects.size()) throw std::length_error("Retired object count exceeds supported range");
 				retiredObjects.reserve(retiredObjects.size() + deletedCount);
 				std::size_t destination = 0;
@@ -2208,6 +2320,26 @@ namespace Sapphire {
 			void ReleaseDeleted() { retiredObjects.clear(); }
 
 		private:
+			struct LightingMeshState {
+				Object* object = nullptr;
+				const Mesh* mesh = nullptr;
+				MeshRevision revision;
+				Vector3 position, rotation, scale;
+			};
+			struct LightingLightState {
+				Object* object = nullptr;
+				Light light;
+				Vector3 position, rotation;
+			};
+			std::vector<LightingMeshState> lightingMeshes;
+			std::vector<LightingLightState> lightingLights;
+			std::unordered_map<const Object*, int> lightingChannels;
+			bool hasLightingState = false;
+			bool CaptureLightingState();
+			bool BakeLighting(const std::filesystem::path& file);
+			bool LoadLighting(const std::filesystem::path& file);
+			friend void Graphics::PrepareScene(Scene& scene);
+			friend void Graphics::BakeLighting(Scene& scene);
 			std::vector<std::unique_ptr<Object>> objects;
 			std::vector<std::unique_ptr<Object>> retiredObjects;
 			bool appActive = false;
@@ -3072,6 +3204,23 @@ namespace Sapphire {
 			}
 			object->UpdateWorldTransform();
 			for (const auto& [key, value] : record.parameters) object->SetProperty<std::string>(key, value);
+			auto loadBoolean = [&](const char* property, bool& target) {
+				for (const auto& [key, value] : record.parameters) {
+					if (key != property) continue;
+					std::string normalized = value;
+					for (char& character : normalized) if (character >= 'A' && character <= 'Z') character += 'a' - 'A';
+					if (normalized == "true" || normalized == "1") target = true;
+					else if (normalized == "false" || normalized == "0") target = false;
+				}
+			};
+			if (record.type == 0) loadBoolean("isStatic", object->isStatic);
+			loadBoolean("objectIsStatic", object->isStatic);
+			for (const auto& [key, value] : record.parameters) {
+				if (key != "mapResolution") continue;
+				int resolution = 0;
+				const auto parsed = std::from_chars(value.data(), value.data() + value.size(), resolution);
+				if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && resolution >= 0) object->mapResolution = resolution;
+			}
 			if (record.type == 0) {
 				auto& model = models.at(record.source);
 				const bool lastReference = --remainingReferences.at(record.source) == 0;
@@ -3099,6 +3248,7 @@ namespace Sapphire {
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
+				loadBoolean("isStatic", light->isStatic);
 				for (const auto& [key, value] : record.parameters) {
 					if (key == "castShadows") {
 						if (value == "False" || value == "false" || value == "0") light->castShadows = false;

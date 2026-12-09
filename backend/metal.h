@@ -2,6 +2,331 @@
 #include <SDL3/SDL_gpu.h>
 #include <cstring>
 #include <string>
+#include <algorithm>
+#include <vector>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <new>
+#include <cstdint>
+#include <limits>
+#include <cmath>
+
+extern "C" id MTLCreateSystemDefaultDevice();
+
+namespace Sapphire::Graphics::RayTracing {
+	template <typename Result = void, typename... Arguments>
+	Result Send(id object, const char* selector, Arguments... arguments) {
+		return reinterpret_cast<Result (*)(id, SEL, Arguments...)>(objc_msgSend)(object, sel_registerName(selector), arguments...);
+	}
+
+	struct Context {
+		id device = nullptr;
+		id queue = nullptr;
+		id lightingPipeline = nullptr;
+		~Context() {
+			Send(lightingPipeline, "release");
+			Send(queue, "release");
+			Send(device, "release");
+		}
+	};
+
+	Context* CreateContext() {
+		Context* context = new (std::nothrow) Context{};
+		if (!context) return nullptr;
+		context->device = MTLCreateSystemDefaultDevice();
+		if (!context->device || !Send<bool>(context->device, "respondsToSelector:", sel_registerName("supportsRaytracing")) || !Send<bool>(context->device, "supportsRaytracing")) {
+			delete context;
+			return nullptr;
+		}
+		context->queue = Send<id>(context->device, "newCommandQueue");
+		if (!context->queue) {
+			delete context;
+			return nullptr;
+		}
+		return context;
+	}
+
+	void DestroyContext(Context* context) {
+		delete context;
+	}
+
+	struct Geometry {
+		id vertices = nullptr;
+		id indices = nullptr;
+		id structure = nullptr;
+		id instances = nullptr;
+		id structures = nullptr;
+		id scene = nullptr;
+		~Geometry() {
+			Send(scene, "release");
+			Send(structures, "release");
+			Send(instances, "release");
+			Send(structure, "release");
+			Send(indices, "release");
+			Send(vertices, "release");
+		}
+	};
+
+	struct BuildSizes { std::size_t structure, build, refit; };
+
+	BuildSizes StructureSizes(Context* context, id descriptor) {
+		BuildSizes sizes{};
+		#if defined(__x86_64__)
+		reinterpret_cast<void (*)(BuildSizes*, id, SEL, id)>(objc_msgSend_stret)(&sizes, context->device, sel_registerName("accelerationStructureSizesWithDescriptor:"), descriptor);
+		#else
+		sizes = Send<BuildSizes>(context->device, "accelerationStructureSizesWithDescriptor:", descriptor);
+		#endif
+		return sizes;
+	}
+
+	bool BuildStructure(Context* context, id descriptor, id& structure) {
+		const BuildSizes sizes = StructureSizes(context, descriptor);
+		if (!sizes.structure) return false;
+		structure = Send<id>(context->device, "newAccelerationStructureWithSize:", sizes.structure);
+		id scratch = sizes.build ? Send<id>(context->device, "newBufferWithLength:options:", sizes.build, std::size_t(32)) : id(nullptr);
+		id command = structure && scratch ? Send<id>(context->queue, "commandBuffer") : id(nullptr);
+		id encoder = Send<id>(command, "accelerationStructureCommandEncoder");
+		bool valid = encoder != nullptr;
+		if (valid) Send(encoder, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", structure, descriptor, scratch, std::size_t(0));
+		Send(encoder, "endEncoding");
+		if (valid) {
+			Send(command, "commit");
+			Send(command, "waitUntilCompleted");
+			valid = Send<std::size_t>(command, "status") == 4;
+		}
+		Send(scratch, "release");
+		return valid;
+	}
+
+	Geometry* CreateGeometry(Context* context, const float* positions, std::size_t vertexCount, const std::uint32_t* indices, std::size_t indexCount) {
+		if (!context || !positions || !indices || !vertexCount || !indexCount || indexCount % 3) return nullptr;
+		if (vertexCount > std::numeric_limits<std::size_t>::max() / (3 * sizeof(float)) || indexCount > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) return nullptr;
+		for (std::size_t index = 0; index < indexCount; ++index) if (indices[index] >= vertexCount) return nullptr;
+		for (std::size_t index = 0; index < vertexCount * 3; ++index) if (!std::isfinite(positions[index])) return nullptr;
+		id pool = Send<id>(reinterpret_cast<id>(objc_getClass("NSAutoreleasePool")), "new");
+		Geometry* geometry = new (std::nothrow) Geometry{};
+		bool valid = geometry != nullptr;
+		if (valid) {
+			geometry->vertices = Send<id>(context->device, "newBufferWithBytes:length:options:", positions, vertexCount * 3 * sizeof(float), std::size_t(0));
+			geometry->indices = Send<id>(context->device, "newBufferWithBytes:length:options:", indices, indexCount * sizeof(std::uint32_t), std::size_t(0));
+			valid = geometry->vertices && geometry->indices;
+		}
+		if (valid) {
+			id triangles = Send<id>(reinterpret_cast<id>(objc_getClass("MTLAccelerationStructureTriangleGeometryDescriptor")), "descriptor");
+			Send(triangles, "setVertexBuffer:", geometry->vertices);
+			Send(triangles, "setVertexStride:", std::size_t(3 * sizeof(float)));
+			Send(triangles, "setIndexBuffer:", geometry->indices);
+			Send(triangles, "setIndexType:", std::size_t(1));
+			Send(triangles, "setTriangleCount:", indexCount / 3);
+			id descriptor = Send<id>(reinterpret_cast<id>(objc_getClass("MTLPrimitiveAccelerationStructureDescriptor")), "descriptor");
+			Send(descriptor, "setGeometryDescriptors:", Send<id>(reinterpret_cast<id>(objc_getClass("NSArray")), "arrayWithObject:", triangles));
+			valid = BuildStructure(context, descriptor, geometry->structure);
+		}
+		if (valid) {
+			struct Descriptor {
+				float transform[12];
+				std::uint32_t options, mask, tableOffset, structureIndex;
+			};
+			static_assert(sizeof(Descriptor) == 64);
+			const Descriptor instance{{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, 0, 255, 0, 0};
+			geometry->instances = Send<id>(context->device, "newBufferWithBytes:length:options:", &instance, sizeof(instance), std::size_t(0));
+			geometry->structures = Send<id>(Send<id>(reinterpret_cast<id>(objc_getClass("NSArray")), "arrayWithObject:", geometry->structure), "retain");
+			valid = geometry->instances && geometry->structures;
+			if (valid) {
+				id descriptor = Send<id>(reinterpret_cast<id>(objc_getClass("MTLInstanceAccelerationStructureDescriptor")), "descriptor");
+				Send(descriptor, "setInstancedAccelerationStructures:", geometry->structures);
+				Send(descriptor, "setInstanceDescriptorBuffer:", geometry->instances);
+				Send(descriptor, "setInstanceDescriptorStride:", sizeof(Descriptor));
+				Send(descriptor, "setInstanceCount:", std::size_t(1));
+				valid = BuildStructure(context, descriptor, geometry->scene);
+			}
+		}
+		Send(pool, "drain");
+		if (valid) return geometry;
+		delete geometry;
+		return nullptr;
+	}
+
+	void DestroyGeometry(Geometry* geometry) {
+		delete geometry;
+	}
+
+	struct SurfaceSample {
+		float position[4];
+		float normal[4];
+	};
+
+	struct TriangleSurface {
+		float normal[4];
+		float diffuse[4];
+		float parameters[4];
+	};
+
+	struct TraceLight {
+		float positionRange[4];
+		float directionType[4];
+		float colorIntensity[4];
+		float shape[4];
+		std::uint32_t flags[4]{};
+	};
+
+	struct LightingResult {
+		float radiance[4];
+		float mask[4];
+	};
+
+	inline const char* lightingShaderSource = R"(
+	#include <metal_stdlib>
+	#include <metal_raytracing>
+	using namespace metal;
+	using namespace raytracing;
+	struct Surface { float4 position; float4 normal; };
+	struct Triangle { float4 normal; float4 diffuse; float4 parameters; };
+	struct Light { float4 positionRange; float4 directionType; float4 colorIntensity; float4 shape; uint4 flags; };
+	struct Result { float4 radiance; float4 mask; };
+	struct Parameters { uint lightCount; uint samples; uint seed; uint triangleCount; };
+	float Random(thread uint& state) {
+		state = state * 747796405u + 2891336453u;
+		uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+		return float((word >> 22u) ^ word) * (1.0 / 4294967296.0);
+	}
+	float3 Hemisphere(float3 n, thread uint& state) {
+		float a = 6.28318530718 * Random(state);
+		float r = sqrt(Random(state));
+		float3 tangent = normalize(cross(abs(n.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), n));
+		return tangent * (r * cos(a)) + cross(n,tangent) * (r * sin(a)) + n * sqrt(max(0.0,1.0-r*r));
+	}
+	float3 Direct(float3 position, float3 normal, device const Light* lights, uint lightCount, instance_acceleration_structure geometry, thread uint& state, thread float4& mask, bool primary) {
+		float3 result = 0.0;
+		float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
+		for (uint index = 0; index < lightCount; ++index) {
+			Light light = lights[index];
+			float3 toLight = light.positionRange.xyz - position;
+			float distance = length(toLight);
+			bool directional = light.directionType.w < 0.5;
+			float3 direction = directional ? -light.directionType.xyz : toLight / max(distance, 1e-6);
+			float attenuation = 1.0;
+			if (!directional) {
+				if (distance >= light.positionRange.w) continue;
+				float ratio = distance / light.positionRange.w;
+				float fade = max(1.0 - ratio * ratio * ratio * ratio, 0.0);
+				attenuation = fade * fade / max(distance * distance, max(light.shape.x * light.shape.x, 0.0001));
+				if (light.directionType.w > 1.5) {
+					float cosine = dot(light.directionType.xyz, -direction);
+					attenuation *= light.shape.y > light.shape.z ? smoothstep(light.shape.z, light.shape.y, cosine) : step(light.shape.z, cosine);
+				}
+			}
+			float cosine = dot(normal, direction);
+			if (cosine <= 0.0 || attenuation <= 0.0) continue;
+			if (light.shape.w > 0.5) {
+				float3 axis = normalize(cross(abs(direction.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), direction));
+				float angle = 6.28318530718 * Random(state);
+				float radius = sqrt(Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
+				float3 disk = axis * (radius * cos(angle)) + cross(direction, axis) * (radius * sin(angle));
+				ray shadow;
+				shadow.origin = position + normal * epsilon;
+				shadow.direction = directional ? normalize(direction + disk) : normalize(toLight + disk);
+				shadow.min_distance = 0.0;
+				shadow.max_distance = directional ? 1e20 : max(length(toLight + disk) - epsilon, epsilon);
+				intersector<triangle_data, instancing> visibility;
+				visibility.accept_any_intersection(true);
+				if (visibility.intersect(shadow, geometry).type != intersection_type::none) continue;
+			}
+			if (primary && light.flags.z < 4u) mask[light.flags.z] += 1.0;
+			result += light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * cosine * 0.31830988618);
+		}
+		return result;
+	}
+	kernel void traceLighting(device const Surface* surfaces [[buffer(0)]], device Result* output [[buffer(1)]], instance_acceleration_structure geometry [[buffer(2)]], device const Triangle* triangles [[buffer(3)]], device const Light* lights [[buffer(4)]], constant Parameters& parameters [[buffer(5)]], uint index [[thread_position_in_grid]]) {
+		uint state = (index + 1u) * 9781u ^ parameters.seed;
+		float3 accumulated = 0.0;
+		float4 mask = 0.0;
+		float3 startNormal = normalize(surfaces[index].normal.xyz);
+		for (uint sample = 0; sample < parameters.samples; ++sample) {
+			float3 position = surfaces[index].position.xyz;
+			float3 normal = startNormal;
+			float3 throughput = 1.0;
+			for (uint bounce = 0; bounce < 4; ++bounce) {
+				accumulated += throughput * Direct(position, normal, lights, parameters.lightCount, geometry, state, mask, bounce == 0);
+				if (bounce == 3) break;
+				float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
+				ray path;
+				path.origin = position + normal * epsilon;
+				path.direction = Hemisphere(normal, state);
+				path.min_distance = 0.0;
+				path.max_distance = 1e20;
+				intersector<triangle_data, instancing> tracer;
+				auto hit = tracer.intersect(path, geometry);
+				if (hit.type == intersection_type::none || hit.primitive_id >= parameters.triangleCount) break;
+				Triangle triangle = triangles[hit.primitive_id];
+				position = path.origin + path.direction * hit.distance;
+				normal = normalize(triangle.normal.xyz);
+				if (dot(normal, path.direction) > 0.0) normal = -normal;
+				float metallic = clamp(triangle.parameters.y, 0.0, 1.0);
+				float3 f0 = mix(float3(0.04), triangle.diffuse.rgb, metallic);
+				throughput *= (1.0 - f0) * (1.0 - metallic) * triangle.diffuse.rgb;
+				if (max(throughput.x, max(throughput.y, throughput.z)) <= 0.0) break;
+			}
+		}
+		output[index].radiance = float4(accumulated / float(parameters.samples), 1.0);
+		output[index].mask = mask / float(parameters.samples);
+	}
+	)";
+
+	bool TraceLighting(Context* context, Geometry* geometry, const SurfaceSample* surfaces, std::size_t count, const TriangleSurface* triangles, std::size_t triangleCount, const TraceLight* lights, std::size_t lightCount, std::uint32_t samples, std::uint32_t seed, LightingResult* output) {
+		if (!context || !geometry || !surfaces || !output || !count || !triangles || !triangleCount || !samples || (lightCount && !lights)) return false;
+		if (count > UINT32_MAX || triangleCount > UINT32_MAX || lightCount > UINT32_MAX || count > std::numeric_limits<std::size_t>::max() / sizeof(LightingResult) || triangleCount > std::numeric_limits<std::size_t>::max() / sizeof(TriangleSurface) || lightCount > std::numeric_limits<std::size_t>::max() / sizeof(TraceLight)) return false;
+		id pool = Send<id>(reinterpret_cast<id>(objc_getClass("NSAutoreleasePool")), "new");
+		if (!context->lightingPipeline) {
+			id text = Send<id>(reinterpret_cast<id>(objc_getClass("NSString")), "stringWithUTF8String:", lightingShaderSource);
+			id error = nullptr;
+			id library = Send<id>(context->device, "newLibraryWithSource:options:error:", text, id(nullptr), &error);
+			id name = Send<id>(reinterpret_cast<id>(objc_getClass("NSString")), "stringWithUTF8String:", "traceLighting");
+			id function = Send<id>(library, "newFunctionWithName:", name);
+			if (function) context->lightingPipeline = Send<id>(context->device, "newComputePipelineStateWithFunction:error:", function, &error);
+			Send(function, "release");
+			Send(library, "release");
+		}
+		TraceLight empty{};
+		id buffers[4] = {
+			Send<id>(context->device, "newBufferWithBytes:length:options:", surfaces, count * sizeof(SurfaceSample), std::size_t(0)),
+			Send<id>(context->device, "newBufferWithLength:options:", count * sizeof(LightingResult), std::size_t(0)),
+			Send<id>(context->device, "newBufferWithBytes:length:options:", triangles, triangleCount * sizeof(TriangleSurface), std::size_t(0)),
+			Send<id>(context->device, "newBufferWithBytes:length:options:", lightCount ? lights : &empty, (lightCount ? lightCount : 1) * sizeof(TraceLight), std::size_t(0))
+		};
+		id command = Send<id>(context->queue, "commandBuffer");
+		id encoder = Send<id>(command, "computeCommandEncoder");
+		bool valid = context->lightingPipeline && encoder && buffers[0] && buffers[1] && buffers[2] && buffers[3];
+		if (valid) {
+			Send(encoder, "setComputePipelineState:", context->lightingPipeline);
+			Send(encoder, "setBuffer:offset:atIndex:", buffers[0], std::size_t(0), std::size_t(0));
+			Send(encoder, "setBuffer:offset:atIndex:", buffers[1], std::size_t(0), std::size_t(1));
+			Send(encoder, "setAccelerationStructure:atBufferIndex:", geometry->scene, std::size_t(2));
+			Send(encoder, "useResource:usage:", geometry->structure, std::size_t(1));
+			Send(encoder, "setBuffer:offset:atIndex:", buffers[2], std::size_t(0), std::size_t(3));
+			Send(encoder, "setBuffer:offset:atIndex:", buffers[3], std::size_t(0), std::size_t(4));
+			const std::uint32_t parameters[] = {static_cast<std::uint32_t>(lightCount), samples, seed, static_cast<std::uint32_t>(triangleCount)};
+			Send(encoder, "setBytes:length:atIndex:", static_cast<const void*>(parameters), sizeof(parameters), std::size_t(5));
+			struct Size { std::size_t width, height, depth; };
+			const auto maximum = Send<std::size_t>(context->lightingPipeline, "maxTotalThreadsPerThreadgroup");
+			Send(encoder, "dispatchThreads:threadsPerThreadgroup:", Size{count, 1, 1}, Size{maximum < 64 ? maximum : 64, 1, 1});
+		}
+		Send(encoder, "endEncoding");
+		if (valid) {
+			Send(command, "commit");
+			Send(command, "waitUntilCompleted");
+			valid = Send<std::size_t>(command, "status") == 4;
+			if (valid) {
+				const void* data = Send<void*>(buffers[1], "contents");
+				valid = data != nullptr;
+				if (valid) std::memcpy(output, data, count * sizeof(LightingResult));
+			}
+		}
+		for (id buffer : buffers) Send(buffer, "release");
+		Send(pool, "drain");
+		return valid;
+	}
+}
 
 namespace Sapphire::Graphics {
 	struct GPUBackend { const char* driver; SDL_GPUShaderFormat shaderFormat; };
@@ -15,7 +340,7 @@ namespace Sapphire::Graphics {
 	static SDL_GPUTextureUsageFlags VisibilityTextureUsage() { return SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER; }
 	static void BindVisibilityTexture(SDL_GPURenderPass* pass, SDL_GPUTexture* texture, SDL_GPUSampler* sampler, bool hasDepthSurface) {
 		const SDL_GPUTextureSamplerBinding binding{texture, sampler};
-		SDL_BindGPUFragmentSamplers(pass, hasDepthSurface ? 6 : 5, &binding, 1);
+		SDL_BindGPUFragmentSamplers(pass, hasDepthSurface ? 10 : 9, &binding, 1);
 	}
 }
 
@@ -94,7 +419,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string meshVertexPreparationSource = R"(
-	struct VertexInput { float3 position [[attribute(0)]]; float3 normal [[attribute(1)]]; float2 uv [[attribute(2)]]; float4 color [[attribute(3)]];
+	struct VertexInput { float3 position [[attribute(0)]]; float3 normal [[attribute(1)]]; float2 uv [[attribute(2)]]; float4 color [[attribute(3)]]; float2 lightingUV [[attribute(8)]];
 		#if SKINNED
 		ushort4 boneIndices [[attribute(4)]]; float4 boneWeights [[attribute(5)]];
 		#endif
@@ -136,7 +461,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string vertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
-	struct VertexOutput { float4 position [[position]]; float2 uv; float4 color; float3 worldPosition; float3 worldNormal;
+	struct VertexOutput { float4 position [[position]]; float2 uv; float4 color; float3 worldPosition; float3 worldNormal; float2 lightingUV;
 		#if CUSTOM_FRAGMENT_NORMAL
 		float3 baseWorldPosition;
 		#endif
@@ -180,6 +505,7 @@ namespace Sapphire::Graphics::Shaders {
 		output.layerInstance = uniforms.layerParameters.x + instanceID;
 		#endif
 		output.uv = uv;
+		output.lightingUV = input.lightingUV;
 		output.color = color;
 		output.worldPosition = (uniforms.model * float4(position, 1.0)).xyz;
 		output.worldNormal = normalize((uniforms.normal * float4(localNormal, 0.0)).xyz);
@@ -195,6 +521,8 @@ namespace Sapphire::Graphics::Shaders {
 		float4 fogVolumeParameters; float4 fogSliceParameters; float4 fogScreenParameters; float4 fogViewParameters;
 		float4 cameraRight; float4 cameraUp; float4 cameraForward;
 		float4 ambientLight;
+		float4 lightInfo;
+		uint4 lightTiles;
 	};
 	float HeightFogProfileRay(float verticalDirection, float rayLength, constant FrameUniforms& frame, float4 profile) {
 		float endDistance = min(rayLength, profile.w);
@@ -314,7 +642,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string fragmentShaderSource = fogCommonShaderSource + R"(
-	struct FragmentInput { float4 position [[position]]; float2 uv; float4 color; float3 worldPosition; float3 worldNormal;
+	struct FragmentInput { float4 position [[position]]; float2 uv; float4 color; float3 worldPosition; float3 worldNormal; float2 lightingUV;
 		#if CUSTOM_FRAGMENT_NORMAL
 		float3 baseWorldPosition;
 		#endif
@@ -330,9 +658,16 @@ namespace Sapphire::Graphics::Shaders {
 	void ModifyFragmentNormal(thread float3& normal, float3 baseWorldPosition, float3 worldPosition, float2 uv, float time) {}
 	#endif
 	fragment float4 main0(FragmentInput input [[stage_in]], constant FragmentUniforms& uniforms [[buffer(0)]], constant FrameUniforms& frame [[buffer(1)]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]], MaterialTexture normalMap [[texture(1)]], sampler normalSampler [[sampler(1)]], MaterialTexture roughnessMap [[texture(2)]], sampler roughnessSampler [[sampler(2)]], MaterialTexture aoMap [[texture(3)]], sampler aoSampler [[sampler(3)]], texture3d<float> fogVolumeMap [[texture(4)]], sampler fogVolumeSampler [[sampler(4)]]
+	, texture2d<float> lightingMap [[texture(5)]], sampler lightingSampler [[sampler(5)]]
+	, texture2d<float> shadowMaskMap [[texture(6)]], sampler shadowMaskSampler [[sampler(6)]]
+	, depth2d_array<float> cascadeShadowMap [[texture(7)]], sampler shadowSampler [[sampler(7)]]
+	, depth2d_array<float> localShadowMap [[texture(8)]], sampler localShadowSampler [[sampler(8)]]
+	, device const SceneLight* sceneLights [[buffer(2)]]
+	, device const uint* lightTiles [[buffer(3)]]
+	, device const ShadowView* shadowViews [[buffer(4)]]
 	, bool frontFacing [[front_facing]]
 	#if CUSTOM_DEPTH_SURFACE
-	, depth2d<float> sceneDepth [[texture(5)]]
+	, depth2d<float> sceneDepth [[texture(9)]]
 	#endif
 	#ifdef SINGLE_LAYER_VISIBILITY_SLOT
 	, texture2d<uint, access::read> layerVisibility [[texture(SINGLE_LAYER_VISIBILITY_SLOT)]], uint primitiveID [[primitive_id]]
@@ -343,6 +678,7 @@ namespace Sapphire::Graphics::Shaders {
 		bool behindNearest = nearest.x != 0u && any(nearest != uint2(input.layerInstance, primitiveID));
 		#endif
 		uint materialFlags = uint(uniforms.lightingParameters.x);
+		if (!frontFacing) materialFlags &= ~128u;
 		bool twoSided = (materialFlags & 32u) != 0u;
 		float2 duvdx = dfdx(input.uv);
 		float2 duvdy = dfdy(input.uv);
@@ -432,6 +768,20 @@ namespace Sapphire::Graphics::Shaders {
 		float ao = (materialFlags & 4u) != 0u ? mix(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
 		float3 color = albedo * ambient * ao + surfaceRadiance;
+		float3 geometricNormal = cross(dfdx(input.worldPosition), dfdy(input.worldPosition));
+		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
+		if (dot(geometricNormal, normal) < 0.0) geometricNormal = -geometricNormal;
+		bool baked = (materialFlags & 128u) != 0u;
+		float4 shadowMask = float4(1.0);
+		if (baked) {
+			color += DiffuseColor(albedo, uniforms.baseColor.a) * lightingMap.sample(lightingSampler, input.lightingUV, level(0.0)).rgb;
+			shadowMask = shadowMaskMap.sample(lightingSampler, input.lightingUV, level(0.0));
+		}
+		bool tiled = frame.lightTiles.z != 0u;
+		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
+		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;
+		uint lightCount = tiled ? lightTiles[tile * 2u + 1u] : uint(frame.lightInfo.x);
+		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, uniforms.baseColor.a, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : mix(color, frame.fogColor.rgb, fog);
 		return float4(EncodeColor(color, frame, input.position.xy), opacity);
@@ -446,6 +796,27 @@ namespace Sapphire::Graphics::Shaders {
 		if (input.color.a * SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a * opacity.x <= 0.0) discard_fragment();
 		return uint2(input.layerInstance, primitiveID);
 	}
+	)";
+
+	inline constexpr const char* lightingShaderPrelude = R"(
+	#define LIGHT_BUFFER(T) device const T*
+	#define SHADOW_MAP depth2d_array<float>
+	#define SHADOW_SAMPLER sampler
+	#define SHADOW_TAP(map, shadowSampler, uv, layer, depth) map.sample_compare(shadowSampler, uv, layer, depth, level(0))
+	#define LIGHT_MUL(matrix, value) ((matrix) * (value))
+	)";
+
+	inline constexpr const char* shadowFragmentShaderSource = R"(
+	#include <metal_stdlib>
+	using namespace metal;
+	struct FragmentInput { float4 position [[position]]; float2 uv; float4 color; float3 worldNormal; };
+	#if ALPHA_MASKED
+	fragment void main0(FragmentInput input [[stage_in]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]]) {
+		if (SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a < 0.5) discard_fragment();
+	}
+	#else
+	fragment void main0() {}
+	#endif
 	)";
 
 	inline constexpr const char* vertexSource = R"(using namespace metal;
