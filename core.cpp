@@ -632,7 +632,7 @@ namespace Sapphire {
 	}
 
 	namespace Detail {
-		MeshData RectangularPlane(int columns, int rows, float alpha) {
+		MeshData RectangularPlane(int columns, int rows) {
 			MeshData mesh;
 			const int rowSize = columns + 1;
 			mesh.vertices.reserve(static_cast<std::size_t>(rowSize) * (rows + 1));
@@ -641,7 +641,7 @@ namespace Sapphire {
 				const float v = static_cast<float>(y) / rows;
 				for (int x = 0; x <= columns; ++x) {
 					const float u = static_cast<float>(x) / columns;
-					mesh.vertices.push_back({{u - 0.5f, v - 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {u, v}, {1.0f, 1.0f, 1.0f, alpha}});
+					mesh.vertices.push_back({{u - 0.5f, v - 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f}, {u, v}});
 				}
 			}
 			for (int y = 0; y < rows; ++y) for (int x = 0; x < columns; ++x) {
@@ -688,7 +688,7 @@ namespace Sapphire {
 		}
 		if (shape != Shape::Plane) return Mesh(Vector3{1.0f, 1.0f, 1.0f});
 		subdivisions = std::clamp(subdivisions, 1, 8192);
-		return Detail::RectangularPlane(subdivisions, subdivisions, 1.0f);
+		return Detail::RectangularPlane(subdivisions, subdivisions);
 	}
 
 	inline MeshData Primitive::Mesh(Vector3 size) const {
@@ -854,16 +854,14 @@ namespace Sapphire {
 		bool transparent = false;
 		bool unlit = false;
 		bool excludeFromSceneDepth = false;
-		bool singleLayer = false;
 		float opacity = 1.0f;
 		std::array<float, 16> customData{};
 
 		auto Key() const {
-			return std::tie(baseTexturePath, normalTexturePath, roughnessTexturePath, aoTexturePath, displacementTexturePath, displacementMaskTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, singleLayer, opacity, customData);
+			return std::tie(baseTexturePath, normalTexturePath, roughnessTexturePath, aoTexturePath, displacementTexturePath, displacementMaskTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
 		}
 
-		bool UsesSingleLayer() const { return transparent && singleLayer; }
-		bool HasShaderModifiers() const { return !vertexModifierSource.empty() || !fragmentNormalSource.empty() || !depthSurfaceSource.empty() || UsesSingleLayer(); }
+		bool HasShaderModifiers() const { return !vertexModifierSource.empty() || !fragmentNormalSource.empty() || !depthSurfaceSource.empty(); }
 		bool operator<(const Material& other) const { return Key() < other.Key(); }
 
 	};
@@ -2294,21 +2292,19 @@ namespace Sapphire {
 				};
 				const int columns = divisions(transform.scale.x);
 				const int rows = divisions(transform.scale.y);
-				const float surfaceOpacity = std::clamp(color.w, 0.0f, 1.0f);
-				MeshData data = Detail::RectangularPlane(columns, rows, surfaceOpacity);
+				MeshData data = Detail::RectangularPlane(columns, rows);
 				auto& mesh = AddComponent<Mesh>();
 				mesh.data = std::move(data);
-				mesh.material.transparent = surfaceOpacity < 1.0f;
-				mesh.material.singleLayer = true;
 				mesh.material.baseColor = {color.x, color.y, color.z};
-				mesh.material.roughness = 0.20f;
+				mesh.material.roughness = 0.05f;
 				mesh.material.depthSurfaceSource = Graphics::Shaders::waterSurfaceSource;
 				Graphics::EnsureGeneratedTexture("generated:water-spectrum", tile * 24, tile * 8, BakeSpectrum);
 				mesh.material.displacementTexturePath = "generated:water-spectrum";
 				mesh.material.normalTexturePath = mesh.material.displacementTexturePath;
 				mesh.material.displacementScale = 0.0f;
 				mesh.material.normalScale = 0.0f;
-				mesh.material.customData = {0.35f, 8.0f, foam ? 1.0f : 0.0f, 0.0f, windX, windY, chop};
+				mesh.material.customData = {0.35f, 0.0f, foam ? 1.0f : 0.0f, std::max(color.w, 0.0f), windX, windY, chop};
+				mesh.castShadows = false;
 				mesh.material.vertexModifierSource = Graphics::Shaders::waterVertexModifierSource;
 				auto& vertexSource = mesh.material.vertexModifierSource;
 				auto replaceMarker = [&](const char* marker, float value) {

@@ -241,12 +241,6 @@ namespace Sapphire::Graphics {
 		}
 		return shader;
 	}
-	static Uint32 VisibilitySamplerCount(Uint32 slot, bool) { return slot; }
-	static Uint32 VisibilityStorageCount(bool singleLayer) { return singleLayer; }
-	static SDL_GPUTextureUsageFlags VisibilityTextureUsage() { return SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ; }
-	static void BindVisibilityTexture(SDL_GPURenderPass* pass, SDL_GPUTexture* texture, SDL_GPUSampler*, bool) {
-		SDL_BindGPUFragmentStorageTextures(pass, 0, &texture, 1);
-	}
 }
 
 
@@ -568,9 +562,6 @@ namespace Sapphire::Graphics::Shaders {
 
 	inline const std::string vertexShaderSource = deformationShaderSource + meshVertexPreparationSource + R"(
 	struct VertexOutput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float2 lightingUV : TEXCOORD10;
-		#if SINGLE_LAYER
-		nointerpolation uint layerInstance : TEXCOORD9;
-		#endif
 		#if CUSTOM_FRAGMENT_NORMAL
 		float3 baseWorldPosition : TEXCOORD7;
 		#endif
@@ -578,7 +569,7 @@ namespace Sapphire::Graphics::Shaders {
 		float4 modifierData : TEXCOORD8;
 		#endif
 	};
-	struct ObjectUniforms { float4x4 mvp; float4x4 model; float4x4 normal; float4 displacementParameters; float4 uvTransform; float4 modifierTime; uint4 layerParameters; };
+	struct ObjectUniforms { float4x4 mvp; float4x4 model; float4x4 normal; float4 displacementParameters; float4 uvTransform; float4 modifierTime; };
 	ConstantBuffer<ObjectUniforms> uniforms : register(b0, space1);
 	MaterialTexture heightMap : register(t0, space0);
 	SamplerState heightSampler : register(s0, space0);
@@ -589,9 +580,6 @@ namespace Sapphire::Graphics::Shaders {
 	#endif
 	VertexOutput main0(VertexInput input
 
-	#if SINGLE_LAYER
-	, uint instanceID : SV_InstanceID
-	#endif
 	) {
 		VertexOutput output;
 		float2 uv;
@@ -613,9 +601,6 @@ namespace Sapphire::Graphics::Shaders {
 		ModifyVertex(position, localNormal, color, instanceData, uniforms.modifierTime.x, uniforms.model);
 		#endif
 		output.position = mul(uniforms.mvp, float4(position, 1.0));
-		#if SINGLE_LAYER
-		output.layerInstance = uniforms.layerParameters.x + instanceID;
-		#endif
 		output.uv = uv;
 		output.lightingUV = input.lightingUV;
 		output.color = color;
@@ -626,8 +611,6 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string fogCommonShaderSource = R"(
-	#define SAPPHIRE_JOIN_REGISTER(prefix, index) prefix ## index
-	#define SAPPHIRE_REGISTER(prefix, index) SAPPHIRE_JOIN_REGISTER(prefix, index)
 	struct FrameUniforms {
 		float4 cameraPosition; float4 modifierTime; float4 fogColor; float4 fogParameters; float4 fogHeightParameters;
 		float4 fogVolumeParameters; float4 fogSliceParameters; float4 fogScreenParameters; float4 fogViewParameters;
@@ -769,9 +752,6 @@ namespace Sapphire::Graphics::Shaders {
 
 	inline const std::string fragmentShaderSource = fogCommonShaderSource + R"(
 	struct FragmentInput { float4 position: SV_Position; float2 uv : TEXCOORD0; float4 color : TEXCOORD1; float3 worldPosition : TEXCOORD2; float3 worldNormal : TEXCOORD3; float2 lightingUV : TEXCOORD10;
-		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-		nointerpolation uint layerInstance : TEXCOORD9;
-		#endif
 		#if CUSTOM_FRAGMENT_NORMAL
 		float3 baseWorldPosition : TEXCOORD7;
 		#endif
@@ -808,21 +788,14 @@ namespace Sapphire::Graphics::Shaders {
 	Texture2DArray<float> localShadowMap : register(t8, space2);
 	#if CUSTOM_DEPTH_SURFACE
 	Texture2D<float> sceneDepth : register(t9, space2);
+	Texture2D<float4> sceneColor : register(t10, space2);
+	SamplerState sceneColorSampler : register(s10, space2);
+	float ViewDepth(float2 uv) {
+		float depth = sceneDepth.Load(int3(int2(saturate(uv) * (frame.fogScreenParameters.xy - 1.0)), 0));
+		return frame.fogViewParameters.z * frame.fogViewParameters.w / (frame.fogViewParameters.w - depth * (frame.fogViewParameters.w - frame.fogViewParameters.z));
+	}
 	#endif
-	#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-	Texture2D<uint2> layerVisibility : register(SAPPHIRE_REGISTER(t, SINGLE_LAYER_VISIBILITY_SLOT), space2);
-	#endif
-	float4 main0(FragmentInput input
-	, bool frontFacing : SV_IsFrontFace
-
-	#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-	, uint primitiveID : SV_PrimitiveID
-	#endif
-	) : SV_Target0 {
-		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-		uint2 nearest = layerVisibility.Load(int3(int2(input.position.xy), 0));
-		bool behindNearest = nearest.x != 0u && any(nearest != uint2(input.layerInstance, primitiveID));
-		#endif
+	float4 main0(FragmentInput input, bool frontFacing : SV_IsFrontFace) : SV_Target0 {
 		uint materialFlags = uint(uniforms.lightingParameters.x);
 		if (!frontFacing) materialFlags &= ~128u;
 		bool twoSided = (materialFlags & 32u) != 0u;
@@ -873,9 +846,6 @@ namespace Sapphire::Graphics::Shaders {
 			fogTransmittance = 1.0 - fog;
 		}
 		float opacity = input.color.a * texel.a * uniforms.lightingParameters.y;
-		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-		if (behindNearest && ((materialFlags & 16u) != 0u || (fog >= 1.0 && frame.fogVolumeParameters.x < 0.5))) discard;
-		#endif
 		if (fog >= 1.0 && frame.fogVolumeParameters.x < 0.5) return float4(EncodeColor(frame.fogColor.rgb, frame, input.position.xy), opacity);
 		if ((materialFlags & 16u) != 0u) {
 			float3 tint = input.color.rgb * uniforms.baseColor.rgb * texel.rgb;
@@ -888,26 +858,31 @@ namespace Sapphire::Graphics::Shaders {
 		view *= rsqrt(max(dot(view, view), 0.000001));
 		float3 surfaceRadiance = (0.0).xxx;
 		#if CUSTOM_DEPTH_SURFACE
-		float depth = sceneDepth.Load(int3(int2(input.position.xy), 0));
-		float opaqueDistance = -1.0;
-		if (depth < 1.0 && frame.cameraForward.w > 0.5) {
-			float nearClip = frame.fogViewParameters.z;
-			float farClip = frame.fogViewParameters.w;
-			float range = farClip - nearClip;
-			float opaqueViewDepth = nearClip * farClip / (farClip - depth * range);
-			float surfaceViewDepth = nearClip * farClip / (farClip - input.position.z * range);
-			opaqueDistance = max(opaqueViewDepth - surfaceViewDepth, 0.0) / max(dot(-view, frame.cameraForward.xyz), 0.0001);
-		}
-		ModifyDepthSurface(albedo, normal, roughness, surfaceRadiance, input.worldPosition, view, opaqueDistance, uniforms.customData, frame
+		float2 screenUV = input.position.xy / frame.fogScreenParameters.xy;
+		float surfaceViewDepth = frame.fogViewParameters.z * frame.fogViewParameters.w / (frame.fogViewParameters.w - input.position.z * (frame.fogViewParameters.w - frame.fogViewParameters.z));
+		float viewCosine = max(dot(-view, frame.cameraForward.xyz), 0.0001);
+		float opaqueDistance = max(ViewDepth(screenUV) - surfaceViewDepth, 0.0) / viewCosine;
+		float3 absorption = (0.0).xxx;
+		ModifyDepthSurface(albedo, normal, roughness, surfaceRadiance, absorption, input.worldPosition, view, opaqueDistance, uniforms.customData, frame
 		#ifdef SAMPLED_MODIFIER
 		, normalMap, normalSampler, input.modifierData
 		#endif
 		);
 		normal = normalize(normal);
 		roughness = clamp(roughness, 0.045, 1.0);
-		#endif
-		#ifdef SINGLE_LAYER_VISIBILITY_SLOT
-		if (behindNearest) discard;
+		float3 bend = normal - normalize(input.worldNormal);
+		float2 refracted = screenUV + float2(dot(bend, frame.cameraRight.xyz), -dot(bend, frame.cameraUp.xyz)) * (0.05 * saturate(opaqueDistance * 0.25));
+		float refractedDistance = (ViewDepth(refracted) - surfaceViewDepth) / viewCosine;
+		if (refractedDistance < 0.0) {
+			refracted = screenUV;
+			refractedDistance = opaqueDistance;
+		}
+		float3 behind = sceneColor.SampleLevel(sceneColorSampler, refracted, 0.0).rgb;
+		if (frame.fogHeightParameters.w < 0.5) behind = select(behind <= 0.04045, behind / 12.92, pow((behind + 0.055) / 1.055, 2.4));
+		float3 transmittance = exp(-absorption * refractedDistance);
+		float grazing = 1.0 - saturate(dot(normal, view));
+		float3 transmitted = behind * transmittance * (0.98 - 0.98 * grazing * grazing * grazing * grazing * grazing);
+		albedo *= 1.0 - transmittance;
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
 		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
@@ -929,26 +904,10 @@ namespace Sapphire::Graphics::Shaders {
 		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, uniforms.baseColor.a, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : lerp(color, frame.fogColor.rgb, fog);
+		#if CUSTOM_DEPTH_SURFACE
+		color += transmitted;
+		#endif
 		return float4(EncodeColor(color, frame, input.position.xy), opacity);
-	}
-	)";
-
-	inline constexpr const char* layerDepthFragmentShaderSource = R"(
-	// Match the vertex shader's register order up to layerInstance.
-	struct FragmentInput {
-		float4 position : SV_Position;
-		float2 uv : TEXCOORD0;
-		float4 color : TEXCOORD1;
-		float3 worldPosition : TEXCOORD2;
-		float3 worldNormal : TEXCOORD3;
-		nointerpolation uint layerInstance : TEXCOORD9;
-	};
-	cbuffer opacityBuffer : register(b0, space3) { float4 opacity; };
-	MaterialTexture image : register(t0, space2);
-	SamplerState imageSampler : register(s0, space2);
-	uint2 main0(FragmentInput input, uint primitiveID : SV_PrimitiveID) : SV_Target0 {
-		if (input.color.a * SAMPLE_SURFACE(image, imageSampler, input.uv, normalize(input.worldNormal), float2(0.0,0.0), float2(0.0,0.0), false).a * opacity.x <= 0.0) discard;
-		return uint2(input.layerInstance, primitiveID);
 	}
 	)";
 
@@ -1044,7 +1003,7 @@ namespace Sapphire::Graphics::Shaders {
 	)";
 
 	inline const std::string waterSurfaceSource = waterSpectrumSource + R"(
-	void ModifyDepthSurface(inout float3 albedo, inout float3 normal, inout float roughness, inout float3 radiance,
+	void ModifyDepthSurface(inout float3 albedo, inout float3 normal, inout float roughness, inout float3 radiance, inout float3 absorption,
 	float3 position, float3 view, float opaqueDistance, float4 parameters[4], FrameUniforms frame,
 	Texture2D<float4> atlas, SamplerState atlasSampler, float4 data) {
 		float4 shoreline = parameters[0];
@@ -1064,21 +1023,18 @@ namespace Sapphire::Graphics::Shaders {
 		float detail = 1.0 - smoothstep(2.0, 10.0, footprint);
 		normal = normalize(float3(xy * detail, max(waveNormal.z, 0.01)));
 		float rippleTime = frame.modifierTime.x;
-		float depth = opaqueDistance < 0.0 ? shoreline.y : opaqueDistance * max(abs(view.z), 0.25);
-		float shallows = 1.0 - smoothstep(0.0, shoreline.y, depth);
 		float3 waterColor = albedo;
-		albedo = lerp(albedo, sqrt(saturate(waterColor)), shallows * 0.58);
-
-		float contactFilter = fwidth(max(opaqueDistance, 0.0));
+		float contactFilter = fwidth(opaqueDistance);
 		float foam = 0.0;
-		if (shoreline.z > 0.5 && shoreline.x > 0.0 && opaqueDistance >= 0.0) {
+		if (shoreline.z > 0.5 && shoreline.x > 0.0) {
 			float pulse = sin(dot(position.xy, float2(3.2, 2.1)) - rippleTime * 4.0);
 			float breakup = sin(dot(position.xy, float2(-4.1, 3.3)) + rippleTime * 3.1);
 			float width = shoreline.x * (0.75 + 0.16 * pulse + 0.09 * breakup);
 			float contact = 1.0 - smoothstep(width * 0.35, width + min(contactFilter, width * 0.25), opaqueDistance);
 			foam = contact * (0.53 + 0.19 * pulse + 0.17 * breakup);
 		}
-		albedo = lerp(albedo, lerp(waterColor, (1.0).xxx, 0.48), foam);
+		albedo = lerp(waterColor * 0.25, lerp(waterColor, (1.0).xxx, 0.48), foam);
+		absorption = (1.0 - saturate(waterColor)) * shoreline.w + foam * 100.0;
 		roughness = lerp(roughness, 0.65, foam);
 		float grazing = 1.0 - saturate(dot(normal, view));
 		float grazingSquared = grazing * grazing;
