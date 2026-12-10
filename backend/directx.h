@@ -887,7 +887,11 @@ namespace Sapphire::Graphics::Shaders {
 		if (twoSided && !frontFacing) normal = -normal;
 		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
+		#if CUSTOM_DEPTH_SURFACE
+		float3 color = albedo * ambient * ao * 0.2 + surfaceRadiance;
+		#else
 		float3 color = albedo * ambient * ao + surfaceRadiance;
+		#endif
 		float3 geometricNormal = cross(ddx(input.worldPosition), ddy(input.worldPosition));
 		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
 		if (dot(geometricNormal, normal) < 0.0) geometricNormal = -geometricNormal;
@@ -1041,7 +1045,7 @@ namespace Sapphire::Graphics::Shaders {
 		float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
 		float horizon = 1.0 - saturate(reflect(-view, normal).z);
-		radiance = ambient * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam));
+		radiance = ambient * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam) * 0.2);
 	}
 	)";
 }

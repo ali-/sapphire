@@ -2296,7 +2296,7 @@ namespace Sapphire {
 				auto& mesh = AddComponent<Mesh>();
 				mesh.data = std::move(data);
 				mesh.material.baseColor = {color.x, color.y, color.z};
-				mesh.material.roughness = 0.05f;
+				mesh.material.roughness = 0.30f;
 				mesh.material.depthSurfaceSource = Graphics::Shaders::waterSurfaceSource;
 				Graphics::EnsureGeneratedTexture("generated:water-spectrum", tile * 24, tile * 8, BakeSpectrum);
 				mesh.material.displacementTexturePath = "generated:water-spectrum";
