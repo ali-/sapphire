@@ -74,6 +74,8 @@ namespace Sapphire::Graphics::RayTracing {
 		Microsoft::WRL::ComPtr<ID3D12Resource> indices;
 		Microsoft::WRL::ComPtr<ID3D12Resource> structure;
 		Microsoft::WRL::ComPtr<ID3D12Resource> scene;
+		Microsoft::WRL::ComPtr<ID3D12Resource> triangleBuffer;
+		Microsoft::WRL::ComPtr<ID3D12Resource> lightBuffer;
 	};
 
 	Microsoft::WRL::ComPtr<ID3D12Resource> CreateBuffer(Context* context, std::uint64_t size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
@@ -119,6 +121,7 @@ namespace Sapphire::Graphics::RayTracing {
 		geometry->indices->Unmap(0, nullptr);
 		D3D12_RAYTRACING_GEOMETRY_DESC triangles{};
 		triangles.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+		triangles.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
 		triangles.Triangles.VertexBuffer = {geometry->vertices->GetGPUVirtualAddress(), 3 * sizeof(float)};
 		triangles.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
 		triangles.Triangles.VertexCount = static_cast<UINT>(vertexCount);
@@ -305,11 +308,9 @@ namespace Sapphire::Graphics::RayTracing {
 					ray.Direction = direction;
 					ray.TMin = 0.0;
 					ray.TMax = distance;
-					RayQuery<RAY_FLAG_NONE> query;
+					RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
 					query.TraceRayInline(geometry, anyHit ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 255, ray);
-					while (query.Proceed()) {
-						if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) query.CommitNonOpaqueTriangleHit();
-					}
+					query.Proceed();
 					bool hit = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 					hitDistance = hit ? query.CommittedRayT() : -1.0;
 					primitive = hit ? query.CommittedPrimitiveIndex() : 0xffffffffu;
@@ -413,14 +414,17 @@ namespace Sapphire::Graphics::RayTracing {
 		TraceLight empty{};
 		const void* sources[] = {surfaces, triangles, lightCount ? lights : &empty};
 		const std::size_t lengths[] = {count * sizeof(SurfaceSample), triangleCount * sizeof(TriangleSurface), (lightCount ? lightCount : 1) * sizeof(TraceLight)};
-		Microsoft::WRL::ComPtr<ID3D12Resource> inputs[3];
+		Microsoft::WRL::ComPtr<ID3D12Resource> surfaceBuffer;
+		Microsoft::WRL::ComPtr<ID3D12Resource>* inputs[] = {&surfaceBuffer, &geometry->triangleBuffer, &geometry->lightBuffer};
 		D3D12_RANGE unread{};
 		for (unsigned index = 0; index < 3; ++index) {
-			inputs[index] = CreateBuffer(context, lengths[index], D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+			auto& input = *inputs[index];
+			if (input) continue;
+			input = CreateBuffer(context, lengths[index], D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 			void* mapped = nullptr;
-			if (!inputs[index] || FAILED(inputs[index]->Map(0, &unread, &mapped))) return false;
+			if (!input || FAILED(input->Map(0, &unread, &mapped))) return false;
 			std::memcpy(mapped, sources[index], lengths[index]);
-			inputs[index]->Unmap(0, nullptr);
+			input->Unmap(0, nullptr);
 		}
 		auto result = CreateBuffer(context, count * sizeof(LightingResult), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 		auto readback = CreateBuffer(context, count * sizeof(LightingResult), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -428,10 +432,10 @@ namespace Sapphire::Graphics::RayTracing {
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commands;
 		if (!result || !readback || FAILED(context->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))) || FAILED(context->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), context->lightingPipeline.Get(), IID_PPV_ARGS(commands.GetAddressOf())))) return false;
 		commands->SetComputeRootSignature(context->lightingRoot.Get());
-		commands->SetComputeRootShaderResourceView(0, inputs[0]->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(0, surfaceBuffer->GetGPUVirtualAddress());
 		commands->SetComputeRootShaderResourceView(1, geometry->scene->GetGPUVirtualAddress());
-		commands->SetComputeRootShaderResourceView(2, inputs[1]->GetGPUVirtualAddress());
-		commands->SetComputeRootShaderResourceView(3, inputs[2]->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(2, geometry->triangleBuffer->GetGPUVirtualAddress());
+		commands->SetComputeRootShaderResourceView(3, geometry->lightBuffer->GetGPUVirtualAddress());
 		commands->SetComputeRootUnorderedAccessView(4, result->GetGPUVirtualAddress());
 		const std::uint32_t parameters[] = {static_cast<std::uint32_t>(lightCount), samples, seed, static_cast<std::uint32_t>(triangleCount), static_cast<std::uint32_t>(count)};
 		commands->SetComputeRoot32BitConstants(5, 5, parameters, 0);
@@ -497,25 +501,19 @@ namespace Sapphire::Graphics::Shaders {
 	inline const std::string particleVertexModifierSource = "void ModifyVertex(inout float3 position, inout float3 normal, inout float4 color, float4 instanceData, float time, float4x4 model) { color *= instanceData; }";
 	inline const std::string deformationShaderSource = R"(
 	struct InstanceAxes { float3 x; float3 y; float3 z; };
-	InstanceAxes PrepareInstanceAxes(float3 degrees) {
-		float3 angle = degrees * 0.01745329252;
-		float3 cosine = cos(angle);
-		float3 sine = sin(angle);
-		float3 axisX = float3(cosine.z * cosine.y, sine.z * cosine.y, -sine.y);
-		float3 axisY = float3(cosine.z * sine.y * sine.x - sine.z * cosine.x, sine.z * sine.y * sine.x + cosine.z * cosine.x, cosine.y * sine.x);
-		float3 axisZ = float3(cosine.z * sine.y * cosine.x + sine.z * sine.x, sine.z * sine.y * cosine.x - cosine.z * sine.x, cosine.y * cosine.x);
-		InstanceAxes axes = {axisX, axisY, axisZ};
+	InstanceAxes PrepareInstanceAxes(float4 q) {
+		float3 d = q.xyz * 2.0;
+		float xx = q.x * d.x, yy = q.y * d.y, zz = q.z * d.z, xy = q.x * d.y, xz = q.x * d.z, yz = q.y * d.z, wx = q.w * d.x, wy = q.w * d.y, wz = q.w * d.z;
+		InstanceAxes axes = {float3(1.0 - yy - zz, xy + wz, xz - wy), float3(xy - wz, 1.0 - xx - zz, yz + wx), float3(xz + wy, yz - wx, 1.0 - xx - yy)};
 		return axes;
 	}
 	float3 InstanceRotate(float3 point, InstanceAxes axes) { return axes.x * point.x + axes.y * point.y + axes.z * point.z; }
-	float3 InstanceRotate(float3 point, float3 degrees) { return InstanceRotate(point, PrepareInstanceAxes(degrees)); }
 	float3 InstanceNormal(float3 normal, float3 scale, InstanceAxes axes) {
 		float3 inverseScale = select(abs(scale) > 0.0001, 1.0 / scale, 0.0);
 		float3 result = InstanceRotate(normal * inverseScale, axes);
 		float lengthSquared = dot(result, result);
 		return lengthSquared > 0.0 ? result * rsqrt(lengthSquared) : (0.0).xxx;
 	}
-	float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) { return InstanceNormal(normal, scale, PrepareInstanceAxes(rotation)); }
 
 	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, MaterialTexture heightMap, SamplerState heightSampler, MaterialTexture maskMap, SamplerState maskSampler) {
 		if (parameters.x != 0.0) position += normal * ((SAMPLE_SURFACE(heightMap, heightSampler, uv, MaterialWorldNormal(normal, model), float2(0.0,0.0), float2(0.0,0.0), false).r - 0.5) * SAMPLE_SURFACE(maskMap, maskSampler, uv, MaterialWorldNormal(normal, model), float2(0.0,0.0), float2(0.0,0.0), false).r * parameters.x);
@@ -532,7 +530,7 @@ namespace Sapphire::Graphics::Shaders {
 		uint4 boneIndices: TEXCOORD4; float4 boneWeights: TEXCOORD5;
 		#endif
 		#if INSTANCED
-		float3 instancePosition: TEXCOORD4; float3 instanceRotation: TEXCOORD5; float3 instanceScale: TEXCOORD6; float4 instanceData: TEXCOORD7;
+		float3 instancePosition: TEXCOORD4; float4 instanceRotation: TEXCOORD5; float3 instanceScale: TEXCOORD6; float4 instanceData: TEXCOORD7;
 		#endif
 	};
 	void PrepareVertex(VertexInput input, float4 uvTransform, float4 displacementParameters, float4x4 model,
@@ -1086,9 +1084,8 @@ namespace Sapphire::Graphics::Shaders {
 		float grazingSquared = grazing * grazing;
 		float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
-		float3 scatter = waterColor * ambient * (0.35 + 0.45 * shallows);
 		float horizon = 1.0 - saturate(reflect(-view, normal).z);
-		radiance = lerp(scatter, ambient * (0.4 + 0.6 * horizon), fresnel) * (1.0 - foam);
+		radiance = ambient * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam));
 	}
 	)";
 }

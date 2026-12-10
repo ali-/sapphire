@@ -90,7 +90,9 @@ namespace Sapphire::Graphics {
 		constexpr Uint32 maxFogDensityInputs = 4;
 		constexpr std::uint64_t maxFogDensityGridSamples = 1'048'576;
 		using CellKey = std::tuple<int, int, int>;
-
+		bool AlignedPath(std::string_view path) { return path.substr(0, 17) == "sapphire:aligned:"; }
+		bool BlendPath(std::string_view path) { return path.substr(0, 15) == "sapphire:blend:"; }
+		std::string TextureKey(bool srgb, bool mipmaps, bool blended, bool singleChannel, std::string_view path) { return std::string(srgb ? "color:" : "data:") + (mipmaps ? "mips:" : "single:") + (blended ? "blended:" : "masked:") + (singleChannel ? "r8:" : "rgba8:") + std::string(path); }
 
 		template <typename Pass, auto End>
 		struct PassOwner {
@@ -101,7 +103,6 @@ namespace Sapphire::Graphics {
 			~PassOwner() { if (pass) End(pass); }
 		};
 		using RenderPassOwner = PassOwner<SDL_GPURenderPass, SDL_EndGPURenderPass>;
-		using CopyPassOwner = PassOwner<SDL_GPUCopyPass, SDL_EndGPUCopyPass>;
 		using ComputePassOwner = PassOwner<SDL_GPUComputePass, SDL_EndGPUComputePass>;
 
 		struct GpuMesh;
@@ -244,6 +245,7 @@ namespace Sapphire::Graphics {
 			BufferTransferSlot instanceTransfer;
 			SDL_GPUBuffer* skinBuffer = nullptr;
 			std::vector<GpuMeshMaterial> materials;
+			bool materialsDirty = true;
 			Uint32 indexCount = 0;
 			Uint32 vertexCapacity = 0;
 			Uint32 indexCapacity = 0;
@@ -260,6 +262,14 @@ namespace Sapphire::Graphics {
 			std::uint64_t renderGeneration = 0;
 		};
 
+		struct GpuInstance {
+			float position[3];
+			float rotation[4];
+			float scale[3];
+			float customData[4];
+		};
+		std::vector<GpuInstance> instanceScratch;
+
 		struct GpuSkeleton {
 			SDL_GPUBuffer* poseBuffer = nullptr;
 			BufferTransferSlot poseTransfer;
@@ -272,7 +282,7 @@ namespace Sapphire::Graphics {
 			MeshRevision revision;
 			const Skeleton* skeleton = nullptr;
 			std::size_t boneCount = 0;
-			bool pairingValid = false, bindReady = false, poseReady = false;
+			bool pairingChecked = false, pairingValid = false, bindReady = false, poseReady = false;
 			std::uint64_t bindVersion = 0, globalVersion = 0;
 			std::vector<Bounds> boneBounds;
 			Bounds posedBounds = EmptyBounds();
@@ -373,7 +383,6 @@ namespace Sapphire::Graphics {
 		bool fogDensityGridSupported = false;
 		bool fogDensityLimitReported = false;
 		bool fogDensityFormatReported = false;
-		bool fogDensityUploadFailureReported = false;
 		bool volumetricFogSupported = false;
 		SDL_GPUGraphicsPipeline* colliderDebugPipeline = nullptr;
 		SDL_GPUBuffer* colliderDebugBuffer = nullptr;
@@ -400,10 +409,6 @@ namespace Sapphire::Graphics {
 		template <std::size_t Count> struct ShaderArrayOwner {
 			std::array<SDL_GPUShader*, Count> shaders{};
 			~ShaderArrayOwner() { for (auto* shader : shaders) if (shader) SDL_ReleaseGPUShader(gpuDevice, shader); }
-		};
-		struct PipelineOwner {
-			SDL_GPUGraphicsPipeline* pipeline;
-			~PipelineOwner() { if (pipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, pipeline); }
 		};
 		SDL_GPUGraphicsPipeline* ResolvePipeline(GpuMeshMaterial& material, MeshPass pass, bool cull);
 
@@ -467,7 +472,7 @@ namespace Sapphire::Graphics {
 			Transform observedTransform;
 			std::vector<std::shared_ptr<const Material>> observedMaterials;
 			std::vector<MeshSection> observedSections;
-			bool observedStatic = false, observedInstanced = false, observedCull = false, observedAnimated = false;
+			bool observedStatic = false, observedInstanced = false, observedCull = false, observedAnimated = false, observedCast = false, dataValid = false, sectionsValid = false;
 			Vector3 observedPadding;
 			Skeleton* observedSkeleton = nullptr;
 			bool batched = false;
@@ -516,14 +521,16 @@ namespace Sapphire::Graphics {
 
 		SDL_GPUTexture* CreateTextureResource(SDL_GPUDevice* device, const SDL_GPUTextureCreateInfo& info) {
 			SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &info);
-			if (!texture) throw std::runtime_error(std::string("Create GPU texture: ") + SDL_GetError());
+			if (!texture) {
+				SDL_Log("Create GPU texture: %s", SDL_GetError());
+				return nullptr;
+			}
 			std::uint64_t bytes = 0;
 			for (Uint32 level = 0; level < info.num_levels; ++level) {
 				const Uint32 layers = info.type == SDL_GPU_TEXTURETYPE_3D ? std::max(1u, info.layer_count_or_depth >> level) : info.layer_count_or_depth;
 				bytes += static_cast<std::uint64_t>(SDL_CalculateGPUTextureFormatSize(info.format, std::max(1u, info.width >> level), std::max(1u, info.height >> level), 1)) * layers;
 			}
-			try { TrackAllocation(texture, bytes * (1u << info.sample_count), true); }
-			catch (...) { SDL_ReleaseGPUTexture(device, texture); throw; }
+			TrackAllocation(texture, bytes * (1u << info.sample_count), true);
 			return texture;
 		}
 
@@ -537,12 +544,14 @@ namespace Sapphire::Graphics {
 			}
 		};
 
-		void CopyBufferUpload(SDL_GPUDevice* device, SDL_GPUCopyPass* pass, SDL_GPUBuffer* buffer, const void* data, Uint32 size, bool cycle, BufferTransferSlot* retained = nullptr) {
+		bool CopyBufferUpload(SDL_GPUDevice* device, SDL_GPUCopyPass* pass, SDL_GPUBuffer* buffer, const void* data, Uint32 size, bool cycle, BufferTransferSlot* retained = nullptr) {
+			if (!pass || !buffer) return false;
 			TransferBufferOwner temporary{device, nullptr};
 			SDL_GPUTransferBuffer* transfer;
 			if (retained) {
 				if (!retained->buffer || retained->capacity < size) {
 					auto* next = CreateTransferBuffer(device, size);
+					if (!next) return false;
 					if (retained->buffer) ReleaseTransferBuffer(device, retained->buffer);
 					retained->buffer = next;
 					retained->capacity = size;
@@ -550,14 +559,18 @@ namespace Sapphire::Graphics {
 				transfer = retained->buffer;
 			}
 			else { temporary.buffer = CreateTransferBuffer(device, size); transfer = temporary.buffer; }
-			void* mapped = SDL_MapGPUTransferBuffer(device, transfer, retained != nullptr);
-			if (!mapped) throw std::runtime_error(std::string("Map buffer transfer: ") + SDL_GetError());
+			void* mapped = transfer ? SDL_MapGPUTransferBuffer(device, transfer, retained != nullptr) : nullptr;
+			if (!mapped) {
+				SDL_Log("Map buffer transfer: %s", SDL_GetError());
+				return false;
+			}
 			std::memcpy(mapped, data, size);
 			SDL_UnmapGPUTransferBuffer(device, transfer);
 			SDL_GPUTransferBufferLocation source{transfer, 0};
 			SDL_GPUBufferRegion destination{buffer, 0, size};
 			SDL_UploadToGPUBuffer(pass, &source, &destination, cycle);
 			if (!retained) temporary.RetainForUpload();
+			return true;
 		}
 
 		void ReleaseUploadTransfers() {
@@ -584,9 +597,8 @@ namespace Sapphire::Graphics {
 
 		SDL_GPUCopyPass* BeginUploads() {
 			if (!uploadCommandBuffer) uploadCommandBuffer = SDL_AcquireGPUCommandBuffer(gpuDevice);
-			if (!uploadCommandBuffer) throw std::runtime_error(std::string("Acquire upload command buffer: ") + SDL_GetError());
-			if (!uploadPass) uploadPass = SDL_BeginGPUCopyPass(uploadCommandBuffer);
-			if (!uploadPass) throw std::runtime_error(std::string("Begin upload copy pass: ") + SDL_GetError());
+			if (uploadCommandBuffer && !uploadPass) uploadPass = SDL_BeginGPUCopyPass(uploadCommandBuffer);
+			if (!uploadPass) SDL_Log("Begin upload copy pass: %s", SDL_GetError());
 			return uploadPass;
 		}
 
@@ -604,31 +616,30 @@ namespace Sapphire::Graphics {
 			textureInfo.num_levels = 1;
 			textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
 			SDL_GPUTexture* texture = CreateTextureResource(gpuDevice, textureInfo);
-			TransferBufferOwner transfer{gpuDevice, nullptr};
-			try {
-				BeginUploadAccounting(static_cast<Uint32>(byteCount));
-				transfer.buffer = CreateTransferBuffer(gpuDevice, static_cast<Uint32>(byteCount));
-				void* mapped = SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false);
-				if (!mapped) throw std::runtime_error(std::string("Map fog density transfer buffer: ") + SDL_GetError());
-				std::memcpy(mapped, input.samples.data(), static_cast<std::size_t>(byteCount));
-				SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
-				SDL_GPUTextureTransferInfo source{};
-				source.transfer_buffer = transfer.buffer;
-				source.pixels_per_row = input.width;
-				source.rows_per_layer = input.heightSamples;
-				SDL_GPUTextureRegion destination{};
-				destination.texture = texture;
-				destination.w = input.width;
-				destination.h = input.heightSamples;
-				destination.d = input.depth;
-				SDL_UploadToGPUTexture(BeginUploads(), &source, &destination, false);
-				transfer.RetainForUpload();
-				return texture;
-			}
-			catch (...) {
+			if (!texture) return nullptr;
+			BeginUploadAccounting(static_cast<Uint32>(byteCount));
+			TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, static_cast<Uint32>(byteCount))};
+			void* mapped = transfer.buffer ? SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false) : nullptr;
+			SDL_GPUCopyPass* pass = mapped ? BeginUploads() : nullptr;
+			if (!pass) {
+				if (mapped) SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
 				ReleaseTexture(gpuDevice, texture);
-				throw;
+				return nullptr;
 			}
+			std::memcpy(mapped, input.samples.data(), static_cast<std::size_t>(byteCount));
+			SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
+			SDL_GPUTextureTransferInfo source{};
+			source.transfer_buffer = transfer.buffer;
+			source.pixels_per_row = input.width;
+			source.rows_per_layer = input.heightSamples;
+			SDL_GPUTextureRegion destination{};
+			destination.texture = texture;
+			destination.w = input.width;
+			destination.h = input.heightSamples;
+			destination.d = input.depth;
+			SDL_UploadToGPUTexture(pass, &source, &destination, false);
+			transfer.RetainForUpload();
+			return texture;
 		}
 
 		bool ValidFogDensityBounds(const Bounds& bounds) {
@@ -660,13 +671,7 @@ namespace Sapphire::Graphics {
 				return nullptr;
 			}
 			for (const float density : input.samples) if (!std::isfinite(density) || density < 0.0f) return nullptr;
-			SDL_GPUTexture* texture = nullptr;
-			try { texture = UploadFogDensityGrid(input); }
-			catch (const std::exception& error) {
-				if (!fogDensityUploadFailureReported) SDL_Log("Sampled fog density input upload failed: %s", error.what());
-				fogDensityUploadFailureReported = true;
-				return nullptr;
-			}
+			SDL_GPUTexture* texture = UploadFogDensityGrid(input);
 			if (!texture) return nullptr;
 			if (cached != fogDensityTextures.end()) {
 				if (cached->second.texture) ReleaseTexture(gpuDevice, cached->second.texture);
@@ -685,8 +690,6 @@ namespace Sapphire::Graphics {
 			return true;
 		}
 
-		bool SameVector(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
-		bool SameTRS(const Transform& a, const Transform& b) { return SameVector(a.position, b.position) && SameVector(a.rotation, b.rotation) && SameVector(TransformAccess::Scale(a), TransformAccess::Scale(b)); }
 		bool SameSections(const std::vector<MeshSection>& a, const std::vector<MeshSection>& b) {
 			if (a.size() != b.size()) return false;
 			for (std::size_t index = 0; index < a.size(); ++index) if (std::tie(a[index].firstIndex, a[index].indexCount, a[index].materialIndex) != std::tie(b[index].firstIndex, b[index].indexCount, b[index].materialIndex)) return false;
@@ -865,10 +868,10 @@ namespace Sapphire::Graphics {
 			if (inserted) {
 				gpu.source = &entry->first;
 				for (std::size_t index = 0; index < gpu.textures.size(); ++index) {
-					const bool blendedSurface = index == 2 && (entry->first[index].substr(0, 15) == "sapphire:blend:" || entry->first[index].substr(0, 17) == "sapphire:aligned:");
-					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 4, index == 0 && material.transparent, index >= 2 && index < 6 && !blendedSurface && material.baseTexturePath.substr(0, 17) != "sapphire:aligned:");
+					const bool blendedSurface = index == 2 && (BlendPath(entry->first[index]) || AlignedPath(entry->first[index]));
+					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 4, index == 0 && material.transparent, index >= 2 && index < 6 && !blendedSurface && !AlignedPath(material.baseTexturePath));
 					gpu.textures[index] = texture ? texture : whiteTexture;
-					if (!texture && material.baseTexturePath.substr(0, 17) == "sapphire:aligned:") gpu.valid = false;
+					if (!texture && AlignedPath(material.baseTexturePath)) gpu.valid = false;
 					if (texture && index > 0 && index < 5) gpu.flags |= 1u << (index - 1);
 					if (texture && blendedSurface) gpu.flags |= 64u;
 				}
@@ -906,11 +909,9 @@ namespace Sapphire::Graphics {
 			auto entry = lightingPages.find(page);
 			if (entry == lightingPages.end()) {
 				CachedLightingPage cached{bake->page};
-				try {
-					cached.irradiance = UploadTexture(gpuDevice, page->resolution, page->resolution, page->irradiance.data(), SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT, 4);
-					cached.mask = UploadTexture(gpuDevice, page->resolution, page->resolution, page->shadowMask.data(), SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4);
-				}
-				catch (...) {
+				cached.irradiance = UploadTexture(gpuDevice, page->resolution, page->resolution, page->irradiance.data(), SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT, 4);
+				cached.mask = UploadTexture(gpuDevice, page->resolution, page->resolution, page->shadowMask.data(), SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4);
+				if (!cached.irradiance || !cached.mask) {
 					ReleaseTexture(gpuDevice, cached.irradiance);
 					ReleaseTexture(gpuDevice, cached.mask);
 					return;
@@ -925,21 +926,22 @@ namespace Sapphire::Graphics {
 
 		GpuMesh& GetMesh(Mesh* mesh, std::uint64_t generation = 0);
 
-		SkinBoundsCache& ValidateSkinPairing(Mesh* mesh, Skeleton* skeleton) {
-			if (mesh->instanced) throw std::invalid_argument("Skinned meshes cannot be instanced");
-			if (!skeleton) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
+		SkinBoundsCache* ValidateSkinPairing(Mesh* mesh, Skeleton* skeleton) {
+			if (mesh->instanced || !skeleton) return nullptr;
 			auto& cache = skinBounds[mesh];
-			if (!cache.pairingValid || !cache.revision.Matches(*mesh) || cache.skeleton != skeleton || cache.boneCount != skeleton->bones.size()) {
-				mesh->data.Validate();
-				Detail::ValidateSkeletonIndices(mesh->data, *skeleton);
+			if (!cache.pairingChecked || !cache.revision.Matches(*mesh) || cache.skeleton != skeleton || cache.boneCount != skeleton->bones.size()) {
 				cache.revision.Set(*mesh); cache.skeleton = skeleton; cache.boneCount = skeleton->bones.size();
-				cache.pairingValid = true; cache.bindReady = false; cache.poseReady = false;
+				cache.pairingChecked = true; cache.bindReady = false; cache.poseReady = false;
+				cache.pairingValid = Detail::ValidateSkeletonIndices(mesh->data, *skeleton);
 			}
-			return cache;
+			return cache.pairingValid ? &cache : nullptr;
 		}
 
 		const Bounds& GetSkinnedBounds(Mesh* mesh, Skeleton* skeleton) {
-			auto& cache = ValidateSkinPairing(mesh, skeleton);
+			static const Bounds empty{};
+			auto* pairing = ValidateSkinPairing(mesh, skeleton);
+			if (!pairing) return empty;
+			auto& cache = *pairing;
 			const auto& inverseBind = skeleton->InverseBindMatrices();
 			const auto bindVersion = Detail::SkeletonAccess::BindVersion(*skeleton);
 			if (!cache.bindReady || cache.bindVersion != bindVersion) {
@@ -1069,7 +1071,7 @@ namespace Sapphire::Graphics {
 			}
 			staticBatches.resize(destination);
 
-			using GroupKey = std::tuple<Material, bool, bool, const LightingPage*>;
+			using GroupKey = std::tuple<Material, bool, bool, bool, const LightingPage*>;
 			using BatchKey = std::tuple<int, int, int, std::size_t>;
 			std::map<GroupKey, std::size_t> groups;
 			std::vector<GroupKey> groupData;
@@ -1102,7 +1104,7 @@ namespace Sapphire::Graphics {
 						const CellKey cell = scene.cellSize > 0 ? source.triangleCells[index / 3] : CellKey{};
 						if (!rebuildAll && !dirtyCells.count(cell)) continue;
 						if (sectionGroup == std::numeric_limits<std::size_t>::max()) {
-							const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->vertexAnimated, mesh->bakedLighting ? mesh->bakedLighting->page.get() : nullptr};
+							const GroupKey group{mesh->GetMaterial(section.materialIndex), mesh->cullBackfaces, mesh->vertexAnimated, mesh->castShadows, mesh->bakedLighting ? mesh->bakedLighting->page.get() : nullptr};
 							const auto [entry, inserted] = groups.try_emplace(group, groupData.size());
 							if (inserted) {
 								groupData.push_back(group);
@@ -1146,6 +1148,7 @@ namespace Sapphire::Graphics {
 				batch->mesh.material = std::get<0>(group);
 				batch->mesh.cullBackfaces = std::get<1>(group);
 				batch->mesh.vertexAnimated = std::get<2>(group);
+				batch->mesh.castShadows = std::get<3>(group);
 				batch->mesh.bakedLighting = groupLighting[std::get<3>(key)];
 				batch->cell = {std::get<0>(key), std::get<1>(key), std::get<2>(key)};
 				batch->owner = output.owner;
@@ -1154,7 +1157,7 @@ namespace Sapphire::Graphics {
 				batch->state.model = Identity(); batch->state.normal = Identity();
 				batch->state.cellX = std::get<0>(batch->cell); batch->state.cellY = std::get<1>(batch->cell); batch->state.cellZ = std::get<2>(batch->cell);
 				batch->state.bounds = output.bounds;
-				batch->state.staticCaster = !batch->mesh.vertexAnimated;
+				batch->state.staticCaster = batch->mesh.castShadows && !batch->mesh.vertexAnimated;
 				staticShadowChanges.push_back(output.bounds);
 				batch->state.gpu = &GetMesh(&batch->mesh);
 				batch->draw.state = &batch->state;
@@ -1167,37 +1170,27 @@ namespace Sapphire::Graphics {
 
 		SDL_GPUBuffer* UploadBuffer(SDL_GPUBufferUsageFlags usage, const void* data, Uint32 size, SDL_GPUBuffer* existing = nullptr, BufferTransferSlot* retained = nullptr) {
 			SDL_GPUBuffer* buffer = existing ? existing : CreateBuffer(gpuDevice, usage, size);
-			try {
-				BeginUploadAccounting(size);
-				CopyBufferUpload(gpuDevice, BeginUploads(), buffer, data, size, existing != nullptr, retained);
-				return buffer;
-			}
-			catch (...) {
-				if (!existing) ReleaseBuffer(gpuDevice, buffer);
-				throw;
-			}
+			BeginUploadAccounting(size);
+			if (CopyBufferUpload(gpuDevice, BeginUploads(), buffer, data, size, existing != nullptr, retained)) return buffer;
+			if (!existing) ReleaseBuffer(gpuDevice, buffer);
+			return nullptr;
 		}
 
 		void UploadMesh(const MeshData& mesh, GpuMesh& gpuMesh) {
 			const auto vertexBytes = mesh.vertices.size() * sizeof(MeshVertex);
 			const auto indexBytes = mesh.indices.size() * sizeof(std::uint32_t);
 			const auto skinBytes = mesh.skinWeights.size() * sizeof(SkinInfluence);
-			SDL_GPUBuffer* nextVertices = gpuMesh.vertexCapacity < vertexBytes ? nullptr : gpuMesh.vertexBuffer;
-			SDL_GPUBuffer* nextIndices = gpuMesh.indexCapacity < indexBytes ? nullptr : gpuMesh.indexBuffer;
-			SDL_GPUBuffer* nextSkin = skinBytes && gpuMesh.skinCapacity >= skinBytes ? gpuMesh.skinBuffer : nullptr;
-			const bool replaceVertices = !nextVertices;
-			const bool replaceIndices = !nextIndices;
-			const bool replaceSkin = !nextSkin;
-			try {
-				nextVertices = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh.vertices.data(), static_cast<Uint32>(vertexBytes), nextVertices);
-				nextIndices = UploadBuffer(SDL_GPU_BUFFERUSAGE_INDEX, mesh.indices.data(), static_cast<Uint32>(indexBytes), nextIndices);
-				if (skinBytes) nextSkin = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh.skinWeights.data(), static_cast<Uint32>(skinBytes), nextSkin);
-			}
-			catch (...) {
-				if (replaceVertices && nextVertices) ReleaseBuffer(gpuDevice, nextVertices);
-				if (replaceIndices && nextIndices) ReleaseBuffer(gpuDevice, nextIndices);
-				if (replaceSkin && nextSkin) ReleaseBuffer(gpuDevice, nextSkin);
-				throw;
+			const bool replaceVertices = gpuMesh.vertexCapacity < vertexBytes;
+			const bool replaceIndices = gpuMesh.indexCapacity < indexBytes;
+			const bool replaceSkin = !skinBytes || gpuMesh.skinCapacity < skinBytes;
+			SDL_GPUBuffer* nextVertices = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh.vertices.data(), static_cast<Uint32>(vertexBytes), replaceVertices ? nullptr : gpuMesh.vertexBuffer);
+			SDL_GPUBuffer* nextIndices = UploadBuffer(SDL_GPU_BUFFERUSAGE_INDEX, mesh.indices.data(), static_cast<Uint32>(indexBytes), replaceIndices ? nullptr : gpuMesh.indexBuffer);
+			SDL_GPUBuffer* nextSkin = skinBytes ? UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh.skinWeights.data(), static_cast<Uint32>(skinBytes), replaceSkin ? nullptr : gpuMesh.skinBuffer) : nullptr;
+			if (!nextVertices || !nextIndices || (skinBytes && !nextSkin)) {
+				if (replaceVertices) ReleaseBuffer(gpuDevice, nextVertices);
+				if (replaceIndices) ReleaseBuffer(gpuDevice, nextIndices);
+				if (replaceSkin) ReleaseBuffer(gpuDevice, nextSkin);
+				return;
 			}
 			if (replaceVertices) ReleaseBuffer(gpuDevice, gpuMesh.vertexBuffer);
 			if (replaceIndices) ReleaseBuffer(gpuDevice, gpuMesh.indexBuffer);
@@ -1243,20 +1236,17 @@ namespace Sapphire::Graphics {
 			textureInfo.layer_count_or_depth = slices;
 			textureInfo.num_levels = 1;
 			textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-			try {
-				SDL_GPUTexture* nextTexture = CreateTextureResource(gpuDevice, textureInfo);
-				if (fogVolumeTexture) ReleaseTexture(gpuDevice, fogVolumeTexture);
-				fogVolumeTexture = nextTexture;
-				fogGridWidth = width;
-				fogGridHeight = height;
-				fogGridSlices = slices;
-				return true;
-			}
-			catch (const std::exception& error) {
-				SDL_Log("Volumetric fog texture unavailable: %s", error.what());
+			SDL_GPUTexture* nextTexture = CreateTextureResource(gpuDevice, textureInfo);
+			if (!nextTexture) {
 				volumetricFogSupported = false;
 				return false;
 			}
+			if (fogVolumeTexture) ReleaseTexture(gpuDevice, fogVolumeTexture);
+			fogVolumeTexture = nextTexture;
+			fogGridWidth = width;
+			fogGridHeight = height;
+			fogGridSlices = slices;
+			return true;
 		}
 
 		bool MatchesMaterial(const GpuMaterial* gpu, const Material& material) {
@@ -1270,7 +1260,7 @@ namespace Sapphire::Graphics {
 			if (gpu.uniformsReady && gpu.mode == mode && gpu.preparedMasked == gpu.material->masked && (snapshot ? gpu.cachedMaterial == snapshot : gpu.cachedMaterial && gpu.cachedMaterial->Key() == material.Key())) return;
 			static const Material emptyMaterial;
 			const auto& previous = gpu.cachedMaterial ? *gpu.cachedMaterial : emptyMaterial;
-			const bool modeChanged = gpu.mode != mode || (previous.baseTexturePath != material.baseTexturePath && (previous.baseTexturePath.substr(0, 17) == "sapphire:aligned:" || material.baseTexturePath.substr(0, 17) == "sapphire:aligned:"));
+			const bool modeChanged = gpu.mode != mode || (previous.baseTexturePath != material.baseTexturePath && (AlignedPath(previous.baseTexturePath) || AlignedPath(material.baseTexturePath)));
 			const bool vertexChanged = modeChanged || previous.vertexModifierSource != material.vertexModifierSource;
 			const bool interfaceChanged = previous.fragmentNormalSource.empty() != material.fragmentNormalSource.empty() || gpu.preparedLayer != material.UsesSingleLayer();
 			if (vertexChanged || interfaceChanged) { gpu.mainVertex = nullptr; gpu.mainPipelines = {}; gpu.layerPipelines = {}; gpu.shadowPipelines = {}; }
@@ -1306,59 +1296,60 @@ namespace Sapphire::Graphics {
 			GpuMesh& gpuMesh = gpuMeshes.try_emplace(mesh).first->second;
 			if (generation && gpuMesh.renderGeneration == generation) return gpuMesh;
 			AcquireLightingPage(gpuMesh, mesh->bakedLighting);
-			const bool uploadGeometry = !gpuMesh.vertexBuffer || gpuMesh.geometryDirty;
-			if (!gpuMesh.cpuGeometryDiscarded && (mesh->data.vertices.empty() || mesh->data.indices.empty())) gpuMesh.indexCount = 0;
-			if (uploadGeometry && !mesh->data.vertices.empty() && !mesh->data.indices.empty()) {
-				mesh->Validate();
-				if (mesh->IsSkinned()) {
-					if (!mesh->owner || !mesh->owner->GetComponent<Skeleton>()) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
-					ValidateSkinPairing(mesh, mesh->owner->GetComponent<Skeleton>());
-				}
-				UploadMesh(mesh->data, gpuMesh);
+			if (mesh->data.vertices.empty() || mesh->data.indices.empty()) {
+				if (!gpuMesh.cpuGeometryDiscarded) gpuMesh.indexCount = 0;
 			}
+			else if (!gpuMesh.vertexBuffer || gpuMesh.geometryDirty) UploadMesh(mesh->data, gpuMesh);
 			const bool uploadInstances = gpuMesh.instanceSource != mesh->instances.data() || gpuMesh.instanceSourceCount != mesh->instances.size() || gpuMesh.instanceSourceRevision != mesh->instanceRevision || gpuMesh.instanceGeometryRevision != mesh->revision || gpuMesh.instanceSourceInstanced != mesh->instanced || !gpuMesh.instanceBuffer;
 			if (!mesh->instanced || mesh->instances.empty()) {
 				gpuMesh.uploadedInstanceCount = 0;
 				gpuMesh.instanceSourceInstanced = mesh->instanced;
 			}
-			if (mesh->instanced && !mesh->instances.empty() && uploadInstances) {
-				if (mesh->instances.size() > std::numeric_limits<Uint32>::max() / sizeof(MeshInstance)) throw std::length_error("Instances exceed GPU buffer size");
-				const Uint32 size = static_cast<Uint32>(mesh->instances.size() * sizeof(MeshInstance));
-				SDL_GPUBuffer* previous = gpuMesh.instanceBuffer;
-				SDL_GPUBuffer* reusable = gpuMesh.instanceCapacity >= size ? previous : nullptr;
-				SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, mesh->instances.data(), size, reusable, &gpuMesh.instanceTransfer);
-				if (!reusable) ReleaseBuffer(gpuDevice, previous);
-				gpuMesh.instanceBuffer = next;
-				gpuMesh.instanceCapacity = std::max(gpuMesh.instanceCapacity, size);
-				gpuMesh.instanceSource = mesh->instances.data();
-				gpuMesh.instanceSourceCount = mesh->instances.size();
-				gpuMesh.instanceSourceRevision = mesh->instanceRevision;
-				gpuMesh.instanceGeometryRevision = mesh->revision;
-				gpuMesh.instanceSourceInstanced = true;
-				gpuMesh.uploadedInstanceCount = static_cast<Uint32>(mesh->instances.size());
+			else if (uploadInstances && mesh->instances.size() <= std::numeric_limits<Uint32>::max() / sizeof(GpuInstance)) {
+				instanceScratch.resize(mesh->instances.size());
+				for (std::size_t index = 0; index < mesh->instances.size(); ++index) {
+					const auto& instance = mesh->instances[index];
+					const Vector4 rotation = Quaternion(instance.rotation);
+					instanceScratch[index] = {{instance.position.x, instance.position.y, instance.position.z}, {rotation.x, rotation.y, rotation.z, rotation.w}, {instance.scale.x, instance.scale.y, instance.scale.z}, {instance.customData[0], instance.customData[1], instance.customData[2], instance.customData[3]}};
+				}
+				const Uint32 size = static_cast<Uint32>(instanceScratch.size() * sizeof(GpuInstance));
+				SDL_GPUBuffer* reusable = gpuMesh.instanceCapacity >= size ? gpuMesh.instanceBuffer : nullptr;
+				if (SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, instanceScratch.data(), size, reusable, &gpuMesh.instanceTransfer)) {
+					if (!reusable) {
+						ReleaseBuffer(gpuDevice, gpuMesh.instanceBuffer);
+						gpuMesh.instanceCapacity = size;
+					}
+					gpuMesh.instanceBuffer = next;
+					gpuMesh.instanceSource = mesh->instances.data();
+					gpuMesh.instanceSourceCount = mesh->instances.size();
+					gpuMesh.instanceSourceRevision = mesh->instanceRevision;
+					gpuMesh.instanceGeometryRevision = mesh->revision;
+					gpuMesh.instanceSourceInstanced = true;
+					gpuMesh.uploadedInstanceCount = static_cast<Uint32>(mesh->instances.size());
+				}
 			}
 			const std::size_t materialCount = mesh->MaterialCount();
-			while (gpuMesh.materials.size() > materialCount) {
-				ReleaseMaterial(gpuMesh.materials.back().material);
-				gpuMesh.materials.pop_back();
-			}
-			gpuMesh.materials.resize(materialCount);
-			for (std::size_t index = 0; index < materialCount; ++index) {
-				auto& gpuMaterial = gpuMesh.materials[index];
-				const auto& material = mesh->GetMaterial(index);
-				if (!MatchesMaterial(gpuMaterial.material, material)) {
-					GpuMaterial* next = AcquireMaterial(material);
-					ReleaseMaterial(gpuMaterial.material);
-					gpuMaterial.material = next;
-					gpuMaterial.uniformsReady = false;
+			if (gpuMesh.materialsDirty || gpuMesh.materials.size() != materialCount) {
+				gpuMesh.materialsDirty = false;
+				while (gpuMesh.materials.size() > materialCount) {
+					ReleaseMaterial(gpuMesh.materials.back().material);
+					gpuMesh.materials.pop_back();
 				}
-				std::shared_ptr<const Material> snapshot;
-				if (mesh->owner) {
-					const auto source = meshSources.find(mesh->owner);
-					if (source != meshSources.end() && source->second.mesh == mesh && index < source->second.observedMaterials.size()) snapshot = source->second.observedMaterials[index];
+				gpuMesh.materials.resize(materialCount);
+				const auto source = mesh->owner ? meshSources.find(mesh->owner) : meshSources.end();
+				const bool snapshots = source != meshSources.end() && source->second.mesh == mesh;
+				for (std::size_t index = 0; index < materialCount; ++index) {
+					auto& gpuMaterial = gpuMesh.materials[index];
+					const auto& material = mesh->GetMaterial(index);
+					if (!MatchesMaterial(gpuMaterial.material, material)) {
+						GpuMaterial* next = AcquireMaterial(material);
+						ReleaseMaterial(gpuMaterial.material);
+						gpuMaterial.material = next;
+						gpuMaterial.uniformsReady = false;
+					}
+					PrepareMaterial(gpuMaterial, material, mesh->IsSkinned() ? 2 : mesh->instanced ? 1 : 0, snapshots && index < source->second.observedMaterials.size() ? source->second.observedMaterials[index] : nullptr);
+					gpuMaterial.sortKey = (gpuMaterial.material->masked ? 2 : 0) + (mesh->cullBackfaces ? 1 : 0);
 				}
-				PrepareMaterial(gpuMaterial, material, mesh->IsSkinned() ? 2 : mesh->instanced ? 1 : 0, snapshot);
-				gpuMaterial.sortKey = (gpuMaterial.material->masked ? 2 : 0) + (mesh->cullBackfaces ? 1 : 0);
 			}
 			gpuMesh.renderGeneration = generation;
 			return gpuMesh;
@@ -1368,16 +1359,16 @@ namespace Sapphire::Graphics {
 			GpuSkeleton& gpuSkeleton = gpuSkeletons[skeleton];
 			const auto& matrices = skeleton->PoseMatrices();
 			const auto versions = Detail::SkeletonAccess::PaletteVersions(*skeleton);
-			if (gpuSkeleton.paletteVersions == versions && gpuSkeleton.poseBuffer) return gpuSkeleton;
-			if (matrices.empty()) throw std::invalid_argument("Skinned meshes require a skeleton with bones");
-			const Uint64 bytes = matrices.size() * sizeof(Math::Matrix4);
-			if (bytes > std::numeric_limits<Uint32>::max()) throw std::length_error("Skeleton pose exceeds GPU buffer size");
-			const Uint32 size = static_cast<Uint32>(bytes);
+			if ((gpuSkeleton.paletteVersions == versions && gpuSkeleton.poseBuffer) || matrices.empty()) return gpuSkeleton;
+			const Uint32 size = static_cast<Uint32>(matrices.size() * sizeof(Math::Matrix4));
 			SDL_GPUBuffer* reusable = gpuSkeleton.poseCapacity >= size ? gpuSkeleton.poseBuffer : nullptr;
 			SDL_GPUBuffer* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, matrices.data(), size, reusable, &gpuSkeleton.poseTransfer);
-			if (!reusable) ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
+			if (!next) return gpuSkeleton;
+			if (!reusable) {
+				ReleaseBuffer(gpuDevice, gpuSkeleton.poseBuffer);
+				gpuSkeleton.poseCapacity = size;
+			}
 			gpuSkeleton.poseBuffer = next;
-			gpuSkeleton.poseCapacity = std::max(gpuSkeleton.poseCapacity, size);
 			gpuSkeleton.paletteVersions = versions;
 			return gpuSkeleton;
 		}
@@ -1408,7 +1399,7 @@ namespace Sapphire::Graphics {
 			if (updates.empty()) return false;
 			for (const auto& update : updates) {
 				update.first->mesh.material = *update.second;
-				GetMesh(&update.first->mesh);
+				gpuMeshes[&update.first->mesh].materialsDirty = true;
 			}
 			return true;
 		}
@@ -1417,7 +1408,6 @@ namespace Sapphire::Graphics {
 			Mesh* mesh = object.GetComponent<Mesh>();
 			if (!mesh) return nullptr;
 			Skeleton* skeleton = mesh->IsSkinned() ? object.GetComponent<Skeleton>() : nullptr;
-			if (mesh->IsSkinned() && (!skeleton || mesh->instanced)) throw std::invalid_argument(!skeleton ? "Skinned meshes require a skeleton on the same object" : "Skinned meshes cannot be instanced");
 			sceneTriangleCount += mesh->data.indices.size() / 3 * (mesh->instanced ? mesh->instances.size() : 1);
 			auto [entry, inserted] = meshSources.try_emplace(&object);
 			auto& source = entry->second;
@@ -1428,8 +1418,8 @@ namespace Sapphire::Graphics {
 			const bool transformChanged = inserted || !SameTRS(source.observedTransform, object.transform);
 			const bool instancesChanged = meshChanged || source.observedInstanced != mesh->instanced || source.instanceData != mesh->instances.data() || source.instanceCount != mesh->instances.size() || source.instanceRevision != mesh->instanceRevision || source.instanceGeometryRevision != mesh->revision;
 			const bool sectionsChanged = inserted || !SameSections(source.observedSections, mesh->sections);
-			const bool paddingChanged = inserted || !SameVector(source.observedPadding, mesh->vertexBoundsPadding);
-			const bool flagsChanged = inserted || source.observedStatic != object.renderStatic || source.observedInstanced != mesh->instanced || source.observedCull != mesh->cullBackfaces || source.observedAnimated != mesh->vertexAnimated;
+			const bool paddingChanged = inserted || !Same(source.observedPadding, mesh->vertexBoundsPadding);
+			const bool flagsChanged = inserted || source.observedStatic != object.renderStatic || source.observedInstanced != mesh->instanced || source.observedCull != mesh->cullBackfaces || source.observedAnimated != mesh->vertexAnimated || source.observedCast != mesh->castShadows;
 			bool materialsChanged = inserted || source.observedMaterials.size() != mesh->MaterialCount();
 			bool displacementChanged = materialsChanged;
 			if (!materialsChanged) for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) {
@@ -1438,18 +1428,19 @@ namespace Sapphire::Graphics {
 				materialsChanged = true;
 				displacementChanged = displacementChanged || before.displacementTexturePath != after.displacementTexturePath || before.displacementScale != after.displacementScale;
 			}
+			if (geometryChanged) source.dataValid = mesh->data.Validate();
+			if (geometryChanged || sectionsChanged || materialsChanged) source.sectionsValid = Mesh::ValidateSections(mesh->data.indices.size(), mesh->materials.size(), mesh->sections);
+			const bool valid = source.dataValid && source.sectionsValid && (!mesh->IsSkinned() || ValidateSkinPairing(mesh, skeleton));
 			const bool pairingChanged = geometryChanged || source.observedSkeleton != skeleton;
 			const bool spatialChanged = geometryChanged || transformChanged;
-			const bool batched = object.renderStatic && !mesh->instanced && IsBatchable(*mesh);
+			const bool batched = valid && object.renderStatic && !mesh->instanced && IsBatchable(*mesh);
 			const bool batchChanged = source.batched != batched || (batched && (geometryChanged || transformChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged || rebuildAll));
 			bool reusedBatchMaterial = false;
 			if (source.batched && batched && materialsChanged && !rebuildAll && !spatialChanged && !sectionsChanged && !flagsChanged && !paddingChanged) reusedBatchMaterial = UpdateBatchMaterial(object, *mesh, source);
 			if (batchChanged && !reusedBatchMaterial) dirtyCells.insert(source.cells.begin(), source.cells.end());
-			if (geometryChanged) mesh->Validate();
-			else if (sectionsChanged || materialsChanged) mesh->ValidateSections();
 			if (source.mesh && (meshChanged || source.batched != batched)) ReleaseMesh(source.mesh);
 			else if (!batched && geometryChanged) ReleaseMesh(mesh, true);
-			if (mesh->IsSkinned()) ValidateSkinPairing(mesh, skeleton);
+			if (materialsChanged || flagsChanged || geometryChanged) if (const auto gpu = gpuMeshes.find(mesh); gpu != gpuMeshes.end()) gpu->second.materialsDirty = true;
 			if (geometryChanged || instancesChanged || paddingChanged || displacementChanged) meshBounds.erase(mesh);
 			if (geometryChanged && batched) { geometryBounds.erase(mesh); skinBounds.erase(mesh); }
 			if (pairingChanged || spatialChanged || instancesChanged || sectionsChanged || flagsChanged || paddingChanged || materialsChanged) source.drawReady = false;
@@ -1463,26 +1454,26 @@ namespace Sapphire::Graphics {
 			source.geometry.Set(*mesh); source.observedTransform = object.transform;
 			if (materialsChanged) {
 				source.observedMaterials.resize(mesh->MaterialCount());
-				for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) if (!source.observedMaterials[index] || source.observedMaterials[index]->Key() != mesh->GetMaterial(index).Key()) source.observedMaterials[index] = std::make_shared<Material>(mesh->GetMaterial(index));
+				for (std::size_t index = 0; index < mesh->MaterialCount(); ++index) source.observedMaterials[index] = std::make_shared<Material>(mesh->GetMaterial(index));
 			}
 			if (sectionsChanged) source.observedSections = mesh->sections;
-			source.observedStatic = object.renderStatic; source.observedInstanced = mesh->instanced; source.observedCull = mesh->cullBackfaces; source.observedAnimated = mesh->vertexAnimated;
+			source.observedStatic = object.renderStatic; source.observedInstanced = mesh->instanced; source.observedCull = mesh->cullBackfaces; source.observedAnimated = mesh->vertexAnimated; source.observedCast = mesh->castShadows;
 			source.observedPadding = mesh->vertexBoundsPadding; source.observedSkeleton = skeleton;
 			source.instanceData = mesh->instances.data(); source.instanceCount = mesh->instances.size(); source.instanceRevision = mesh->instanceRevision; source.instanceGeometryRevision = mesh->revision;
-			return &source;
+			return valid ? &source : nullptr;
 		}
 
 		void UpdateSceneResources(Scene& scene) {
 			renderItems.clear(); visibleItems.clear();
-			scene.UpdateWorldPartition();
 			const bool rebuildAll = batchCellSize != scene.cellSize;
 			dirtyCells.swap(pendingDirtyCells);
 			pendingDirtyCells.clear();
 			sceneTriangleCount = 0;
 			for (auto& [object, source] : meshSources) source.seen = false;
 			meshEntries.clear();
-			for (auto* object : scene.ResidentRenderObjects()) {
-				if (auto* source = UpdateMeshSource(*object, scene.cellSize, rebuildAll)) meshEntries.push_back({object, source});
+			for (const auto& object : scene.Objects()) {
+				if (!object->initializedForApp) continue;
+				if (auto* source = UpdateMeshSource(*object, scene.cellSize, rebuildAll)) meshEntries.push_back({object.get(), source});
 			}
 			for (auto entry = meshSources.begin(); entry != meshSources.end();) {
 				if (!entry->second.seen) {
@@ -1534,11 +1525,11 @@ namespace Sapphire::Graphics {
 	}
 
 	SDL_GPUTexture* UploadTexture(SDL_GPUDevice* gpuDevice, int width, int height, const void* pixels, SDL_GPUTextureFormat format, Uint32 stride, Uint32 rowPitch, bool mipmaps, bool masked, bool blended) {
-		if (width <= 0 || height <= 0 || !pixels || !stride) throw std::invalid_argument("Invalid texture upload");
-		const std::uint64_t checkedRowBytes = static_cast<std::uint64_t>(width) * stride;
-		if (SDL_CalculateGPUTextureFormatSize(format, static_cast<Uint32>(width), 1, 1) != checkedRowBytes) throw std::invalid_argument("Texture stride does not match format");
-		if (checkedRowBytes > std::numeric_limits<Uint32>::max() || (rowPitch && rowPitch < checkedRowBytes)) throw std::length_error("Texture row exceeds GPU upload size");
-		if (mipmaps && (masked || blended) && (stride != 4 || (format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM && format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB))) throw std::invalid_argument("CPU alpha mipmaps require RGBA pixels");
+		const std::uint64_t checkedRowBytes = static_cast<std::uint64_t>(std::max(width, 0)) * stride;
+		if (width <= 0 || height <= 0 || !pixels || !stride || SDL_CalculateGPUTextureFormatSize(format, static_cast<Uint32>(width), 1, 1) != checkedRowBytes || checkedRowBytes > std::numeric_limits<Uint32>::max() || (rowPitch && rowPitch < checkedRowBytes) || (mipmaps && (masked || blended) && stride != 4)) {
+			SDL_Log("Invalid texture upload");
+			return nullptr;
+		}
 		const bool generateOnGpu = mipmaps && !masked && !blended && stride == 4;
 		SDL_GPUTextureCreateInfo textureInfo{};
 		textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
@@ -1557,25 +1548,22 @@ namespace Sapphire::Graphics {
 		for (Uint32 level = 0; level < uploadLevels; ++level) {
 			checkedTotalBytes = (checkedTotalBytes + 255u) & ~std::uint64_t{255};
 			checkedTotalBytes += static_cast<std::uint64_t>(std::max(1, width >> level)) * std::max(1, height >> level) * stride;
-			if (checkedTotalBytes > std::numeric_limits<Uint32>::max()) throw std::length_error("Texture exceeds GPU upload size");
+		}
+		if (checkedTotalBytes > std::numeric_limits<Uint32>::max()) {
+			SDL_Log("Texture exceeds GPU upload size");
+			return nullptr;
 		}
 		const Uint32 totalBytes = static_cast<Uint32>(checkedTotalBytes);
 		SDL_GPUTexture* texture = CreateTextureResource(gpuDevice, textureInfo);
-		struct UploadResources {
-			SDL_GPUDevice* device;
-			SDL_GPUTexture* texture;
-			~UploadResources() { if (texture) ReleaseTexture(device, texture); }
-		};
-		UploadResources resources{gpuDevice, texture};
+		if (!texture) return nullptr;
 		BeginUploadAccounting(totalBytes);
 		TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, totalBytes)};
-		auto* mappedPixels = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false));
-		if (!mappedPixels) throw std::runtime_error(std::string("Map texture transfer buffer: ") + SDL_GetError());
-		struct MappedTransfer {
-			SDL_GPUDevice* device;
-			SDL_GPUTransferBuffer* buffer;
-			~MappedTransfer() { if (buffer) SDL_UnmapGPUTransferBuffer(device, buffer); }
-		} mappedTransfer{gpuDevice, transfer.buffer};
+		auto* mappedPixels = transfer.buffer ? static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false)) : nullptr;
+		if (!mappedPixels) {
+			SDL_Log("Map texture transfer buffer: %s", SDL_GetError());
+			ReleaseTexture(gpuDevice, texture);
+			return nullptr;
+		}
 		if (rowPitch == rowBytes) std::memcpy(mappedPixels, pixels, static_cast<std::size_t>(rowBytes) * height);
 		else for (int row = 0; row < height; ++row) std::memcpy(mappedPixels + static_cast<std::size_t>(row) * rowBytes, static_cast<const std::uint8_t*>(pixels) + static_cast<std::size_t>(row) * rowPitch, rowBytes);
 		float targetCoverage = 0.0f;
@@ -1665,7 +1653,11 @@ namespace Sapphire::Graphics {
 			offset += static_cast<std::uint64_t>(levelWidth) * levelHeight * stride;
 		}
 		SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
-		mappedTransfer.buffer = nullptr;
+		SDL_GPUCopyPass* pass = BeginUploads();
+		if (!pass) {
+			ReleaseTexture(gpuDevice, texture);
+			return nullptr;
+		}
 		offset = 0;
 		for (Uint32 level = 0; level < uploadLevels; ++level) {
 			offset = (offset + 255u) & ~std::uint64_t{255};
@@ -1680,7 +1672,7 @@ namespace Sapphire::Graphics {
 			destination.w = source.pixels_per_row;
 			destination.h = source.rows_per_layer;
 			destination.d = 1;
-			SDL_UploadToGPUTexture(BeginUploads(), &source, &destination, false);
+			SDL_UploadToGPUTexture(pass, &source, &destination, false);
 			offset += static_cast<std::uint64_t>(destination.w) * destination.h * stride;
 		}
 		transfer.RetainForUpload();
@@ -1689,7 +1681,6 @@ namespace Sapphire::Graphics {
 			uploadPass = nullptr;
 			SDL_GenerateMipmapsForGPUTexture(uploadCommandBuffer, texture);
 		}
-		resources.texture = nullptr;
 		return texture;
 	}
 
@@ -1702,16 +1693,9 @@ namespace Sapphire::Graphics {
 	}
 
 	static void RegisterTexture(const std::string& key, SDL_GPUTexture* texture, bool masked) {
-		try {
-			auto [entry, inserted] = textures.emplace(key, CachedTexture{texture, 1, masked, nullptr});
-			if (!inserted) throw std::logic_error("Texture cache key is already registered");
-			entry->second.key = &entry->first;
-			try {
-				if (!textureEntries.emplace(texture, &entry->second).second) throw std::logic_error("Texture is already registered");
-			}
-			catch (...) { textures.erase(entry); throw; }
-		}
-		catch (...) { ReleaseTexture(gpuDevice, texture); throw; }
+		auto& entry = *textures.emplace(key, CachedTexture{texture, 1, masked, nullptr}).first;
+		entry.second.key = &entry.first;
+		textureEntries.emplace(texture, &entry.second);
 	}
 
 	SDL_GPUTexture* UploadMaterialArray(const TextureAccess::Resource& image, bool srgb, bool mipmaps) {
@@ -1730,46 +1714,47 @@ namespace Sapphire::Graphics {
 		info.num_levels = 1;
 		if (mipmaps) for (int size = std::max(image.width, image.height); size > 1; size /= 2) ++info.num_levels;
 		info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-		SDL_GPUTexture* texture = nullptr;
-		try {
-			texture = CreateTextureResource(gpuDevice, info);
-			BeginUploadAccounting(bytes);
-			TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, bytes)};
-			void* pixels = SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false);
-			if (!pixels) { ReleaseTexture(gpuDevice, texture); return nullptr; }
-			for (std::size_t layer = 0; layer < image.layers; ++layer) std::memcpy(static_cast<std::uint8_t*>(pixels) + layer * layerStride, image.pixels.data() + layer * layerBytes, static_cast<std::size_t>(layerBytes));
-			SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
-			for (Uint32 layer = 0; layer < info.layer_count_or_depth; ++layer) {
-				SDL_GPUTextureTransferInfo source{};
-				source.transfer_buffer = transfer.buffer;
-				source.offset = static_cast<Uint32>(layer * layerStride);
-				source.pixels_per_row = image.width;
-				source.rows_per_layer = image.height;
-				SDL_GPUTextureRegion destination{};
-				destination.texture = texture;
-				destination.layer = layer;
-				destination.w = image.width;
-				destination.h = image.height;
-				destination.d = 1;
-				SDL_UploadToGPUTexture(BeginUploads(), &source, &destination, false);
-			}
-			transfer.RetainForUpload();
-			if (info.num_levels > 1) {
-				SDL_EndGPUCopyPass(uploadPass);
-				uploadPass = nullptr;
-				SDL_GenerateMipmapsForGPUTexture(uploadCommandBuffer, texture);
-			}
-			return texture;
+		SDL_GPUTexture* texture = CreateTextureResource(gpuDevice, info);
+		if (!texture) return nullptr;
+		BeginUploadAccounting(bytes);
+		TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, bytes)};
+		void* pixels = transfer.buffer ? SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false) : nullptr;
+		SDL_GPUCopyPass* pass = pixels ? BeginUploads() : nullptr;
+		if (!pass) {
+			if (pixels) SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
+			ReleaseTexture(gpuDevice, texture);
+			return nullptr;
 		}
-		catch (...) { if (texture) ReleaseTexture(gpuDevice, texture); return nullptr; }
+		for (std::size_t layer = 0; layer < image.layers; ++layer) std::memcpy(static_cast<std::uint8_t*>(pixels) + layer * layerStride, image.pixels.data() + layer * layerBytes, static_cast<std::size_t>(layerBytes));
+		SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
+		for (Uint32 layer = 0; layer < info.layer_count_or_depth; ++layer) {
+			SDL_GPUTextureTransferInfo source{};
+			source.transfer_buffer = transfer.buffer;
+			source.offset = static_cast<Uint32>(layer * layerStride);
+			source.pixels_per_row = image.width;
+			source.rows_per_layer = image.height;
+			SDL_GPUTextureRegion destination{};
+			destination.texture = texture;
+			destination.layer = layer;
+			destination.w = image.width;
+			destination.h = image.height;
+			destination.d = 1;
+			SDL_UploadToGPUTexture(pass, &source, &destination, false);
+		}
+		transfer.RetainForUpload();
+		if (info.num_levels > 1) {
+			SDL_EndGPUCopyPass(uploadPass);
+			uploadPass = nullptr;
+			SDL_GenerateMipmapsForGPUTexture(uploadCommandBuffer, texture);
+		}
+		return texture;
 	}
 
 	void EnsureGeneratedTexture(const std::string& name, int width, int height, std::vector<std::uint8_t> (*generate)()) {
 		if (textures.count(name)) return;
 		auto pixels = generate();
-		if (width <= 0 || height <= 0 || pixels.size() != static_cast<std::size_t>(width) * height * 4) throw std::invalid_argument("Invalid generated texture dimensions");
-		auto* texture = UploadTexture(gpuDevice, width, height, pixels.data(), SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, true);
-		RegisterTexture(name, texture, false);
+		if (width <= 0 || height <= 0 || pixels.size() != static_cast<std::size_t>(width) * height * 4) return;
+		if (auto* texture = UploadTexture(gpuDevice, width, height, pixels.data(), SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, true)) RegisterTexture(name, texture, false);
 	}
 
 	std::filesystem::path ResourcePath(std::string_view fileName) {
@@ -1783,36 +1768,33 @@ namespace Sapphire::Graphics {
 	SDL_GPUTexture* LoadTexture(std::string_view fileName, bool srgb, bool mipmaps) { return LoadTexture(fileName, srgb, mipmaps, false); }
 
 	SDL_GPUTexture* LoadTexture(std::string_view fileName, bool srgb, bool mipmaps, bool blended, bool singleChannel) {
-		if (fileName.substr(0, 15) == "sapphire:blend:" || fileName.substr(0, 17) == "sapphire:aligned:") {
-			try {
-				const std::string key = std::string(srgb ? "color:" : "data:") + (mipmaps ? "mips:" : "single:") + (blended ? "blended:" : "masked:") + (singleChannel ? "r8:" : "rgba8:") + std::string(fileName);
-				if (auto found = textures.find(key); found != textures.end()) { ++found->second.references; return found->second.texture; }
-				Texture source(fileName);
-				const auto* image = TextureAccess::Data(source);
-				if (!image) return nullptr;
-				bool masked = false;
-				for (std::size_t i = 3; i < image->pixels.size(); i += 4) if (image->pixels[i] < 128) { masked = true; break; }
-				SDL_GPUTexture* texture = nullptr;
-				if (fileName.substr(0, 17) == "sapphire:aligned:") texture = UploadMaterialArray(*image, srgb, mipmaps);
-				else if (singleChannel) {
-					std::vector<std::uint8_t> red(image->pixels.size() / 4);
-					for (std::size_t i = 0; i < red.size(); ++i) red[i] = image->pixels[i * 4];
-					texture = UploadTexture(gpuDevice, image->width, image->height, red.data(), SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, 0, mipmaps);
-				}
-				else texture = UploadTexture(gpuDevice, image->width, image->height, image->pixels.data(), srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, mipmaps, srgb && masked && !blended, srgb && blended);
-				if (!texture) return nullptr;
-				RegisterTexture(key, texture, masked);
-				return texture;
+		if (BlendPath(fileName) || AlignedPath(fileName)) {
+			const std::string key = TextureKey(srgb, mipmaps, blended, singleChannel, fileName);
+			if (auto found = textures.find(key); found != textures.end()) { ++found->second.references; return found->second.texture; }
+			Texture source(fileName);
+			const auto* image = TextureAccess::Data(source);
+			if (!image) return nullptr;
+			bool masked = false;
+			for (std::size_t i = 3; i < image->pixels.size(); i += 4) if (image->pixels[i] < 128) { masked = true; break; }
+			SDL_GPUTexture* texture = nullptr;
+			if (AlignedPath(fileName)) texture = UploadMaterialArray(*image, srgb, mipmaps);
+			else if (singleChannel) {
+				std::vector<std::uint8_t> red(image->pixels.size() / 4);
+				for (std::size_t i = 0; i < red.size(); ++i) red[i] = image->pixels[i * 4];
+				texture = UploadTexture(gpuDevice, image->width, image->height, red.data(), SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, 0, mipmaps);
 			}
-			catch (...) { return nullptr; }
+			else texture = UploadTexture(gpuDevice, image->width, image->height, image->pixels.data(), srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 0, mipmaps, srgb && masked && !blended, srgb && blended);
+			if (texture) RegisterTexture(key, texture, masked);
+			return texture;
 		}
 		if (fileName.substr(0, 10) == "generated:") {
-			auto& entry = textures.at(std::string(fileName));
-			++entry.references;
-			return entry.texture;
+			const auto entry = textures.find(std::string(fileName));
+			if (entry == textures.end()) return nullptr;
+			++entry->second.references;
+			return entry->second.texture;
 		}
 		const std::string path = ResourcePath(fileName).string();
-		const std::string key = std::string(srgb ? "color:" : "data:") + (mipmaps ? "mips:" : "single:") + (blended ? "blended:" : "masked:") + (singleChannel ? "r8:" : "rgba8:") + path;
+		const std::string key = TextureKey(srgb, mipmaps, blended, singleChannel, path);
 		if (auto found = textures.find(key); found != textures.end()) {
 			++found->second.references;
 			return found->second.texture;
@@ -1822,10 +1804,6 @@ namespace Sapphire::Graphics {
 		SDL_Surface* rgbaSurface = SDL_ConvertSurface(loadedSurface, SDL_PIXELFORMAT_RGBA32);
 		SDL_DestroySurface(loadedSurface);
 		if (!rgbaSurface) return nullptr;
-		if (rgbaSurface->pitch <= 0) {
-			SDL_DestroySurface(rgbaSurface);
-			throw std::invalid_argument("Invalid texture surface pitch");
-		}
 		bool masked = false;
 		for (int row = 0; row < rgbaSurface->h && !masked && !singleChannel; ++row) {
 			const auto* pixels = static_cast<const std::uint8_t*>(rgbaSurface->pixels) + row * rgbaSurface->pitch;
@@ -1835,18 +1813,15 @@ namespace Sapphire::Graphics {
 			}
 		}
 		SDL_GPUTexture* texture = nullptr;
-		try {
-			if (singleChannel) {
-				std::vector<std::uint8_t> red(static_cast<std::size_t>(rgbaSurface->w) * rgbaSurface->h);
-				for (int row = 0; row < rgbaSurface->h; ++row) {
-					const auto* pixels = static_cast<const std::uint8_t*>(rgbaSurface->pixels) + static_cast<std::size_t>(row) * rgbaSurface->pitch;
-					for (int column = 0; column < rgbaSurface->w; ++column) red[static_cast<std::size_t>(row) * rgbaSurface->w + column] = pixels[column * 4];
-				}
-				texture = UploadTexture(gpuDevice, rgbaSurface->w, rgbaSurface->h, red.data(), SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, static_cast<Uint32>(rgbaSurface->w), mipmaps);
+		if (singleChannel) {
+			std::vector<std::uint8_t> red(static_cast<std::size_t>(rgbaSurface->w) * rgbaSurface->h);
+			for (int row = 0; row < rgbaSurface->h; ++row) {
+				const auto* pixels = static_cast<const std::uint8_t*>(rgbaSurface->pixels) + static_cast<std::size_t>(row) * rgbaSurface->pitch;
+				for (int column = 0; column < rgbaSurface->w; ++column) red[static_cast<std::size_t>(row) * rgbaSurface->w + column] = pixels[column * 4];
 			}
-			else texture = UploadTexture(gpuDevice, rgbaSurface->w, rgbaSurface->h, rgbaSurface->pixels, srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, static_cast<Uint32>(rgbaSurface->pitch), mipmaps, srgb && masked && !blended, srgb && blended);
+			texture = UploadTexture(gpuDevice, rgbaSurface->w, rgbaSurface->h, red.data(), SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, static_cast<Uint32>(rgbaSurface->w), mipmaps);
 		}
-		catch (...) { SDL_DestroySurface(rgbaSurface); throw; }
+		else texture = UploadTexture(gpuDevice, rgbaSurface->w, rgbaSurface->h, rgbaSurface->pixels, srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, static_cast<Uint32>(rgbaSurface->pitch), mipmaps, srgb && masked && !blended, srgb && blended);
 		SDL_DestroySurface(rgbaSurface);
 		if (texture) RegisterTexture(key, texture, masked);
 		return texture;
@@ -1875,7 +1850,7 @@ namespace Sapphire::Graphics {
 		info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
 		info.size = size;
 		SDL_GPUTransferBuffer* buffer = SDL_CreateGPUTransferBuffer(device, &info);
-		if (!buffer) throw std::runtime_error(std::string("Create GPU transfer buffer: ") + SDL_GetError());
+		if (!buffer) SDL_Log("Create GPU transfer buffer: %s", SDL_GetError());
 		return buffer;
 	}
 
@@ -1889,12 +1864,11 @@ namespace Sapphire::Graphics {
 	void FlushUploads() {
 		if (!uploadCommandBuffer) return;
 		if (uploadPass) SDL_EndGPUCopyPass(uploadPass);
-		const bool submitted = SDL_SubmitGPUCommandBuffer(uploadCommandBuffer);
+		if (!SDL_SubmitGPUCommandBuffer(uploadCommandBuffer)) SDL_Log("Submit upload command buffer: %s", SDL_GetError());
 		ReleaseUploadTransfers();
 		uploadCommandBuffer = nullptr;
 		uploadPass = nullptr;
 		uploadBytes = 0;
-		if (!submitted) throw std::runtime_error(std::string("Submit upload command buffer: ") + SDL_GetError());
 	}
 
 	SDL_GPUBuffer* CreateBuffer(SDL_GPUDevice* gpuDevice, SDL_GPUBufferUsageFlags usage, Uint32 size) {
@@ -1902,15 +1876,14 @@ namespace Sapphire::Graphics {
 		bufferInfo.usage = usage;
 		bufferInfo.size = size;
 		SDL_GPUBuffer* buffer = SDL_CreateGPUBuffer(gpuDevice, &bufferInfo);
-		if (!buffer) throw std::runtime_error(std::string("Create GPU buffer: ") + SDL_GetError());
-		try { TrackAllocation(buffer, size, false); }
-		catch (...) { SDL_ReleaseGPUBuffer(gpuDevice, buffer); throw; }
+		if (!buffer) SDL_Log("Create GPU buffer: %s", SDL_GetError());
+		TrackAllocation(buffer, size, false);
 		return buffer;
 	}
 
 	SDL_GPUSampler* CreateSampler(SDL_GPUDevice* gpuDevice, const SDL_GPUSamplerCreateInfo& samplerInfo) {
 		auto* sampler = SDL_CreateGPUSampler(gpuDevice, &samplerInfo);
-		if (!sampler) throw std::runtime_error(std::string("Create GPU sampler: ") + SDL_GetError());
+		if (!sampler) SDL_Log("Create GPU sampler: %s", SDL_GetError());
 		return sampler;
 	}
 
@@ -1930,7 +1903,7 @@ namespace Sapphire::Graphics {
 
 	SDL_GPUGraphicsPipeline* CreatePipeline(SDL_GPUDevice* gpuDevice, const SDL_GPUGraphicsPipelineCreateInfo& pipelineInfo) {
 		auto* pipeline = SDL_CreateGPUGraphicsPipeline(gpuDevice, &pipelineInfo);
-		if (!pipeline) throw std::runtime_error(std::string("Create GPU pipeline: ") + SDL_GetError());
+		if (!pipeline) SDL_Log("Create GPU pipeline: %s", SDL_GetError());
 		return pipeline;
 	}
 
@@ -1951,11 +1924,11 @@ namespace Sapphire::Graphics {
 				result[mode].attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(MeshVertex, uv)};
 				result[mode].attributes[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(MeshVertex, color)};
 			}
-			result[1].buffers[1] = {1, sizeof(MeshInstance), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0};
-			result[1].attributes[4] = {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(MeshInstance, position)};
-			result[1].attributes[5] = {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(MeshInstance, rotation)};
-			result[1].attributes[6] = {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(MeshInstance, scale)};
-			result[1].attributes[7] = {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(MeshInstance, customData)};
+			result[1].buffers[1] = {1, sizeof(GpuInstance), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0};
+			result[1].attributes[4] = {4, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuInstance, position)};
+			result[1].attributes[5] = {5, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuInstance, rotation)};
+			result[1].attributes[6] = {6, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuInstance, scale)};
+			result[1].attributes[7] = {7, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuInstance, customData)};
 			result[1].bufferCount = 2;
 			result[1].attributeCount = 8;
 			result[2].buffers[1] = {1, sizeof(SkinInfluence), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
@@ -1980,7 +1953,8 @@ namespace Sapphire::Graphics {
 		vertex = CreateShaderFromSource(gpuDevice, fogBackgroundVertexShaderSource.c_str(), SDL_GPU_SHADERSTAGE_VERTEX);
 		fragment = CreateShaderFromSource(gpuDevice, fogBackgroundFragmentShaderSource.c_str(), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2);
 		if (!vertex || !fragment) {
-			throw std::runtime_error(std::string("Create volumetric fog background shaders: ") + SDL_GetError());
+			SDL_Log("Volumetric fog background pass unavailable: %s", SDL_GetError());
+			return;
 		}
 		SDL_GPUColorTargetDescription colorTarget{};
 		colorTarget.format = pipelineColorFormat;
@@ -1995,10 +1969,7 @@ namespace Sapphire::Graphics {
 		info.target_info.color_target_descriptions = &colorTarget;
 		info.target_info.has_depth_stencil_target = true;
 		info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-		try { fogBackgroundPipeline = CreatePipeline(gpuDevice, info); }
-		catch (...) {
-			throw;
-		}
+		fogBackgroundPipeline = CreatePipeline(gpuDevice, info);
 	}
 
 	void PrepareColliderDebugPipeline() {
@@ -2008,7 +1979,10 @@ namespace Sapphire::Graphics {
 		SDL_GPUShader*& fragment = shaders.shaders[1];
 		vertex = CreateShaderFromSource(gpuDevice, vertexSource, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
 		fragment = CreateShaderFromSource(gpuDevice, fragmentSource, SDL_GPU_SHADERSTAGE_FRAGMENT);
-		if (!vertex || !fragment) throw std::runtime_error(std::string("Create collider debug shader: ") + SDL_GetError());
+		if (!vertex || !fragment) {
+			SDL_Log("Create collider debug shader: %s", SDL_GetError());
+			return;
+		}
 		SDL_GPUVertexBufferDescription bufferDescription{0, sizeof(Vector3), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
 		SDL_GPUVertexAttribute attribute{0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
 		SDL_GPUColorTargetDescription colorTarget{};
@@ -2030,7 +2004,7 @@ namespace Sapphire::Graphics {
 
 	namespace {
 		std::string MaterialBlendShader(const Material& material) {
-			if (material.baseTexturePath.substr(0, 17) != "sapphire:aligned:") return {};
+			if (!AlignedPath(material.baseTexturePath)) return {};
 			Texture texture(material.baseTexturePath);
 			const auto* image = TextureAccess::Data(texture);
 			return image ? materialBlendPreamble + image->blendSource : std::string{};
@@ -2191,70 +2165,63 @@ namespace Sapphire::Graphics {
 			}
 			else if (shadowFragment) { source = std::string(masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n") + materialShaderDefaults + blendSource + shadowFragmentShaderSource; samplers = masked ? 1 : 0; }
 			else { source = materialShaderDefaults + blendSource + layerDepthFragmentShaderSource; samplers = 1; uniforms = 1; }
-			ShaderArrayOwner<1> owner;
-			owner.shaders[0] = CreateShaderFromSource(gpuDevice, source.c_str(), vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, storageBuffers, storageTextures);
-			if (!owner.shaders[0]) return nullptr;
-			StageKey key{kind, mode, masked, normalInterface, singleLayer, std::string(vertexSource), std::string(normalSource), std::string(surfaceSource), blendSource};
-			auto [entry, inserted] = stageCache.emplace(std::move(key), owner.shaders[0]);
-			if (inserted) owner.shaders[0] = nullptr;
-			return entry->second;
+			SDL_GPUShader* shader = CreateShaderFromSource(gpuDevice, source.c_str(), vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, storageBuffers, storageTextures);
+			if (shader) stageCache.emplace(StageKey{kind, mode, masked, normalInterface, singleLayer, std::string(vertexSource), std::string(normalSource), std::string(surfaceSource), blendSource}, shader);
+			return shader;
 		}
 
 		SDL_GPUGraphicsPipeline* ResolvePipeline(GpuMeshMaterial& gpu, MeshPass pass, bool cull) {
 			if (!gpu.material->valid) return nullptr;
 			const bool shadow = pass == MeshPass::CascadeShadow || pass == MeshPass::LocalShadow;
 			const bool cullFaces = cull && !shadow;
-			try {
-				auto& slot = shadow ? gpu.shadowPipelines[pass == MeshPass::LocalShadow ? 1 : 0] : pass == MeshPass::Layer ? gpu.layerPipelines[cull ? 1 : 0] : gpu.mainPipelines[cull ? 1 : 0];
-				if (slot) return slot;
-				if (!gpu.mainVertex) gpu.mainVertex = AcquireStage(StageKind::MainVertex, gpu);
-				SDL_GPUShader* vertex = gpu.mainVertex;
-				SDL_GPUShader* fragment = nullptr;
-				if (shadow) fragment = AcquireStage(StageKind::ShadowFragment, gpu);
-				else if (pass == MeshPass::Layer) fragment = AcquireStage(StageKind::LayerFragment, gpu);
-				else {
-					if (!gpu.mainFragment) gpu.mainFragment = AcquireStage(StageKind::MainFragment, gpu);
-					fragment = gpu.mainFragment;
-				}
-				if (!vertex || !fragment) { gpu.material->valid = false; return nullptr; }
-				const PipelineKey key{vertex, fragment, gpu.mode, pass, cullFaces};
-				if (auto found = pipelineCache.find(key); found != pipelineCache.end()) return slot = found->second;
-				const auto& layout = GetMeshVertexLayouts()[gpu.mode];
-				SDL_GPUColorTargetDescription color{};
-				color.format = pass == MeshPass::Layer ? layerVisibilityFormat : pipelineColorFormat;
-				if (pass == MeshPass::Transparent) color.blend_state = StraightAlphaBlendState();
-				SDL_GPUGraphicsPipelineCreateInfo info{};
-				info.vertex_shader = vertex; info.fragment_shader = fragment;
-				info.vertex_input_state = {layout.buffers, layout.bufferCount, layout.attributes, layout.attributeCount};
-				info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-				info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-				info.rasterizer_state.cull_mode = cullFaces ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-				info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-				info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-				info.depth_stencil_state.enable_depth_test = true;
-				info.depth_stencil_state.enable_depth_write = pass != MeshPass::Transparent;
-				info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
-				info.target_info.has_depth_stencil_target = true;
-				info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-				if (shadow) {
-					info.rasterizer_state.enable_depth_bias = true;
-					info.rasterizer_state.depth_bias_constant_factor = 1.0f;
-					info.rasterizer_state.depth_bias_slope_factor = 2.0f;
-					info.target_info.depth_stencil_format = shadowPools[pass == MeshPass::LocalShadow ? 1 : 0].format;
-				}
-				else {
-					info.target_info.num_color_targets = 1;
-					info.target_info.color_target_descriptions = &color;
-				}
-				PipelineOwner owner{CreatePipeline(gpuDevice, info)};
-				auto [entry, inserted] = pipelineCache.emplace(key, owner.pipeline);
-				if (inserted) owner.pipeline = nullptr;
-				return slot = entry->second;
+			auto& slot = shadow ? gpu.shadowPipelines[pass == MeshPass::LocalShadow ? 1 : 0] : pass == MeshPass::Layer ? gpu.layerPipelines[cull ? 1 : 0] : gpu.mainPipelines[cull ? 1 : 0];
+			if (slot) return slot;
+			if (!gpu.mainVertex) gpu.mainVertex = AcquireStage(StageKind::MainVertex, gpu);
+			SDL_GPUShader* vertex = gpu.mainVertex;
+			SDL_GPUShader* fragment = nullptr;
+			if (shadow) fragment = AcquireStage(StageKind::ShadowFragment, gpu);
+			else if (pass == MeshPass::Layer) fragment = AcquireStage(StageKind::LayerFragment, gpu);
+			else {
+				if (!gpu.mainFragment) gpu.mainFragment = AcquireStage(StageKind::MainFragment, gpu);
+				fragment = gpu.mainFragment;
 			}
-			catch (...) {
+			if (!vertex || !fragment) { gpu.material->valid = false; return nullptr; }
+			const PipelineKey key{vertex, fragment, gpu.mode, pass, cullFaces};
+			if (auto found = pipelineCache.find(key); found != pipelineCache.end()) return slot = found->second;
+			const auto& layout = GetMeshVertexLayouts()[gpu.mode];
+			SDL_GPUColorTargetDescription color{};
+			color.format = pass == MeshPass::Layer ? layerVisibilityFormat : pipelineColorFormat;
+			if (pass == MeshPass::Transparent) color.blend_state = StraightAlphaBlendState();
+			SDL_GPUGraphicsPipelineCreateInfo info{};
+			info.vertex_shader = vertex; info.fragment_shader = fragment;
+			info.vertex_input_state = {layout.buffers, layout.bufferCount, layout.attributes, layout.attributeCount};
+			info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+			info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+			info.rasterizer_state.cull_mode = cullFaces ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
+			info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+			info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+			info.depth_stencil_state.enable_depth_test = true;
+			info.depth_stencil_state.enable_depth_write = pass != MeshPass::Transparent;
+			info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+			info.target_info.has_depth_stencil_target = true;
+			info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+			if (shadow) {
+				info.rasterizer_state.enable_depth_bias = true;
+				info.rasterizer_state.depth_bias_constant_factor = 1.0f;
+				info.rasterizer_state.depth_bias_slope_factor = 2.0f;
+				info.target_info.depth_stencil_format = shadowPools[pass == MeshPass::LocalShadow ? 1 : 0].format;
+			}
+			else {
+				info.target_info.num_color_targets = 1;
+				info.target_info.color_target_descriptions = &color;
+			}
+			SDL_GPUGraphicsPipeline* pipeline = CreatePipeline(gpuDevice, info);
+			if (!pipeline) {
 				gpu.material->valid = false;
 				return nullptr;
 			}
+			pipelineCache.emplace(key, pipeline);
+			return slot = pipeline;
 		}
 
 		ObjectUniforms PrepareObjectUniforms(const RenderItem& item, const GpuMeshMaterial& material, const Matrix4& mvp, float frameTime) {
@@ -2276,17 +2243,15 @@ namespace Sapphire::Graphics {
 			if (size && size < padding.size()) std::memcpy(padding.data(), bytes, size);
 			const Uint32 uploadSize = static_cast<Uint32>(std::max<std::size_t>(size, padding.size()));
 			const void* source = size >= padding.size() ? data : padding.data();
-			try {
-				auto* previous = uploadSize <= storage.capacity ? storage.buffer : nullptr;
-				auto* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, source, uploadSize, previous, &storage.transfer);
-				if (!previous) {
-					ReleaseBuffer(gpuDevice, storage.buffer);
-					storage.capacity = uploadSize;
-				}
-				storage.buffer = next;
-				storage.contents.assign(bytes, bytes + size);
+			auto* previous = uploadSize <= storage.capacity ? storage.buffer : nullptr;
+			auto* next = UploadBuffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, source, uploadSize, previous, &storage.transfer);
+			if (!next) return;
+			if (!previous) {
+				ReleaseBuffer(gpuDevice, storage.buffer);
+				storage.capacity = uploadSize;
 			}
-			catch (...) {}
+			storage.buffer = next;
+			storage.contents.assign(bytes, bytes + size);
 		}
 
 		void ReleaseStorage(StorageBuffer& storage) {
@@ -2302,6 +2267,8 @@ namespace Sapphire::Graphics {
 		};
 
 		struct ShadowPlan {
+			const Light* light = nullptr;
+			Bounds bounds{};
 			std::size_t pool = 0;
 			Matrix4 matrix{};
 			Culling::PlaneSet volume;
@@ -2314,7 +2281,7 @@ namespace Sapphire::Graphics {
 
 		std::vector<FrameLight> frameLights;
 		std::vector<ShadowPlan> shadowPlans;
-		std::vector<const RenderItem*> staticCasters, dynamicCasters, shadowDrawList;
+		std::vector<const RenderItem*> staticCasters, dynamicCasters, shadowDrawList, lightStaticCasters, lightDynamicCasters;
 		std::vector<Bounds> unbakedReceivers;
 		const Vector3 cubeDirections[6] = {{1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, -1.0f}};
 		const Vector3 cubeRights[6] = {{0.0f, 0.0f, -1.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}};
@@ -2358,9 +2325,8 @@ namespace Sapphire::Graphics {
 			info.layer_count_or_depth = capacity;
 			info.num_levels = 1;
 			info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-			SDL_GPUTexture* texture = nullptr;
-			try { texture = CreateTextureResource(gpuDevice, info); }
-			catch (...) { return false; }
+			SDL_GPUTexture* texture = CreateTextureResource(gpuDevice, info);
+			if (!texture) return false;
 			if (pool.texture) ReleaseTexture(gpuDevice, pool.texture);
 			for (auto* owner : pool.owners) if (owner) { owner->layer = noShadowLayer; owner->valid = false; }
 			pool.texture = texture;
@@ -2439,6 +2405,8 @@ namespace Sapphire::Graphics {
 
 		void AddShadowPlan(const Light* light, int slot, std::size_t pool, const Matrix4& matrix, const Culling::PlaneSet& volume, bool needsStatic, bool needsDynamic, const Bounds& cacheVolume, bool global, const float (&parameters)[4]) {
 			ShadowPlan plan;
+			plan.light = light;
+			plan.bounds = cacheVolume;
 			plan.pool = pool;
 			plan.matrix = matrix;
 			plan.volume = volume;
@@ -2546,20 +2514,30 @@ namespace Sapphire::Graphics {
 			AssignShadowLayers(0);
 			AssignShadowLayers(1);
 			shadowDrawList.clear();
+			const Light* filteredLight = nullptr;
 			for (auto& plan : shadowPlans) {
+				if (plan.pool && plan.light != filteredLight) {
+					filteredLight = plan.light;
+					lightStaticCasters.clear();
+					lightDynamicCasters.clear();
+					for (const auto* item : staticCasters) if (Overlaps(item->state->bounds, plan.bounds)) lightStaticCasters.push_back(item);
+					for (const auto* item : dynamicCasters) if (Overlaps(item->state->bounds, plan.bounds)) lightDynamicCasters.push_back(item);
+				}
+				const auto& statics = plan.pool ? lightStaticCasters : staticCasters;
+				const auto& dynamics = plan.pool ? lightDynamicCasters : dynamicCasters;
 				auto& view = shadowViews[plan.view];
 				if (plan.cache && plan.cache->layer != noShadowLayer) {
 					view.layers[0] = plan.cache->layer;
 					if (!plan.cache->valid) {
 						plan.staticFirst = shadowDrawList.size();
-						for (const auto* item : staticCasters) if (plan.volume.Overlaps(item->state->bounds)) shadowDrawList.push_back(item);
+						for (const auto* item : statics) if (plan.volume.Overlaps(item->state->bounds)) shadowDrawList.push_back(item);
 						plan.staticCount = shadowDrawList.size() - plan.staticFirst;
 					}
 				}
 				if (plan.dynamicLayer != noShadowLayer) {
 					view.layers[1] = plan.dynamicLayer;
 					plan.dynamicFirst = shadowDrawList.size();
-					for (const auto* item : dynamicCasters) if (plan.volume.Overlaps(item->state->bounds)) shadowDrawList.push_back(item);
+					for (const auto* item : dynamics) if (plan.volume.Overlaps(item->state->bounds)) shadowDrawList.push_back(item);
 					plan.dynamicCount = shadowDrawList.size() - plan.dynamicFirst;
 				}
 			}
@@ -2567,8 +2545,9 @@ namespace Sapphire::Graphics {
 
 		void CollectLights(Scene& scene, const Culling::Frustum& frustum) {
 			frameLights.clear();
-			for (auto* object : scene.ResidentObjects()) {
-				if (object->deleteRequested) continue;
+			for (const auto& owned : scene.Objects()) {
+				Object* object = owned.get();
+				if (object->deleteRequested || !object->initializedForApp) continue;
 				const auto* light = object->GetComponent<Light>();
 				if (!light) continue;
 				FrameLight entry;
@@ -2611,6 +2590,7 @@ namespace Sapphire::Graphics {
 			for (const auto& entry : frameLights) shadows = shadows || entry.record.shape[3] > 0.5f;
 			if (shadows) {
 				for (const auto* item : renderItems) {
+					if (!item->state->mesh->castShadows) continue;
 					const auto& material = item->state->mesh->GetMaterial(item->materialIndex);
 					if (material.transparent) continue;
 					(item->state->staticCaster && material.vertexModifierSource.empty() ? staticCasters : dynamicCasters).push_back(item);
@@ -2743,99 +2723,71 @@ namespace Sapphire::Graphics {
 	bool Initialize(SDL_GPUDevice* device, SDL_Window* window) {
 		gpuDevice = device;
 		linearOutput = window && SDL_WindowSupportsGPUSwapchainComposition(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR) && SDL_SetGPUSwapchainParameters(device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, SDL_GPU_PRESENTMODE_VSYNC);
-		try {
-			try {
-				const SDL_GPUTextureUsageFlags samplerUsage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-				const SDL_GPUTextureUsageFlags fogTextureUsage = samplerUsage | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
-				fogDensityGridSupported = SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTURETYPE_3D, samplerUsage);
-				if (SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_3D, samplerUsage)) {
-					SDL_GPUSamplerCreateInfo fogSamplerInfo{};
-					fogSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-					fogSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-					fogSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-					fogSamplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-					fogSamplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-					fogSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-					fogSampler = CreateSampler(gpuDevice, fogSamplerInfo);
-					SDL_GPUTextureCreateInfo emptyFogInfo{};
-					emptyFogInfo.type = SDL_GPU_TEXTURETYPE_3D;
-					emptyFogInfo.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-					emptyFogInfo.usage = samplerUsage;
-					emptyFogInfo.width = emptyFogInfo.height = emptyFogInfo.layer_count_or_depth = 1;
-					emptyFogInfo.num_levels = 1;
-					emptyFogInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-					emptyFogVolumeTexture = CreateTextureResource(gpuDevice, emptyFogInfo);
-					if (SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_3D, fogTextureUsage)) {
-						const ShaderCode shader = PrepareShaderCode(fogComputeShaderSource.c_str(), L"cs_6_0");
-						if (!shader.bytes) throw std::runtime_error(SDL_GetError());
-						SDL_GPUComputePipelineCreateInfo computeInfo{};
-						computeInfo.code_size = shader.size;
-						computeInfo.code = shader.bytes;
-						computeInfo.entrypoint = "main0";
-						computeInfo.format = gpuBackend.shaderFormat;
-						computeInfo.num_samplers = maxFogDensityInputs;
-						computeInfo.num_readwrite_storage_textures = 1;
-						computeInfo.num_uniform_buffers = 1;
-						computeInfo.threadcount_x = 8;
-						computeInfo.threadcount_y = 8;
-						computeInfo.threadcount_z = 1;
-						fogComputePipeline = SDL_CreateGPUComputePipeline(gpuDevice, &computeInfo);
-						volumetricFogSupported = fogComputePipeline != nullptr;
-						if (!fogComputePipeline) SDL_Log("Volumetric fog compute pipeline unavailable: %s", SDL_GetError());
-					}
-					else SDL_Log("Volumetric fog storage format unavailable");
-				}
-				else SDL_Log("Volumetric fog sampling format unavailable");
-			}
-			catch (const std::exception& error) {
-				SDL_Log("Volumetric fog initialization unavailable: %s", error.what());
-				if (fogComputePipeline) SDL_ReleaseGPUComputePipeline(gpuDevice, fogComputePipeline);
-				fogComputePipeline = nullptr;
-				if (fogSampler) SDL_ReleaseGPUSampler(gpuDevice, fogSampler);
-				fogSampler = nullptr;
-				if (emptyFogVolumeTexture) ReleaseTexture(gpuDevice, emptyFogVolumeTexture);
-				emptyFogVolumeTexture = nullptr;
-				volumetricFogSupported = false;
-			}
-			const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
-			whiteTexture = CreateTexture(gpuDevice, 1, 1, whitePixel);
-			sampler = CreateMaterialSampler(0);
-			SDL_GPUSamplerCreateInfo lightmapSamplerInfo{};
-			lightmapSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-			lightmapSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-			lightmapSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-			lightmapSamplerInfo.address_mode_u = lightmapSamplerInfo.address_mode_v = lightmapSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-			lightmapSampler = CreateSampler(gpuDevice, lightmapSamplerInfo);
-			SDL_GPUSamplerCreateInfo shadowSamplerInfo = lightmapSamplerInfo;
-			shadowSamplerInfo.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-			shadowSamplerInfo.enable_compare = true;
-			shadowSampler = CreateSampler(gpuDevice, shadowSamplerInfo);
-			const SDL_GPUTextureUsageFlags shadowUsage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-			shadowPools[0].format = SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, shadowUsage) ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-			shadowPools[0].resolution = cascadeResolution;
-			shadowPools[0].limit = 16;
-			shadowPools[1].format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-			shadowPools[1].resolution = localShadowResolution;
-			shadowPools[1].limit = 64;
-			SDL_GPUTextureCreateInfo emptyShadowInfo{};
-			emptyShadowInfo.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
-			emptyShadowInfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-			emptyShadowInfo.usage = shadowUsage;
-			emptyShadowInfo.width = emptyShadowInfo.height = emptyShadowInfo.layer_count_or_depth = emptyShadowInfo.num_levels = 1;
-			emptyShadowInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-			emptyShadowTexture = CreateTextureResource(gpuDevice, emptyShadowInfo);
-			UploadStorage(lightStorage, nullptr, 0);
-			UploadStorage(tileStorage, nullptr, 0);
-			UploadStorage(shadowViewStorage, nullptr, 0);
-			SDL_GPUColorTargetDescription colorTarget{};
-			colorTarget.format = window ? SDL_GetGPUSwapchainTextureFormat(gpuDevice, window) : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-			pipelineColorFormat = colorTarget.format;
-			try { PrepareFogBackgroundPipeline(); }
-			catch (const std::exception& error) { SDL_Log("Volumetric fog background pass unavailable: %s", error.what()); }
+		pipelineColorFormat = window ? SDL_GetGPUSwapchainTextureFormat(gpuDevice, window) : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+		const SDL_GPUTextureUsageFlags samplerUsage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+		fogDensityGridSupported = SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, SDL_GPU_TEXTURETYPE_3D, samplerUsage);
+		SDL_GPUSamplerCreateInfo fogSamplerInfo{};
+		fogSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+		fogSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+		fogSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+		fogSamplerInfo.address_mode_u = fogSamplerInfo.address_mode_v = fogSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+		fogSampler = CreateSampler(gpuDevice, fogSamplerInfo);
+		SDL_GPUTextureCreateInfo emptyFogInfo{};
+		emptyFogInfo.type = SDL_GPU_TEXTURETYPE_3D;
+		emptyFogInfo.format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+		emptyFogInfo.usage = samplerUsage;
+		emptyFogInfo.width = emptyFogInfo.height = emptyFogInfo.layer_count_or_depth = emptyFogInfo.num_levels = 1;
+		emptyFogInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		emptyFogVolumeTexture = CreateTextureResource(gpuDevice, emptyFogInfo);
+		const ShaderCode shader = PrepareShaderCode(fogComputeShaderSource.c_str(), L"cs_6_0");
+		if (shader.bytes) {
+			SDL_GPUComputePipelineCreateInfo computeInfo{};
+			computeInfo.code_size = shader.size;
+			computeInfo.code = shader.bytes;
+			computeInfo.entrypoint = "main0";
+			computeInfo.format = gpuBackend.shaderFormat;
+			computeInfo.num_samplers = maxFogDensityInputs;
+			computeInfo.num_readwrite_storage_textures = 1;
+			computeInfo.num_uniform_buffers = 1;
+			computeInfo.threadcount_x = 8;
+			computeInfo.threadcount_y = 8;
+			computeInfo.threadcount_z = 1;
+			fogComputePipeline = SDL_CreateGPUComputePipeline(gpuDevice, &computeInfo);
 		}
-		catch (...) { throw; }
-		if (!whiteTexture || !sampler || !lightmapSampler || !shadowSampler || !emptyShadowTexture) return false;
-		return true;
+		PrepareFogBackgroundPipeline();
+		volumetricFogSupported = fogComputePipeline && fogBackgroundPipeline && fogSampler && emptyFogVolumeTexture;
+		if (!volumetricFogSupported) SDL_Log("Volumetric fog unavailable: %s", SDL_GetError());
+		const std::uint8_t whitePixel[4] = {255, 255, 255, 255};
+		whiteTexture = CreateTexture(gpuDevice, 1, 1, whitePixel);
+		sampler = CreateMaterialSampler(0);
+		SDL_GPUSamplerCreateInfo lightmapSamplerInfo{};
+		lightmapSamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+		lightmapSamplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+		lightmapSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+		lightmapSamplerInfo.address_mode_u = lightmapSamplerInfo.address_mode_v = lightmapSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+		lightmapSampler = CreateSampler(gpuDevice, lightmapSamplerInfo);
+		SDL_GPUSamplerCreateInfo shadowSamplerInfo = lightmapSamplerInfo;
+		shadowSamplerInfo.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+		shadowSamplerInfo.enable_compare = true;
+		shadowSampler = CreateSampler(gpuDevice, shadowSamplerInfo);
+		const SDL_GPUTextureUsageFlags shadowUsage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+		shadowPools[0].format = SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, shadowUsage) ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+		shadowPools[0].resolution = cascadeResolution;
+		shadowPools[0].limit = 16;
+		shadowPools[1].format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+		shadowPools[1].resolution = localShadowResolution;
+		shadowPools[1].limit = 64;
+		SDL_GPUTextureCreateInfo emptyShadowInfo{};
+		emptyShadowInfo.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+		emptyShadowInfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+		emptyShadowInfo.usage = shadowUsage;
+		emptyShadowInfo.width = emptyShadowInfo.height = emptyShadowInfo.layer_count_or_depth = emptyShadowInfo.num_levels = 1;
+		emptyShadowInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+		emptyShadowTexture = CreateTextureResource(gpuDevice, emptyShadowInfo);
+		UploadStorage(lightStorage, nullptr, 0);
+		UploadStorage(tileStorage, nullptr, 0);
+		UploadStorage(shadowViewStorage, nullptr, 0);
+		return whiteTexture && sampler && lightmapSampler && shadowSampler && emptyShadowTexture;
 	}
 
 	static void ReleaseSceneResources() {
@@ -2879,7 +2831,18 @@ namespace Sapphire::Graphics {
 		if (!scene.ValidateLighting()) scene.LoadLighting(LightingFile());
 		ReleaseSceneResources();
 		UpdateSceneResources(scene);
-		renderItems.reserve(staticBatches.size() + scene.ResidentRenderObjects().size());
+		auto warm = [](Mesh& mesh) {
+			for (auto& material : GetMesh(&mesh).materials) {
+				ResolvePipeline(material, material.preparedTransparent ? MeshPass::Transparent : MeshPass::Opaque, mesh.cullBackfaces);
+				if (material.preparedLayer) ResolvePipeline(material, MeshPass::Layer, mesh.cullBackfaces);
+				if (!mesh.castShadows || material.preparedTransparent) continue;
+				ResolvePipeline(material, MeshPass::CascadeShadow, false);
+				ResolvePipeline(material, MeshPass::LocalShadow, false);
+			}
+		};
+		for (const auto& batch : staticBatches) warm(batch->mesh);
+		for (const auto& entry : meshEntries) if (!entry.source->batched) warm(*entry.source->mesh);
+		renderItems.reserve(staticBatches.size() + meshEntries.size());
 		FlushUploads();
 	}
 
@@ -2981,12 +2944,12 @@ namespace Sapphire::Graphics {
 					const float alpha = Time::interpolationAlpha;
 					transform.position = {body->previousPosition.x + (transform.position.x - body->previousPosition.x) * alpha, body->previousPosition.y + (transform.position.y - body->previousPosition.y) * alpha, body->previousPosition.z + (transform.position.z - body->previousPosition.z) * alpha};
 				}
-				if (!object->renderStatic || mesh->IsSkinned() || !source.drawReady) {
+				if (source.body || mesh->IsSkinned() || !source.drawReady) {
 					const CellKey cell{scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.x / scene.cellSize)) : 0, scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.y / scene.cellSize)) : 0, scene.cellSize > 0 ? static_cast<int>(std::floor(transform.position.z / scene.cellSize)) : 0};
 					source.draws.clear();
 					if (source.state.staticCaster) staticShadowChanges.push_back(source.state.bounds);
 					source.state = PrepareDraw(mesh, transform, cell);
-					source.state.staticCaster = object->renderStatic && !mesh->IsSkinned() && !mesh->vertexAnimated;
+					source.state.staticCaster = object->renderStatic && mesh->castShadows && !mesh->IsSkinned() && !mesh->vertexAnimated;
 					if (source.state.staticCaster) staticShadowChanges.push_back(source.state.bounds);
 					for (std::size_t sectionIndex = 0; sectionIndex < mesh->SectionCount(); ++sectionIndex) {
 						RenderItem item{&source.state};
@@ -3027,9 +2990,8 @@ namespace Sapphire::Graphics {
 		Uint32 colliderDebugVertices = 0;
 		if (scene.debugMode && scene.activeCamera) {
 			const auto& lines = Physics::PreparedColliderDebugLines(scene);
-			if (lines.size() > std::numeric_limits<Uint32>::max() / sizeof(Vector3)) throw std::length_error("Collider debug lines exceed GPU buffer size");
-			if (!lines.empty()) {
-				PrepareColliderDebugPipeline();
+			PrepareColliderDebugPipeline();
+			if (!lines.empty() && colliderDebugPipeline && lines.size() <= std::numeric_limits<Uint32>::max() / sizeof(Vector3)) {
 				const Uint32 bytes = static_cast<Uint32>(lines.size() * sizeof(Vector3));
 				if (bytes > colliderDebugCapacity) {
 					ReleaseBuffer(gpuDevice, colliderDebugBuffer);
@@ -3037,7 +2999,7 @@ namespace Sapphire::Graphics {
 					colliderDebugCapacity = bytes;
 				}
 				colliderDebugBuffer = UploadBuffer(SDL_GPU_BUFFERUSAGE_VERTEX, lines.data(), bytes, colliderDebugBuffer, &colliderDebugTransfer);
-				colliderDebugVertices = static_cast<Uint32>(lines.size());
+				colliderDebugVertices = colliderDebugBuffer ? static_cast<Uint32>(lines.size()) : 0;
 				FlushUploads();
 			}
 		}
@@ -3052,15 +3014,13 @@ namespace Sapphire::Graphics {
 		const float farClip = scene.activeCamera ? std::max(scene.activeCamera->far, 0.01f) : 1000.0f;
 		const float nearClip = scene.activeCamera ? std::min(std::max(scene.activeCamera->near, 0.01f), farClip * 0.5f) : 0.1f;
 		const float fogQuality = std::isfinite(scene.fogQuality) && scene.fogQuality > 0.0f ? std::min(scene.fogQuality, 4.0f) : 1.0f;
-		bool volumetricFogActive = scene.fogVolumetric && scene.activeCamera && volumetricFogSupported && fogComputePipeline && fogBackgroundPipeline && fogSampler && emptyFogVolumeTexture;
+		bool volumetricFogActive = scene.fogVolumetric && scene.activeCamera && volumetricFogSupported;
 		std::array<const FogDensityInput*, maxFogDensityInputs> densityInputs{};
 		std::array<const FogDensitySource*, maxFogDensityInputs> densitySources{};
 		std::array<SDL_GPUTexture*, maxFogDensityInputs> densityTextures{};
 		Uint32 densityInputCount = 0;
 		if (volumetricFogActive) {
-			for (const auto& object : scene.Objects()) {
-				auto* source = dynamic_cast<const FogDensitySource*>(object.get());
-				if (!source) continue;
+			for (const auto& [object, source] : scene.FogSources()) {
 				const FogDensityInput& input = source->GetFogDensityInput();
 				if (!ValidFogDensityInput(input)) continue;
 				if (densityInputCount >= maxFogDensityInputs) {
@@ -3247,7 +3207,7 @@ namespace Sapphire::Graphics {
 			item.layerBase = 0;
 			if (!prepared.preparedLayer) continue;
 			const Uint32 count = item.state->mesh->instanced ? item.state->gpu->uploadedInstanceCount : 1;
-			if (count && nextLayerInstance + count - 1 > std::numeric_limits<Uint32>::max()) throw std::overflow_error("Too many single-layer instances in one frame");
+			if (count && nextLayerInstance + count - 1 > std::numeric_limits<Uint32>::max()) continue;
 			item.layerBase = static_cast<Uint32>(nextLayerInstance);
 			nextLayerInstance += count;
 		}
@@ -3275,12 +3235,11 @@ namespace Sapphire::Graphics {
 			layerInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
 			layerInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 			auto* layerPass = SDL_BeginGPURenderPass(commandBuffer, &visibilityInfo, 1, &layerInfo);
-			if (!layerPass) throw std::runtime_error(std::string("Begin transparent layer depth pass: ") + SDL_GetError());
 			RenderPassOwner layerOwner{layerPass};
 			SDL_GPUGraphicsPipeline* activePipeline = nullptr;
 			GpuMaterial* activeMaterial = nullptr;
 			BufferBindings buffers;
-			for (auto draw = transparent; draw != visibleItems.end(); ++draw) {
+			for (auto draw = transparent; layerPass && draw != visibleItems.end(); ++draw) {
 				const RenderItem& item = **draw;
 				const Mesh& mesh = *item.state->mesh;
 				const Material& material = mesh.GetMaterial(item.materialIndex);
@@ -3336,7 +3295,10 @@ namespace Sapphire::Graphics {
 		depthInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
 		depthInfo.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 		SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commandBuffer, &colorInfo, 1, &depthInfo);
-		if (!pass) throw std::runtime_error(std::string("Begin main render pass: ") + SDL_GetError());
+		if (!pass) {
+			SDL_Log("Begin main render pass: %s", SDL_GetError());
+			return;
+		}
 		std::optional<RenderPassOwner> passOwner;
 		passOwner.emplace(pass);
 		if (volumetricFogActive) {
@@ -3358,20 +3320,21 @@ namespace Sapphire::Graphics {
 		for (auto draw = visibleItems.begin(); draw != visibleItems.end(); ++draw) {
 			if (draw == depthBoundary) {
 				passOwner.reset();
-				SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commandBuffer);
-				if (!copy) throw std::runtime_error(std::string("Begin scene depth copy: ") + SDL_GetError());
-				std::optional<CopyPassOwner> copyOwner;
-				copyOwner.emplace(copy);
-				SDL_GPUTextureLocation source{}, destination{};
-				source.texture = depthTexture;
-				destination.texture = sceneDepthTexture;
-				SDL_CopyGPUTextureToTexture(copy, &source, &destination, width, height, 1, false);
-				copyOwner.reset();
+				if (SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commandBuffer)) {
+					SDL_GPUTextureLocation source{}, destination{};
+					source.texture = depthTexture;
+					destination.texture = sceneDepthTexture;
+					SDL_CopyGPUTextureToTexture(copy, &source, &destination, width, height, 1, false);
+					SDL_EndGPUCopyPass(copy);
+				}
 				colorInfo.load_op = SDL_GPU_LOADOP_LOAD;
 				depthInfo.load_op = SDL_GPU_LOADOP_LOAD;
 				depthInfo.store_op = SDL_GPU_STOREOP_DONT_CARE;
 				pass = SDL_BeginGPURenderPass(commandBuffer, &colorInfo, 1, &depthInfo);
-				if (!pass) throw std::runtime_error(std::string("Resume main render pass: ") + SDL_GetError());
+				if (!pass) {
+					SDL_Log("Resume main render pass: %s", SDL_GetError());
+					return;
+				}
 				passOwner.emplace(pass);
 				SDL_PushGPUFragmentUniformData(commandBuffer, 1, &frame, sizeof(frame));
 				activePipeline = nullptr;
@@ -3471,10 +3434,10 @@ namespace Sapphire::Graphics {
 		UpdateGpuCompletionLatency();
 		const Uint64 submitStart = SDL_GetTicksNS();
 		SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commandBuffer);
-		if (!fence) throw std::runtime_error(std::string("Submit frame command buffer: ") + SDL_GetError());
 		const Uint64 submittedAt = SDL_GetTicksNS();
 		submitTimeNanoseconds = submittedAt - submitStart;
-		pendingGpuSubmissions.push_back({fence, submittedAt});
+		if (fence) pendingGpuSubmissions.push_back({fence, submittedAt});
+		else SDL_Log("Submit frame command buffer: %s", SDL_GetError());
 	}
 
 	void Shutdown() {
@@ -3513,7 +3476,6 @@ namespace Sapphire::Graphics {
 		fogDensityGridSupported = false;
 		fogDensityLimitReported = false;
 		fogDensityFormatReported = false;
-		fogDensityUploadFailureReported = false;
 		volumetricFogSupported = false;
 		if (colliderDebugPipeline) SDL_ReleaseGPUGraphicsPipeline(gpuDevice, colliderDebugPipeline);
 		colliderDebugPipeline = nullptr;
@@ -3597,10 +3559,10 @@ namespace Sapphire::Detail {
 
 	void CollectStaticLights(const std::vector<std::unique_ptr<Object>>& objects, std::vector<Object*>& owners, std::vector<Graphics::RayTracing::TraceLight>& lights) {
 		for (const auto& object : objects) {
-			if (object->deleteRequested || object->worldPartitionCell) continue;
+			if (object->deleteRequested) continue;
 			const auto* light = object->GetComponent<Light>();
 			Graphics::RayTracing::TraceLight record{};
-			if (!light || !light->isStatic || !Graphics::PrepareTraceLight(*object, *light, record)) continue;
+			if (!light || !light->renderStatic || !Graphics::PrepareTraceLight(*object, *light, record)) continue;
 			owners.push_back(object.get());
 			lights.push_back(record);
 		}
@@ -3615,10 +3577,10 @@ namespace Sapphire::Detail {
 		const auto& objects = scene.Objects();
 		for (std::size_t index = 0; index < objects.size(); ++index) {
 			const auto& object = objects[index];
-			if (object->deleteRequested || object->worldPartitionCell) continue;
+			if (object->deleteRequested) continue;
 			const auto* light = object->GetComponent<Light>();
-			if (light && (!light->isStatic || !light->enabled)) light = nullptr;
-			const auto* mesh = object->isStatic ? object->GetComponent<Mesh>() : nullptr;
+			if (light && (!light->renderStatic || !light->enabled)) light = nullptr;
+			const auto* mesh = object->renderStatic ? object->GetComponent<Mesh>() : nullptr;
 			if (!mesh && !light) continue;
 			hash.Value(index);
 			hash.Vector(object->transform.position);
@@ -3938,7 +3900,7 @@ namespace Sapphire {
 			std::vector<Receiver> receivers;
 			std::map<std::string, std::array<float, 3>> textureColors;
 			for (const auto& object : objects) {
-				if (object->deleteRequested || object->worldPartitionCell || !object->isStatic) continue;
+				if (object->deleteRequested || !object->renderStatic) continue;
 				auto* mesh = object->GetComponent<Mesh>();
 				if (!mesh || mesh->vertexAnimated) continue;
 				const auto& data = Detail::BakeSource(*object, *mesh);
@@ -4176,7 +4138,6 @@ namespace Sapphire {
 				ClearLighting();
 				return false;
 			}
-			worldPartitioner.MarkDirty();
 			return true;
 		}
 		catch (...) { return false; }
@@ -4229,7 +4190,7 @@ namespace Sapphire {
 				if (!read(&objectIndex, sizeof(objectIndex)) || !read(&pageIndex, sizeof(pageIndex)) || !read(&uvCount, sizeof(uvCount)) || objectIndex >= objects.size() || pageIndex >= pages.size()) return false;
 				Object* object = objects[objectIndex].get();
 				const auto* mesh = object->GetComponent<Mesh>();
-				if (!mesh || !object->isStatic || uvCount != Detail::BakeSource(*object, *mesh).indices.size() || uvCount > remaining / sizeof(std::array<float, 2>)) return false;
+				if (!mesh || !object->renderStatic || uvCount != Detail::BakeSource(*object, *mesh).indices.size() || uvCount > remaining / sizeof(std::array<float, 2>)) return false;
 				auto bake = std::make_shared<BakedLighting>();
 				bake->page = pages[pageIndex];
 				bake->triangleUVs.resize(static_cast<std::size_t>(uvCount));
@@ -4244,7 +4205,6 @@ namespace Sapphire {
 				ClearLighting();
 				return false;
 			}
-			worldPartitioner.MarkDirty();
 			return true;
 		}
 		catch (...) { return false; }
@@ -4264,7 +4224,7 @@ namespace Sapphire {
 				lightingChannels[object] = lights[index].shape[3] > 0.5f && lights[index].flags[2] < 4u ? static_cast<int>(lights[index].flags[2]) : -1;
 			}
 			for (const auto& object : objects) {
-				if (object->deleteRequested || object->worldPartitionCell || !object->bakedLighting) continue;
+				if (object->deleteRequested || !object->bakedLighting) continue;
 				const auto* mesh = object->GetComponent<Mesh>();
 				if (!mesh || mesh->revision != object->bakedLighting->attachedRevision) continue;
 				LightingMeshState state{};
@@ -4293,7 +4253,7 @@ namespace Sapphire {
 		for (const auto& state : lightingMeshes) {
 			auto* object = state.object;
 			const auto* mesh = object->GetComponent<Mesh>();
-			valid = object->isStatic && mesh == state.mesh && state.revision.Matches(*mesh) && same(object->transform.position, state.position) && same(object->transform.rotation, state.rotation) && same(TransformAccess::Scale(object->transform), state.scale);
+			valid = object->renderStatic && mesh == state.mesh && state.revision.Matches(*mesh) && same(object->transform.position, state.position) && same(object->transform.rotation, state.rotation) && same(TransformAccess::Scale(object->transform), state.scale);
 			if (!valid) break;
 		}
 		for (std::size_t index = 0; valid && index < lightingLights.size(); ++index) {

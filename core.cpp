@@ -260,7 +260,7 @@ namespace Sapphire {
 
 		Vector4 NormalizeQuaternion(Vector4 q) {
 			const float length = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
-			if (!std::isfinite(length) || length < 0.000001f) throw std::invalid_argument("Invalid quaternion");
+			if (!std::isfinite(length) || length < 0.000001f) return {0.0f, 0.0f, 0.0f, 1.0f};
 			return {q.x/length, q.y/length, q.z/length, q.w/length};
 		}
 
@@ -346,6 +346,10 @@ namespace Sapphire {
 
 		float Length(const Vector3& value) { return std::sqrt(Dot(value, value)); }
 
+		bool Same(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
+
+		bool SameTRS(const Transform& a, const Transform& b) { return Same(a.position, b.position) && Same(a.rotation, b.rotation) && Same(TransformAccess::Scale(a), TransformAccess::Scale(b)); }
+
 		Vector3 TransformPoint(const Transform& transform, const Vector3 (&axes)[3], const Vector3& point) {
 			const auto scale = TransformAccess::Scale(transform);
 			return Add(transform.position, Add(Scale(axes[0], point.x * scale.x), Add(Scale(axes[1], point.y * scale.y), Scale(axes[2], point.z * scale.z))));
@@ -398,7 +402,7 @@ namespace Sapphire {
 		public:
 			enum class Type { Directional, Point, Spot };
 			bool enabled = true;
-			bool isStatic = false;
+			bool renderStatic = false;
 			Type type = Type::Directional;
 			Vector3 color{1.0f, 1.0f, 1.0f};
 			float intensity = 1.0f;
@@ -410,7 +414,7 @@ namespace Sapphire {
 			bool castShadows = true;
 			float shadowBias = 0.04f;
 			auto LightingKey() const {
-				return std::tie(enabled, isStatic, type, color.x, color.y, color.z, intensity, range, radius, innerSpotAngle, outerSpotAngle, castShadows, shadowBias);
+				return std::tie(enabled, renderStatic, type, color.x, color.y, color.z, intensity, range, radius, innerSpotAngle, outerSpotAngle, castShadows, shadowBias);
 			}
 	};
 
@@ -430,35 +434,10 @@ namespace Sapphire {
 			std::vector<Bone> bones;
 			std::uint64_t poseRevision = 1;
 
-			void Validate() const {
-				if (bones.size() > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max()) + 1) throw std::length_error("Skeleton bone count exceeds supported range");
-				for (std::size_t index = 0; index < bones.size(); ++index) {
-					const Bone& bone = bones[index];
-					if (bone.parentIndex < -1 || bone.parentIndex >= static_cast<std::int32_t>(bones.size()) || bone.parentIndex == static_cast<std::int32_t>(index)) throw std::out_of_range("Skeleton bone parent index is invalid");
-					auto validateTransform = [](const Transform& transform) {
-						if (!std::isfinite(transform.position.x) || !std::isfinite(transform.position.y) || !std::isfinite(transform.position.z) || !std::isfinite(transform.rotation.x) || !std::isfinite(transform.rotation.y) || !std::isfinite(transform.rotation.z) || !std::isfinite(transform.scale.x) || !std::isfinite(transform.scale.y) || !std::isfinite(transform.scale.z)) throw std::invalid_argument("Skeleton transform must be finite");
-					};
-					validateTransform(bone.bindTransform);
-					validateTransform(bone.poseTransform);
-				}
-				std::vector<std::uint8_t> states(bones.size());
-				for (std::size_t index = 0; index < bones.size(); ++index) {
-					std::size_t current = index;
-					while (states[current] == 0) {
-						states[current] = 1;
-						const std::int32_t parentIndex = bones[current].parentIndex;
-						if (parentIndex < 0 || states[parentIndex] == 2) break;
-						if (states[parentIndex] == 1) throw std::invalid_argument("Skeleton hierarchy contains a cycle");
-						current = static_cast<std::size_t>(parentIndex);
-					}
-					current = index;
-					while (states[current] == 1) {
-						states[current] = 2;
-						const std::int32_t parentIndex = bones[current].parentIndex;
-						if (parentIndex < 0) break;
-						current = static_cast<std::size_t>(parentIndex);
-					}
-				}
+			bool Validate() {
+				if (!EnsureTopology()) return false;
+				for (const auto& bone : bones) if (!Finite(bone.bindTransform) || !Finite(bone.poseTransform)) return false;
+				return true;
 			}
 
 			void InitializePose() {
@@ -477,7 +456,7 @@ namespace Sapphire {
 			bool BoneWorldPosition(const std::string& name, Vector3& position);
 			bool BoneWorldRotation(const std::string& name, Vector3& rotation);
 			void MarkPoseDirty() { ++poseRevision; }
-			void SetPoseTransform(std::size_t boneIndex, const Transform& transform) { auto& bone = bones.at(boneIndex); bone.poseTransform = transform; bone.animated = false; MarkPoseDirty(); }
+			void SetPoseTransform(std::size_t boneIndex, const Transform& transform) { if (boneIndex >= bones.size()) return; auto& bone = bones[boneIndex]; bone.poseTransform = transform; bone.animated = false; MarkPoseDirty(); }
 
 			const std::vector<Math::Matrix4>& PoseMatrices() {
 				PoseGlobalMatrices();
@@ -494,15 +473,13 @@ namespace Sapphire {
 			const std::vector<Math::Matrix4>& InverseBindMatrices() {
 				EnsureTopology();
 				bool changed = !bindValid || bindTopologyVersion != topologyVersion || bindSnapshot.size() != bones.size();
-				for (std::size_t index = 0; !changed && index < bones.size(); ++index) changed = !SameTRS(bindSnapshot[index], bones[index].bindTransform);
+				for (std::size_t index = 0; !changed && index < bones.size(); ++index) changed = !Math::SameTRS(bindSnapshot[index], bones[index].bindTransform);
 				if (!changed) return inverseBindMatrices;
-				for (const auto& bone : bones) ValidateTransform(bone.bindTransform);
 				BuildMatrices(true, bindGlobals);
-				inverseBindNext.resize(bones.size());
-				for (std::size_t index = 0; index < bones.size(); ++index) inverseBindNext[index] = InverseAffine(bindGlobals[index]);
+				inverseBindMatrices.resize(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) inverseBindMatrices[index] = InverseAffine(bindGlobals[index]);
 				bindSnapshot.resize(bones.size());
 				for (std::size_t index = 0; index < bones.size(); ++index) bindSnapshot[index] = bones[index].bindTransform;
-				inverseBindMatrices.swap(inverseBindNext);
 				bindTopologyVersion = topologyVersion;
 				bindValid = true;
 				++bindVersion;
@@ -512,11 +489,6 @@ namespace Sapphire {
 			const std::vector<Math::Matrix4>& PoseGlobalMatrices() {
 				EnsureTopology();
 				if (globalValid && cachedPoseRevision == poseRevision && globalTopologyVersion == topologyVersion) return poseGlobalMatrices;
-				for (const auto& bone : bones) {
-					ValidateTransform(bone.bindTransform);
-					ValidateTransform(bone.poseTransform);
-				}
-				globalValid = false;
 				BuildMatrices(false, poseGlobalMatrices);
 				cachedPoseRevision = poseRevision;
 				globalTopologyVersion = topologyVersion;
@@ -528,35 +500,36 @@ namespace Sapphire {
 		private:
 			friend class Animator;
 			friend struct Detail::SkeletonAccess;
-			std::vector<Math::Matrix4> inverseBindMatrices, inverseBindNext, bindGlobals;
+			std::vector<Math::Matrix4> inverseBindMatrices, bindGlobals;
 			std::vector<Math::Matrix4> poseGlobalMatrices, poseMatrices;
 			std::vector<Transform> bindSnapshot;
 			std::vector<std::int32_t> topologySnapshot;
-			std::vector<std::size_t> parentFirst, topologyNext, hierarchyPath;
+			std::vector<std::size_t> parentFirst, hierarchyPath;
 			std::vector<std::uint8_t> hierarchyStates;
 			std::uint64_t cachedPoseRevision = 0, topologyVersion = 0, globalTopologyVersion = 0, bindTopologyVersion = 0;
 			std::uint64_t globalVersion = 0, bindVersion = 0, paletteGlobalVersion = 0, paletteBindVersion = 0;
-			bool topologyValid = false, globalValid = false, bindValid = false, paletteValid = false;
+			bool topologyValid = false, topologyOk = false, globalValid = false, bindValid = false, paletteValid = false;
 
-			static bool SameVector(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
-			static bool SameTRS(const Transform& a, const Transform& b) { return SameVector(a.position, b.position) && SameVector(a.rotation, b.rotation) && SameVector(a.scale, b.scale); }
-			static void ValidateTransform(const Transform& transform) {
-				if (!std::isfinite(transform.position.x) || !std::isfinite(transform.position.y) || !std::isfinite(transform.position.z) || !std::isfinite(transform.rotation.x) || !std::isfinite(transform.rotation.y) || !std::isfinite(transform.rotation.z) || !std::isfinite(transform.scale.x) || !std::isfinite(transform.scale.y) || !std::isfinite(transform.scale.z)) throw std::invalid_argument("Skeleton transform must be finite");
+			static bool Finite(const Transform& transform) {
+				return std::isfinite(transform.position.x) && std::isfinite(transform.position.y) && std::isfinite(transform.position.z) && std::isfinite(transform.rotation.x) && std::isfinite(transform.rotation.y) && std::isfinite(transform.rotation.z) && std::isfinite(transform.scale.x) && std::isfinite(transform.scale.y) && std::isfinite(transform.scale.z);
 			}
 
-			void EnsureTopology() {
+			bool EnsureTopology() {
 				bool changed = !topologyValid || topologySnapshot.size() != bones.size();
 				for (std::size_t index = 0; !changed && index < bones.size(); ++index) changed = topologySnapshot[index] != bones[index].parentIndex;
-				if (!changed) return;
-				if (bones.size() > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max()) + 1) throw std::length_error("Skeleton bone count exceeds supported range");
-				for (std::size_t index = 0; index < bones.size(); ++index) {
+				if (!changed) return topologyOk;
+				topologySnapshot.resize(bones.size());
+				for (std::size_t index = 0; index < bones.size(); ++index) topologySnapshot[index] = bones[index].parentIndex;
+				topologyValid = true;
+				++topologyVersion;
+				parentFirst.clear();
+				topologyOk = bones.size() <= static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max()) + 1;
+				for (std::size_t index = 0; topologyOk && index < bones.size(); ++index) {
 					const auto parent = bones[index].parentIndex;
-					if (parent < -1 || parent >= static_cast<std::int32_t>(bones.size()) || parent == static_cast<std::int32_t>(index)) throw std::out_of_range("Skeleton bone parent index is invalid");
+					topologyOk = parent >= -1 && parent < static_cast<std::int32_t>(bones.size()) && parent != static_cast<std::int32_t>(index);
 				}
 				hierarchyStates.assign(bones.size(), 0);
-				topologyNext.clear();
-				topologyNext.reserve(bones.size());
-				for (std::size_t index = 0; index < bones.size(); ++index) {
+				for (std::size_t index = 0; topologyOk && index < bones.size(); ++index) {
 					if (hierarchyStates[index] == 2) continue;
 					hierarchyPath.clear();
 					std::int32_t current = static_cast<std::int32_t>(index);
@@ -565,25 +538,24 @@ namespace Sapphire {
 						hierarchyPath.push_back(static_cast<std::size_t>(current));
 						current = bones[current].parentIndex;
 					}
-					if (current >= 0 && hierarchyStates[current] == 1) throw std::invalid_argument("Skeleton hierarchy contains a cycle");
+					topologyOk = current < 0 || hierarchyStates[current] != 1;
 					for (auto entry = hierarchyPath.rbegin(); entry != hierarchyPath.rend(); ++entry) {
 						hierarchyStates[*entry] = 2;
-						topologyNext.push_back(*entry);
+						parentFirst.push_back(*entry);
 					}
 				}
-				topologySnapshot.resize(bones.size());
-				for (std::size_t index = 0; index < bones.size(); ++index) topologySnapshot[index] = bones[index].parentIndex;
-				parentFirst.swap(topologyNext);
-				topologyValid = true;
-				++topologyVersion;
+				if (!topologyOk) {
+					SDL_Log("Skeleton hierarchy is invalid");
+					parentFirst.clear();
+				}
+				return topologyOk;
 			}
 
 			void BuildMatrices(bool bindPose, std::vector<Math::Matrix4>& matrices) {
-				matrices.resize(bones.size());
+				matrices.assign(bones.size(), Math::Identity());
 				for (const auto index : parentFirst) {
 					const auto& bone = bones[index];
-					const auto& transform = bindPose ? bone.bindTransform : bone.poseTransform;
-					const auto local = !bindPose && bone.animated ? Math::Model(bone.animatedPose) : Math::Model(transform);
+					const auto local = !bindPose && bone.animated ? Math::Model(bone.animatedPose) : Math::Model(bindPose ? bone.bindTransform : bone.poseTransform);
 					matrices[index] = bone.parentIndex < 0 ? local : Math::MultiplyAffine(matrices[bone.parentIndex], local);
 				}
 			}
@@ -593,7 +565,7 @@ namespace Sapphire {
 				const float a10 = matrix.values[1], a11 = matrix.values[5], a12 = matrix.values[9];
 				const float a20 = matrix.values[2], a21 = matrix.values[6], a22 = matrix.values[10];
 				const float determinant = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
-				if (!std::isfinite(determinant) || std::abs(determinant) < 0.000001f) throw std::invalid_argument("Skeleton bind transform is not invertible");
+				if (!std::isfinite(determinant) || std::abs(determinant) < 0.000001f) return Math::Identity();
 				const float inverseDeterminant = 1.0f / determinant;
 				Math::Matrix4 inverse = Math::Identity();
 				inverse.values[0] = (a11 * a22 - a12 * a21) * inverseDeterminant;
@@ -605,10 +577,9 @@ namespace Sapphire {
 				inverse.values[2] = (a10 * a21 - a11 * a20) * inverseDeterminant;
 				inverse.values[6] = (a01 * a20 - a00 * a21) * inverseDeterminant;
 				inverse.values[10] = (a00 * a11 - a01 * a10) * inverseDeterminant;
-				const Vector3 translation{matrix.values[12], matrix.values[13], matrix.values[14]};
-				inverse.values[12] = -(inverse.values[0] * translation.x + inverse.values[4] * translation.y + inverse.values[8] * translation.z);
-				inverse.values[13] = -(inverse.values[1] * translation.x + inverse.values[5] * translation.y + inverse.values[9] * translation.z);
-				inverse.values[14] = -(inverse.values[2] * translation.x + inverse.values[6] * translation.y + inverse.values[10] * translation.z);
+				inverse.values[12] = -(inverse.values[0] * matrix.values[12] + inverse.values[4] * matrix.values[13] + inverse.values[8] * matrix.values[14]);
+				inverse.values[13] = -(inverse.values[1] * matrix.values[12] + inverse.values[5] * matrix.values[13] + inverse.values[9] * matrix.values[14]);
+				inverse.values[14] = -(inverse.values[2] * matrix.values[12] + inverse.values[6] * matrix.values[13] + inverse.values[10] * matrix.values[14]);
 				return inverse;
 			}
 	};
@@ -632,36 +603,32 @@ namespace Sapphire {
 		float lightingUV[2]{};
 	};
 
-	struct MeshData;
-	namespace Detail { void ValidateSkeletonIndices(const MeshData& data, const Skeleton& skeleton); }
-
 	struct MeshData {
 		std::vector<MeshVertex> vertices;
 		std::vector<std::uint32_t> indices;
 		std::vector<SkinInfluence> skinWeights;
 
-		void Validate() const {
-			if (vertices.size() > std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) || indices.size() > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) || skinWeights.size() > std::numeric_limits<std::uint32_t>::max() / sizeof(SkinInfluence)) throw std::length_error("Mesh exceeds GPU buffer size");
-			if (!skinWeights.empty() && skinWeights.size() != vertices.size()) throw std::invalid_argument("Mesh skin weights must match vertex count");
-			for (const auto& vertex : vertices) if (!std::isfinite(vertex.position.x) || !std::isfinite(vertex.position.y) || !std::isfinite(vertex.position.z)) throw std::invalid_argument("Mesh position must be finite");
-			for (auto index : indices) if (index >= vertices.size()) throw std::out_of_range("Mesh index exceeds vertex count");
-			for (const auto& skin : skinWeights) {
-				const std::uint32_t weightSum = skin.weights[0] + skin.weights[1] + skin.weights[2] + skin.weights[3];
-				if (weightSum != std::numeric_limits<std::uint16_t>::max()) throw std::invalid_argument("Mesh skin weights must be normalized");
+		bool Validate() const {
+			bool valid = vertices.size() <= std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) && indices.size() <= std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) && (skinWeights.empty() || skinWeights.size() == vertices.size());
+			for (std::size_t index = 0; valid && index < vertices.size(); ++index) valid = std::isfinite(vertices[index].position.x) && std::isfinite(vertices[index].position.y) && std::isfinite(vertices[index].position.z);
+			for (std::size_t index = 0; valid && index < indices.size(); ++index) valid = indices[index] < vertices.size();
+			for (std::size_t index = 0; valid && index < skinWeights.size(); ++index) {
+				const auto& weights = skinWeights[index].weights;
+				valid = static_cast<std::uint32_t>(weights[0]) + weights[1] + weights[2] + weights[3] == std::numeric_limits<std::uint16_t>::max();
 			}
-		}
-
-		void ValidateSkeleton(const Skeleton& skeleton) const {
-			if (skinWeights.empty()) return;
-			skeleton.Validate();
-			Detail::ValidateSkeletonIndices(*this, skeleton);
+			if (!valid) SDL_Log("Mesh data is invalid");
+			return valid;
 		}
 	};
 
-	void Detail::ValidateSkeletonIndices(const MeshData& data, const Skeleton& skeleton) {
-		if (data.skinWeights.empty()) return;
-		if (skeleton.bones.empty()) throw std::invalid_argument("Skinned meshes require a skeleton with bones");
-		for (const auto& skin : data.skinWeights) for (const auto boneIndex : skin.boneIndices) if (boneIndex >= skeleton.bones.size()) throw std::out_of_range("Mesh skin weight references an invalid bone");
+	namespace Detail {
+		bool ValidateSkeletonIndices(const MeshData& data, const Skeleton& skeleton) {
+			if (data.skinWeights.empty()) return true;
+			bool valid = !skeleton.bones.empty();
+			for (std::size_t index = 0; valid && index < data.skinWeights.size(); ++index) for (const auto bone : data.skinWeights[index].boneIndices) valid = valid && bone < skeleton.bones.size();
+			if (!valid) SDL_Log("Mesh skin weights reference invalid bones");
+			return valid;
+		}
 	}
 
 	namespace Detail {
@@ -706,8 +673,7 @@ namespace Sapphire {
 
 	inline MeshData Primitive::Mesh(int subdivisions) const {
 		if (shape == Shape::Polygon) {
-			const int points = std::max(subdivisions, 3);
-			if (static_cast<std::uint64_t>(points) + 1 > std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) || static_cast<std::uint64_t>(points) > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) / 3) throw std::length_error("Polygon exceeds GPU buffer size");
+			const int points = std::clamp(subdivisions, 3, 1 << 20);
 			MeshData mesh;
 			mesh.vertices.reserve(static_cast<std::size_t>(points) + 1);
 			mesh.indices.reserve(static_cast<std::size_t>(points) * 3);
@@ -720,12 +686,8 @@ namespace Sapphire {
 			}
 			return mesh;
 		}
-		if (shape != Shape::Plane) throw std::invalid_argument("Only planes support subdivisions");
-		subdivisions = std::max(subdivisions, 1);
-		const std::uint64_t rowCount = static_cast<std::uint64_t>(subdivisions) + 1;
-		const std::uint64_t vertexCount = rowCount * rowCount;
-		const std::uint64_t quadCount = static_cast<std::uint64_t>(subdivisions) * subdivisions;
-		if (vertexCount > std::numeric_limits<std::uint32_t>::max() / sizeof(MeshVertex) || quadCount > std::numeric_limits<std::uint32_t>::max() / sizeof(std::uint32_t) / 6) throw std::length_error("Plane exceeds GPU buffer size");
+		if (shape != Shape::Plane) return Mesh(Vector3{1.0f, 1.0f, 1.0f});
+		subdivisions = std::clamp(subdivisions, 1, 8192);
 		return Detail::RectangularPlane(subdivisions, subdivisions, 1.0f);
 	}
 
@@ -1166,6 +1128,7 @@ namespace Sapphire {
 			std::vector<Material> materials;
 			std::vector<MeshSection> sections;
 			bool cullBackfaces = true;
+			bool castShadows = true;
 			Vector3 vertexBoundsPadding{};
 			bool vertexAnimated = false;
 			std::uint64_t revision = 0;
@@ -1180,24 +1143,19 @@ namespace Sapphire {
 				auto section = std::upper_bound(sections.begin(), sections.end(), index, [](std::size_t position, const MeshSection& value) { return position < value.firstIndex; });
 				return section == sections.begin() ? 0 : (section - 1)->materialIndex;
 			}
-			static void ValidateSections(std::size_t indexCount, std::size_t suppliedMaterialCount, const std::vector<MeshSection>& sectionList) {
-				if (suppliedMaterialCount > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Mesh material count exceeds supported range");
-				if (suppliedMaterialCount > 1 && sectionList.empty()) throw std::invalid_argument("Meshes with multiple materials require sections");
+			static bool ValidateSections(std::size_t indexCount, std::size_t suppliedMaterialCount, const std::vector<MeshSection>& sectionList) {
+				bool valid = suppliedMaterialCount <= std::numeric_limits<std::uint32_t>::max() && (suppliedMaterialCount <= 1 || !sectionList.empty());
 				std::size_t nextIndex = 0;
-				for (const auto& section : sectionList) {
-					if (section.firstIndex != nextIndex || section.indexCount == 0 || section.indexCount % 3 != 0 || static_cast<std::size_t>(section.firstIndex) + section.indexCount > indexCount) throw std::invalid_argument("Mesh sections must cover contiguous triangle index ranges");
-					if (section.materialIndex >= (suppliedMaterialCount ? suppliedMaterialCount : 1)) throw std::out_of_range("Mesh section material index is invalid");
+				for (std::size_t index = 0; valid && index < sectionList.size(); ++index) {
+					const auto& section = sectionList[index];
+					valid = section.firstIndex == nextIndex && section.indexCount && section.indexCount % 3 == 0 && static_cast<std::size_t>(section.firstIndex) + section.indexCount <= indexCount && section.materialIndex < (suppliedMaterialCount ? suppliedMaterialCount : 1);
 					nextIndex += section.indexCount;
 				}
-				if (!sectionList.empty() && nextIndex != indexCount) throw std::invalid_argument("Mesh sections must cover all mesh indices");
+				valid = valid && (sectionList.empty() || nextIndex == indexCount);
+				if (!valid) SDL_Log("Mesh sections are invalid");
+				return valid;
 			}
-			void ValidateSections() const { ValidateSections(data.indices.size(), materials.size(), sections); }
-			void Validate() const {
-				data.Validate();
-				ValidateSections();
-				if (IsSkinned() && instanced) throw std::invalid_argument("Skinned meshes cannot be instanced");
-			}
-			void ValidateSkeleton(const Skeleton& skeleton) const { data.ValidateSkeleton(skeleton); }
+			bool Validate() const { return data.Validate() && ValidateSections(data.indices.size(), materials.size(), sections) && !(IsSkinned() && instanced); }
 			void MarkDirty() { ++revision; }
 			void MarkInstancesDirty() { ++instanceRevision; }
 	};
@@ -1233,16 +1191,11 @@ namespace Sapphire {
 			Object* parent = nullptr;
 			Scene* scene = nullptr;
 			Transform transform;
-			bool isStatic = true;
-			bool& renderStatic = isStatic;
+			bool renderStatic = true;
 			int mapResolution = 0;
 			std::shared_ptr<const BakedLighting> bakedLighting;
-			bool spatiallyLoaded = true;
-			bool worldPartitionedMesh = false;
-			bool worldPartitionCell = false;
 			bool initializedForApp = true;
 			bool deleteRequested = false;
-			Object* worldPartitionSourceObject = nullptr;
 			std::uint64_t transformGeneration = 0;
 			explicit Object(std::string name) : name(std::move(name)) {}
 			Object(const Object&) = delete;
@@ -1339,7 +1292,7 @@ namespace Sapphire {
 				}
 				const auto& axes = parent->RotationAxes();
 				transform.position = Math::Add(parent->transform.position, Math::Add(Math::Scale(axes[0], transform.localPosition.x * parent->transform.scale.x), Math::Add(Math::Scale(axes[1], transform.localPosition.y * parent->transform.scale.y), Math::Scale(axes[2], transform.localPosition.z * parent->transform.scale.z))));
-				if (!composedRotationValid || !SameRotation(composedParentRotation, parent->transform.rotation) || !SameRotation(composedLocalRotation, transform.localRotation)) {
+				if (!composedRotationValid || !Math::Same(composedParentRotation, parent->transform.rotation) || !Math::Same(composedLocalRotation, transform.localRotation)) {
 					composedRotation = Math::ComposeRotation(parent->transform.rotation, transform.localRotation, axes);
 					composedParentRotation = parent->transform.rotation;
 					composedLocalRotation = transform.localRotation;
@@ -1394,7 +1347,7 @@ namespace Sapphire {
 
 			void SetParent(Object* nextParent, bool worldPositionStays = true) {
 				if (parent == nextParent) return;
-				for (Object* ancestor = nextParent; ancestor; ancestor = ancestor->parent) if (ancestor == this) throw std::invalid_argument("Object cannot be parented to itself or a descendant");
+				for (Object* ancestor = nextParent; ancestor; ancestor = ancestor->parent) if (ancestor == this) { SDL_Log("Object cannot be parented to itself or a descendant"); return; }
 				const Vector3 worldPosition = transform.position;
 				const Vector3 worldRotation = transform.rotation;
 				const Vector3 worldScale = transform.scale;
@@ -1466,14 +1419,11 @@ namespace Sapphire {
 			}
 
 		private:
-			friend class WorldPartitioner;
-			std::uint64_t partitionVisit = 0;
 			bool rotationAxesValid = false, composedRotationValid = false;
 			Vector3 axesRotation, cachedRotationAxes[3];
 			Vector3 composedParentRotation, composedLocalRotation, composedRotation;
-			static bool SameRotation(const Vector3& a, const Vector3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 			const Vector3 (&RotationAxes())[3] {
-				if (!rotationAxesValid || !SameRotation(axesRotation, transform.rotation)) {
+				if (!rotationAxesValid || !Math::Same(axesRotation, transform.rotation)) {
 					Math::GetRotationAxes(transform.rotation, cachedRotationAxes);
 					axesRotation = transform.rotation;
 					rotationAxesValid = true;
@@ -1517,10 +1467,13 @@ namespace Sapphire {
 	}
 
 	class SoundEmitter : public Component {
-		struct Playback {
-			SDL_AudioStream* stream = nullptr;
+		struct Samples {
 			std::vector<float> stereo;
 			std::vector<float> mono;
+		};
+		struct Playback {
+			SDL_AudioStream* stream = nullptr;
+			std::shared_ptr<const Samples> samples;
 			std::size_t position = 0;
 			float left = 0.0f, right = 0.0f;
 			float appliedSpeed = 0.0f;
@@ -1537,23 +1490,25 @@ namespace Sapphire {
 			while (frames > 0 && !sound.finished) {
 				int count = 0;
 				const int limit = std::min(frames, 1024);
+				const auto& mono = sound.samples->mono;
+				const auto& stereo = sound.samples->stereo;
 				while (count < limit) {
-					if (sound.position >= sound.mono.size()) {
+					if (sound.position >= mono.size()) {
 						if (!sound.looping) { sound.finished = true; break; }
 						sound.position = 0;
 					}
-					const std::size_t run = std::min<std::size_t>(limit - count, sound.mono.size() - sound.position);
+					const std::size_t run = std::min<std::size_t>(limit - count, mono.size() - sound.position);
 					if (sound.positional) {
 						for (std::size_t index = 0; index < run; ++index) {
-							const float sample = sound.mono[sound.position + index];
+							const float sample = mono[sound.position + index];
 							buffer[(count + index) * 2] = sample * sound.left;
 							buffer[(count + index) * 2 + 1] = sample * sound.right;
 						}
 					}
 					else {
 						for (std::size_t index = 0; index < run; ++index) {
-							buffer[(count + index) * 2] = sound.stereo[(sound.position + index) * 2] * sound.left;
-							buffer[(count + index) * 2 + 1] = sound.stereo[(sound.position + index) * 2 + 1] * sound.right;
+							buffer[(count + index) * 2] = stereo[(sound.position + index) * 2] * sound.left;
+							buffer[(count + index) * 2 + 1] = stereo[(sound.position + index) * 2 + 1] * sound.right;
 						}
 					}
 					sound.position += run;
@@ -1806,380 +1761,6 @@ namespace Sapphire {
 			virtual ~FogDensitySource() = default;
 	};
 
-	class WorldPartitioner {
-		using CellKey = std::tuple<int, int, int>;
-		struct Cell { Math::Bounds bounds = Math::EmptyBounds(); std::vector<Object*> members; };
-		std::map<CellKey, Cell> cells;
-		std::vector<Vector3> sourcePositions;
-		std::vector<std::uint8_t> sourcePositionReady;
-		inline static std::uint64_t nextVisit = 0;
-		inline static bool useVisitSet = false;
-		std::vector<Object*> alwaysResidentObjects;
-		struct DynamicObject { Object* object; bool resident = false; };
-		std::vector<DynamicObject> dynamicObjects;
-		std::vector<Object*> residentObjects;
-		std::vector<Object*> residentRenderObjects;
-		std::vector<CellKey> residentCells;
-		std::set<CellKey> residentCellKeys;
-		std::deque<CellKey> pendingCellLoads;
-		std::deque<CellKey> pendingCellUnloads;
-		std::vector<std::unique_ptr<Object>> cellsData;
-		struct SourceSnapshot {
-			Object* object;
-			Transform transform;
-			Mesh* mesh;
-			MeshRevision revision;
-			Material material;
-			std::vector<Material> materials;
-			std::vector<MeshSection> sections;
-			bool renderStatic;
-			bool spatiallyLoaded;
-			bool instanced;
-			bool cullBackfaces;
-			Vector3 padding;
-			bool animated;
-			std::size_t firstCell = 0, cellCount = 0;
-			bool materialDirty = false;
-		};
-		std::vector<SourceSnapshot> sources;
-		int partitionSize = 0;
-		float loadingRange = 0.0f;
-		CellKey sourceCell{};
-		Vector3 sourceForward{};
-		bool initialized = false;
-		bool dirty = true;
-		bool hasCellSelection = false;
-		bool initialCellLoadComplete = false;
-		bool streamLoadNext = true;
-		std::chrono::steady_clock::time_point nextCellStreamTime{};
-
-		static CellKey Key(const Vector3& position, int size) {
-			return {static_cast<int>(std::floor(position.x / size)), static_cast<int>(std::floor(position.y / size)), static_cast<int>(std::floor(position.z / size))};
-		}
-
-		void IncludeBounds(const CellKey& key, const Vector3& point) { Math::Include(cells[key].bounds, point); }
-
-		void Rebuild(const std::vector<std::unique_ptr<Object>>& objects, int size) {
-			const auto previousResidentCells = residentCells;
-			const bool hadSelection = hasCellSelection;
-			cells.clear();
-			alwaysResidentObjects.clear();
-			dynamicObjects.clear();
-			residentObjects.clear();
-			residentRenderObjects.clear();
-			residentCells.clear();
-			residentCellKeys.clear();
-			pendingCellLoads.clear();
-			pendingCellUnloads.clear();
-			cellsData.clear();
-			sources.clear();
-			partitionSize = size;
-			for (const auto& object : objects) {
-				if (!object->initializedForApp) continue;
-				object->worldPartitionedMesh = false;
-				Mesh* mesh = object->GetComponent<Mesh>();
-				SourceSnapshot snapshot{object.get(), object->transform, mesh, {}, Material{}, {}, mesh ? mesh->sections : std::vector<MeshSection>{}, object->renderStatic, object->spatiallyLoaded, mesh && mesh->instanced, mesh && mesh->cullBackfaces, mesh ? mesh->vertexBoundsPadding : Vector3{}, mesh && mesh->vertexAnimated};
-				if (mesh) {
-					mesh->Validate();
-					if (mesh->IsSkinned()) {
-						Skeleton* skeleton = object->GetComponent<Skeleton>();
-						if (!skeleton) throw std::invalid_argument("Skinned meshes require a skeleton on the same object");
-						mesh->ValidateSkeleton(*skeleton);
-					}
-					snapshot.revision.Set(*mesh);
-				}
-				sources.push_back(std::move(snapshot));
-				if (!object->spatiallyLoaded) {
-					alwaysResidentObjects.push_back(object.get());
-					continue;
-				}
-				if (!object->renderStatic) {
-					dynamicObjects.push_back({object.get(), false});
-					continue;
-				}
-				if (!mesh || mesh->instanced || mesh->IsSkinned() || mesh->data.indices.size() < 3 || mesh->data.vertices.empty()) {
-					const CellKey key = Key(object->transform.position, size);
-					cells[key].members.push_back(object.get());
-					IncludeBounds(key, object->transform.position);
-					continue;
-				}
-				using VertexMap = std::unordered_map<std::uint32_t, std::uint32_t>;
-				struct CellMesh {
-					MeshData data;
-					VertexMap vertices;
-					std::vector<MeshSection> sections;
-					Math::Bounds bounds = Math::EmptyBounds();
-				};
-				std::map<CellKey, CellMesh> cellMeshes;
-				const Math::Matrix4 model = Math::Model(object->transform);
-				sourcePositions.resize(mesh->data.vertices.size());
-				sourcePositionReady.assign(mesh->data.vertices.size(), 0);
-				auto position = [&](std::uint32_t index) -> const Vector3& {
-					if (!sourcePositionReady[index]) {
-						sourcePositions[index] = Math::TransformPoint(model, mesh->data.vertices[index].position);
-						sourcePositionReady[index] = 1;
-					}
-					return sourcePositions[index];
-				};
-				const std::size_t sectionCount = mesh->SectionCount();
-				for (std::size_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
-					const MeshSection section = mesh->GetSection(sectionIndex);
-					for (std::size_t index = section.firstIndex; index + 2 < static_cast<std::size_t>(section.firstIndex) + section.indexCount; index += 3) {
-						const std::uint32_t sourceIndices[3] = {mesh->data.indices[index], mesh->data.indices[index + 1], mesh->data.indices[index + 2]};
-						const Vector3& a = position(sourceIndices[0]);
-						const Vector3& b = position(sourceIndices[1]);
-						const Vector3& c = position(sourceIndices[2]);
-						const CellKey key = Math::TriangleCell(a, b, c, size);
-						auto [cellEntry, insertedCell] = cellMeshes.try_emplace(key);
-						CellMesh& cell = cellEntry->second;
-						MeshData& cellMesh = cell.data;
-						const std::uint32_t materialIndex = section.materialIndex;
-						auto& sections = cell.sections;
-						if (sections.empty() || sections.back().materialIndex != materialIndex) sections.push_back({static_cast<std::uint32_t>(cellMesh.indices.size()), 0, materialIndex});
-						VertexMap& vertices = cell.vertices;
-						for (const auto sourceIndex : sourceIndices) {
-							auto [entry, inserted] = vertices.try_emplace(sourceIndex, static_cast<std::uint32_t>(cellMesh.vertices.size()));
-							if (inserted) {
-								cellMesh.vertices.push_back(mesh->data.vertices[sourceIndex]);
-								Math::Include(cell.bounds, position(sourceIndex));
-							}
-							cellMesh.indices.push_back(entry->second);
-						}
-						sections.back().indexCount += 3;
-					}
-				}
-				if (cellMeshes.empty()) {
-					const CellKey key = Key(object->transform.position, size);
-					cells[key].members.push_back(object.get());
-					IncludeBounds(key, object->transform.position);
-					continue;
-				}
-				object->worldPartitionedMesh = true;
-				auto& splitSource = sources.back();
-				splitSource.firstCell = cellsData.size();
-				splitSource.cellCount = cellMeshes.size();
-				splitSource.material = mesh->material;
-				splitSource.materials = mesh->materials;
-				for (auto& [key, cellData] : cellMeshes) {
-					auto cellObject = std::make_unique<Object>(object->name);
-					cellObject->scene = object->scene;
-					cellObject->transform = object->transform;
-					cellObject->renderStatic = true;
-					cellObject->mapResolution = object->mapResolution;
-					cellObject->worldPartitionCell = true;
-					cellObject->worldPartitionSourceObject = object.get();
-					Mesh& cellMesh = cellObject->AddComponent<Mesh>();
-					cellMesh.data = std::move(cellData.data);
-					cellMesh.material = mesh->material;
-					cellMesh.materials = mesh->materials;
-					cellMesh.sections = std::move(cellData.sections);
-					cellMesh.cullBackfaces = mesh->cullBackfaces;
-					cellMesh.vertexBoundsPadding = mesh->vertexBoundsPadding;
-					cellMesh.vertexAnimated = mesh->vertexAnimated;
-					cellMesh.bakedLighting = mesh->bakedLighting;
-					cells[key].members.push_back(object.get());
-					cells[key].members.push_back(cellObject.get());
-					const Math::Bounds cellMeshBoundsValue = cellData.bounds;
-					IncludeBounds(key, cellMeshBoundsValue.minimum);
-					IncludeBounds(key, cellMeshBoundsValue.maximum);
-					cellsData.push_back(std::move(cellObject));
-				}
-			}
-			for (const auto& key : previousResidentCells) {
-				if (cells.count(key) && residentCellKeys.insert(key).second) residentCells.push_back(key);
-			}
-			hasCellSelection = false;
-			if (!hadSelection) initialCellLoadComplete = false;
-			initialized = true;
-			dirty = false;
-		}
-
-		public:
-			void MarkDirty() { dirty = true; }
-
-			void Update(const std::vector<std::unique_ptr<Object>>& objects, const Camera* camera, int size, float range) {
-				if (!camera || !camera->owner || size <= 0) {
-					cells.clear();
-					alwaysResidentObjects.clear();
-					dynamicObjects.clear();
-					residentObjects.clear();
-					residentRenderObjects.clear();
-					residentCells.clear();
-					residentCellKeys.clear();
-					pendingCellLoads.clear();
-					pendingCellUnloads.clear();
-					cellsData.clear();
-					hasCellSelection = false;
-					initialCellLoadComplete = false;
-					nextCellStreamTime = {};
-					for (const auto& object : objects) {
-						object->worldPartitionedMesh = false;
-						if (!object->initializedForApp) continue;
-						residentObjects.push_back(object.get());
-						residentRenderObjects.push_back(object.get());
-					}
-					partitionSize = size;
-					initialized = false;
-					dirty = true;
-					return;
-				}
-				Vector3 sourcePosition = camera->owner->transform.position;
-				Vector3 forward{};
-				const CellKey nextSource = Key(sourcePosition, size);
-				std::size_t sourceIndex = 0;
-				const bool needsRebuild = !initialized || dirty || partitionSize != size;
-				if (!needsRebuild) for (const auto& object : objects) {
-					if (!object->initializedForApp) continue;
-					if (sourceIndex >= sources.size() || sources[sourceIndex].object != object.get()) { dirty = true; break; }
-					auto& source = sources[sourceIndex++];
-					Mesh* mesh = object->GetComponent<Mesh>();
-					const auto& a = source.transform;
-					const auto& b = object->transform;
-					const bool transformChanged = source.renderStatic && source.spatiallyLoaded && !object->GetComponent<Camera>() && std::tie(a.position.x, a.position.y, a.position.z, a.rotation.x, a.rotation.y, a.rotation.z, a.scale.x, a.scale.y, a.scale.z) != std::tie(b.position.x, b.position.y, b.position.z, b.rotation.x, b.rotation.y, b.rotation.z, b.scale.x, b.scale.y, b.scale.z);
-					if (source.renderStatic != object->renderStatic || source.spatiallyLoaded != object->spatiallyLoaded || source.mesh != mesh || transformChanged || (mesh && (!source.revision.Matches(*mesh) || source.instanced != mesh->instanced))) { dirty = true; break; }
-					if (mesh) {
-						bool sectionsChanged = source.sections.size() != mesh->sections.size();
-						for (std::size_t index = 0; !sectionsChanged && index < source.sections.size(); ++index) sectionsChanged = std::tie(source.sections[index].firstIndex, source.sections[index].indexCount, source.sections[index].materialIndex) != std::tie(mesh->sections[index].firstIndex, mesh->sections[index].indexCount, mesh->sections[index].materialIndex);
-						if (sectionsChanged) { dirty = true; break; }
-						if (!source.cellCount) continue;
-						bool materialsChanged = source.material.Key() != mesh->material.Key() || source.materials.size() != mesh->materials.size();
-						for (std::size_t index = 0; !materialsChanged && index < source.materials.size(); ++index) materialsChanged = source.materials[index].Key() != mesh->materials[index].Key();
-						if (materialsChanged || source.cullBackfaces != mesh->cullBackfaces || source.animated != mesh->vertexAnimated || std::tie(source.padding.x, source.padding.y, source.padding.z) != std::tie(mesh->vertexBoundsPadding.x, mesh->vertexBoundsPadding.y, mesh->vertexBoundsPadding.z)) source.materialDirty = true;
-					}
-				}
-				if (!needsRebuild && sourceIndex != sources.size()) dirty = true;
-				if (!needsRebuild && !dirty) {
-					for (auto& source : sources) if (source.materialDirty) {
-						Mesh* sourceMesh = source.mesh;
-						for (std::size_t index = source.firstCell; index < source.firstCell + source.cellCount; ++index) {
-							Mesh* cellMesh = cellsData[index]->GetComponent<Mesh>();
-							cellMesh->material = sourceMesh->material;
-							cellMesh->materials = sourceMesh->materials;
-							cellMesh->cullBackfaces = sourceMesh->cullBackfaces;
-							cellMesh->vertexBoundsPadding = sourceMesh->vertexBoundsPadding;
-							cellMesh->vertexAnimated = sourceMesh->vertexAnimated;
-						}
-						source.material = sourceMesh->material; source.materials = sourceMesh->materials; source.cullBackfaces = sourceMesh->cullBackfaces; source.padding = sourceMesh->vertexBoundsPadding; source.animated = sourceMesh->vertexAnimated;
-						source.materialDirty = false;
-					}
-				}
-				if (!initialized || dirty || partitionSize != size) Rebuild(objects, size);
-				const float loadRange = std::max(range, 0.0f);
-				const float unloadRange = loadRange + size;
-				const float loadRangeSquared = loadRange * loadRange;
-				const float unloadRangeSquared = unloadRange * unloadRange;
-				if (!pendingCellLoads.empty() || !hasCellSelection || sourceCell != nextSource || loadingRange != range) forward = camera->owner->transform.Forward();
-				const bool directionChanged = !pendingCellLoads.empty() && Math::Dot(sourceForward, forward) < 0.9659258f;
-				const bool refreshCells = !hasCellSelection || sourceCell != nextSource || loadingRange != range || directionChanged;
-				if (refreshCells) {
-					const float priorityAngle = std::min(camera->fieldOfView * 0.5f + 15.0f, 89.0f) * Math::degreesToRadians;
-					const float forwardThreshold = std::cos(priorityAngle);
-					pendingCellLoads.clear();
-					pendingCellUnloads.clear();
-					std::vector<std::tuple<int, float, CellKey>> ordered;
-					const auto distanceSquaredToBounds = [&](const Math::Bounds& bounds, Vector3* delta) {
-						const Vector3 closest{std::clamp(sourcePosition.x, bounds.minimum.x, bounds.maximum.x), std::clamp(sourcePosition.y, bounds.minimum.y, bounds.maximum.y), std::clamp(sourcePosition.z, bounds.minimum.z, bounds.maximum.z)};
-						const Vector3 difference{closest.x - sourcePosition.x, closest.y - sourcePosition.y, closest.z - sourcePosition.z};
-						if (delta) *delta = difference;
-						return Math::Dot(difference, difference);
-					};
-					std::vector<std::pair<float, CellKey>> unloads;
-					for (const auto& [key, cell] : cells) {
-						Vector3 difference;
-						const float distanceSquared = distanceSquaredToBounds(cell.bounds, &difference);
-						if (residentCellKeys.count(key)) {
-							if (key != nextSource && distanceSquared > loadRangeSquared && distanceSquared > unloadRangeSquared) unloads.emplace_back(distanceSquared, key);
-							continue;
-						}
-						if (key == nextSource || distanceSquared <= loadRangeSquared) {
-							int priority = -1;
-							if (key != nextSource) {
-								const float distance = std::sqrt(distanceSquared);
-								const float alignment = distance > 0.0001f ? Math::Dot(Math::Scale(difference, 1.0f / distance), forward) : 1.0f;
-								priority = alignment >= forwardThreshold ? 0 : 1;
-							}
-							ordered.emplace_back(priority, distanceSquared, key);
-						}
-					}
-					std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right) {
-						if (std::get<0>(left) != std::get<0>(right)) return std::get<0>(left) < std::get<0>(right);
-						if (std::get<1>(left) != std::get<1>(right)) return std::get<1>(left) < std::get<1>(right);
-						return std::get<2>(left) < std::get<2>(right);
-					});
-					for (const auto& entry : ordered) {
-						const CellKey& key = std::get<2>(entry);
-						if (!residentCellKeys.count(key)) pendingCellLoads.push_back(key);
-					}
-					std::sort(unloads.begin(), unloads.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
-					for (const auto& entry : unloads) pendingCellUnloads.push_back(entry.second);
-					if (!initialCellLoadComplete) {
-						if (cells.count(nextSource) && residentCellKeys.insert(nextSource).second) residentCells.push_back(nextSource);
-						pendingCellLoads.erase(std::remove(pendingCellLoads.begin(), pendingCellLoads.end(), nextSource), pendingCellLoads.end());
-						initialCellLoadComplete = true;
-						nextCellStreamTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
-					}
-					sourceCell = nextSource;
-					sourceForward = forward;
-					loadingRange = range;
-					hasCellSelection = true;
-				}
-				if (!pendingCellLoads.empty() || !pendingCellUnloads.empty()) {
-					const auto now = std::chrono::steady_clock::now();
-					if (now >= nextCellStreamTime) {
-						const bool canLoad = !pendingCellLoads.empty();
-						const bool canUnload = !pendingCellUnloads.empty();
-						if (canLoad && (!canUnload || streamLoadNext)) {
-							const CellKey key = pendingCellLoads.front();
-							pendingCellLoads.pop_front();
-							if (residentCellKeys.insert(key).second) {
-								residentCells.push_back(key);
-							}
-							streamLoadNext = false;
-							nextCellStreamTime = now + std::chrono::milliseconds(8);
-						}
-						else if (canUnload) {
-							const CellKey key = pendingCellUnloads.front();
-							pendingCellUnloads.pop_front();
-							residentCellKeys.erase(key);
-							residentCells.erase(std::remove(residentCells.begin(), residentCells.end(), key), residentCells.end());
-							streamLoadNext = true;
-							nextCellStreamTime = now + std::chrono::milliseconds(8);
-						}
-					}
-				}
-				residentObjects.clear();
-				residentRenderObjects.clear();
-				if (nextVisit == std::numeric_limits<std::uint64_t>::max()) useVisitSet = true;
-				const std::uint64_t visit = useVisitSet ? 0 : ++nextVisit;
-				std::unordered_set<Object*> residentSet;
-				auto addResident = [&](Object* object) {
-					if (visit) {
-						if (object->partitionVisit == visit) return;
-						object->partitionVisit = visit;
-					}
-					else if (!residentSet.insert(object).second) return;
-					residentObjects.push_back(object);
-					if (!object->worldPartitionedMesh || object->worldPartitionCell) residentRenderObjects.push_back(object);
-				};
-				for (const auto& key : residentCells) {
-					for (auto* object : cells.at(key).members) addResident(object);
-				}
-				for (auto& entry : dynamicObjects) {
-					auto* object = entry.object;
-					const Vector3 difference{object->transform.position.x - sourcePosition.x, object->transform.position.y - sourcePosition.y, object->transform.position.z - sourcePosition.z};
-					const float distanceSquared = Math::Dot(difference, difference);
-					entry.resident = distanceSquared <= loadRangeSquared || (entry.resident && distanceSquared <= unloadRangeSquared);
-					if (entry.resident) addResident(object);
-				}
-				if (camera->owner->parent) addResident(camera->owner->parent);
-				addResident(camera->owner);
-				for (auto* object : alwaysResidentObjects) addResident(object);
-			}
-
-			const std::vector<Object*>& Objects() const { return residentObjects; }
-			const std::vector<Object*>& RenderObjects() const { return residentRenderObjects; }
-	};
-
 	namespace Graphics {
 		void PrepareScene(Scene& scene);
 		void BakeLighting(Scene& scene);
@@ -2188,20 +1769,6 @@ namespace Sapphire {
 	class Scene {
 		public:
 			bool ValidateLighting();
-			void ClearLighting() {
-				bool changed = hasLightingState;
-				hasLightingState = false;
-				lightingMeshes.clear();
-				lightingLights.clear();
-				lightingChannels.clear();
-				for (auto& object : objects) {
-					if (!object->bakedLighting) continue;
-					changed = true;
-					if (object->SetBakedLighting(nullptr)) continue;
-					object->bakedLighting.reset();
-				}
-				if (changed) worldPartitioner.MarkDirty();
-			}
 			int LightingChannel(const Object* object) const {
 				const auto found = lightingChannels.find(object);
 				return found == lightingChannels.end() ? -2 : found->second;
@@ -2210,9 +1777,6 @@ namespace Sapphire {
 			Object* soundListener = nullptr;
 			Vector3 gravity{0.0f, 0.0f, -9.81f};
 			int cellSize = 20;
-			bool worldPartition = true;
-			int partitionSize = 200;
-			float partitionBuffer = 1.50f;
 			int anisotropy = 0;
 			int mapResolution = 4096;
 			bool ambientLight = true;
@@ -2232,16 +1796,16 @@ namespace Sapphire {
 				objects.push_back(std::make_unique<T>(std::move(name)));
 				objects.back()->scene = this;
 				if (appActive) objects.back()->initializedForApp = false;
-				worldPartitioner.MarkDirty();
+				if constexpr (std::is_base_of_v<FogDensitySource, T>) fogSources.emplace_back(objects.back().get(), static_cast<T*>(objects.back().get()));
 				return static_cast<T&>(*objects.back());
 			}
 
 			template <typename T>
 			void AddObject(std::unique_ptr<T> object) {
+				if constexpr (std::is_base_of_v<FogDensitySource, T>) fogSources.emplace_back(object.get(), object.get());
 				objects.push_back(std::move(object));
 				objects.back()->scene = this;
 				if (appActive) objects.back()->initializedForApp = false;
-				worldPartitioner.MarkDirty();
 			}
 
 			Object* Find(const std::string& name) {
@@ -2259,13 +1823,6 @@ namespace Sapphire {
 						break;
 					}
 				}
-				UpdateWorldPartition();
-			}
-
-			void UpdateWorldPartition() {
-				UpdateTransforms();
-				const float range = activeCamera ? activeCamera->far * std::max(partitionBuffer, 0.0f) : 0.0f;
-				worldPartitioner.Update(objects, activeCamera, worldPartition ? partitionSize : 0, range);
 			}
 
 			void UpdateTransforms() {
@@ -2276,11 +1833,9 @@ namespace Sapphire {
 			void SetAppActive(bool active) {
 				appActive = active;
 				if (!active) for (auto& object : objects) object->initializedForApp = true;
-				worldPartitioner.MarkDirty();
 			}
 
-			const std::vector<Object*>& ResidentObjects() const { return worldPartitioner.Objects(); }
-			const std::vector<Object*>& ResidentRenderObjects() const { return worldPartitioner.RenderObjects(); }
+			const std::vector<std::pair<Object*, const FogDensitySource*>>& FogSources() const { return fogSources; }
 
 			std::vector<std::unique_ptr<Object>>& Objects() {
 				return objects;
@@ -2298,7 +1853,7 @@ namespace Sapphire {
 				}
 				if (!deletedCount) return;
 				if (lightingDeleted) ClearLighting();
-				if (deletedCount > retiredObjects.max_size() - retiredObjects.size()) throw std::length_error("Retired object count exceeds supported range");
+				fogSources.erase(std::remove_if(fogSources.begin(), fogSources.end(), [](const auto& source) { return source.first->deleteRequested; }), fogSources.end());
 				retiredObjects.reserve(retiredObjects.size() + deletedCount);
 				std::size_t destination = 0;
 				for (std::size_t index = 0; index < objects.size(); ++index) {
@@ -2309,7 +1864,6 @@ namespace Sapphire {
 					}
 				}
 				objects.resize(destination);
-				worldPartitioner.MarkDirty();
 			}
 			Object* ResolveSoundListener() const {
 				if (!soundListener) return nullptr;
@@ -2320,6 +1874,15 @@ namespace Sapphire {
 			void ReleaseDeleted() { retiredObjects.clear(); }
 
 		private:
+			void ClearLighting() {
+				hasLightingState = false;
+				lightingMeshes.clear();
+				lightingLights.clear();
+				lightingChannels.clear();
+				for (auto& object : objects) {
+					if (object->bakedLighting && !object->SetBakedLighting(nullptr)) object->bakedLighting.reset();
+				}
+			}
 			struct LightingMeshState {
 				Object* object = nullptr;
 				const Mesh* mesh = nullptr;
@@ -2344,7 +1907,7 @@ namespace Sapphire {
 			std::vector<std::unique_ptr<Object>> retiredObjects;
 			bool appActive = false;
 			std::uint64_t transformGeneration = 0;
-			WorldPartitioner worldPartitioner;
+			std::vector<std::pair<Object*, const FogDensitySource*>> fogSources;
 	};
 
 	bool SoundEmitter::Start(const std::string& path, bool loop) {
@@ -2355,29 +1918,40 @@ namespace Sapphire {
 			if (same) return true;
 		}
 		if (!Audio::device) { SDL_Log("Audio device is not initialized"); return false; }
-		SDL_AudioSpec source{};
-		Uint8* data = nullptr;
-		Uint32 length = 0;
-		std::filesystem::path resolved(path);
-		if (!SDL_LoadWAV(resolved.string().c_str(), &source, &data, &length)) {
-			const char* base = SDL_GetBasePath();
-			if (!resolved.is_relative() || !base || !SDL_LoadWAV((ResourceDirectory() / resolved).string().c_str(), &source, &data, &length)) {
+		static std::unordered_map<std::string, std::shared_ptr<const Samples>> cache;
+		auto& samples = cache[path];
+		if (!samples) {
+			SDL_AudioSpec source{};
+			Uint8* data = nullptr;
+			Uint32 length = 0;
+			const std::filesystem::path resolved(path);
+			if (!SDL_LoadWAV(resolved.string().c_str(), &source, &data, &length) && (!resolved.is_relative() || !SDL_LoadWAV((ResourceDirectory() / resolved).string().c_str(), &source, &data, &length))) {
 				SDL_Log("Could not load sound %s: %s", path.c_str(), SDL_GetError());
+				cache.erase(path);
 				return false;
 			}
+			const SDL_AudioSpec format{SDL_AUDIO_F32, 2, 48000};
+			Uint8* converted = nullptr;
+			int convertedLength = 0;
+			const bool ok = length <= static_cast<Uint32>(std::numeric_limits<int>::max()) && SDL_ConvertAudioSamples(&source, data, static_cast<int>(length), &format, &converted, &convertedLength);
+			SDL_free(data);
+			if (!ok || convertedLength < 8) {
+				SDL_free(converted);
+				SDL_Log("Could not convert sound %s: %s", path.c_str(), SDL_GetError());
+				cache.erase(path);
+				return false;
+			}
+			auto loaded = std::make_shared<Samples>();
+			const float* values = reinterpret_cast<const float*>(converted);
+			loaded->stereo.assign(values, values + convertedLength / sizeof(float));
+			SDL_free(converted);
+			loaded->mono.resize(loaded->stereo.size() / 2);
+			for (std::size_t i = 0; i < loaded->mono.size(); ++i) loaded->mono[i] = (loaded->stereo[i * 2] + loaded->stereo[i * 2 + 1]) * 0.5f;
+			samples = std::move(loaded);
 		}
 		auto next = std::make_unique<Playback>();
-		SDL_AudioSpec format{SDL_AUDIO_F32, 2, 48000};
-		Uint8* converted = nullptr;
-		int convertedLength = 0;
-		bool ok = length <= static_cast<Uint32>(std::numeric_limits<int>::max()) && SDL_ConvertAudioSamples(&source, data, static_cast<int>(length), &format, &converted, &convertedLength);
-		SDL_free(data);
-		if (!ok || convertedLength < 8) { SDL_free(converted); SDL_Log("Could not convert sound %s: %s", path.c_str(), SDL_GetError()); return false; }
-		const float* samples = reinterpret_cast<const float*>(converted);
-		next->stereo.assign(samples, samples + convertedLength / sizeof(float));
-		SDL_free(converted);
-		next->mono.resize(next->stereo.size() / 2);
-		for (std::size_t i = 0; i < next->mono.size(); ++i) next->mono[i] = (next->stereo[i * 2] + next->stereo[i * 2 + 1]) * 0.5f;
+		const SDL_AudioSpec format{SDL_AUDIO_F32, 2, 48000};
+		next->samples = samples;
 		next->looping = loop;
 		next->path = path;
 		const Object* listener = owner && owner->scene ? owner->scene->ResolveSoundListener() : nullptr;
@@ -2782,38 +2356,36 @@ namespace Sapphire {
 			std::filesystem::path path;
 
 			public:
-				explicit S3DReader(const std::string& fileName) {
-					path = fileName;
+				bool ok = false;
+
+				explicit S3DReader(const std::string& fileName) : path(fileName) {
 					std::ifstream file(path, std::ios::binary | std::ios::ate);
 					if (!file && path.is_relative()) {
-						const char* base = SDL_GetBasePath();
-						if (base) {
-							path = ResourceDirectory() / path;
-							file.clear();
-							file.open(path, std::ios::binary | std::ios::ate);
-						}
+						path = ResourceDirectory() / path;
+						file.open(path, std::ios::binary | std::ios::ate);
 					}
-					if (!file) throw std::runtime_error("Could not open asset file");
+					if (!file) return;
 					const auto length = file.tellg();
-					if (length < 8 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("Invalid asset file size");
+					if (length < 8 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::uint32_t>::max()) return;
 					data.resize(static_cast<std::size_t>(length));
 					file.seekg(0);
-					file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
-					if (!file) throw std::runtime_error("Could not read asset file");
-					path = std::filesystem::absolute(path);
+					ok = static_cast<bool>(file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())));
+					std::error_code error;
+					auto absolute = std::filesystem::absolute(path, error);
+					if (!error) path = std::move(absolute);
 				}
 
 				template <typename T> T Read() {
 					if constexpr (std::is_floating_point_v<T>) {
-						static_assert(sizeof(T) == sizeof(std::uint32_t));
 						const std::uint32_t bits = Read<std::uint32_t>();
 						T value;
 						std::memcpy(&value, &bits, sizeof(value));
-						if (!std::isfinite(value)) throw std::runtime_error("Non-finite asset value");
-						return value;
+						if (std::isfinite(value)) return value;
+						ok = false;
+						return T{};
 					}
 					else {
-						if (sizeof(T) > data.size() - offset) throw std::runtime_error("Truncated asset file");
+						if (!ok || sizeof(T) > data.size() - offset) { ok = false; return T{}; }
 						using Unsigned = std::make_unsigned_t<T>;
 						Unsigned value = 0;
 						for (std::size_t index = 0; index < sizeof(T); ++index) value |= static_cast<Unsigned>(data[offset++]) << (index * 8);
@@ -2823,8 +2395,9 @@ namespace Sapphire {
 
 				std::uint32_t Count(std::size_t itemSize) {
 					const auto count = Read<std::uint32_t>();
-					if (itemSize && count > (data.size() - offset) / itemSize) throw std::runtime_error("Invalid S3D count");
-					return count;
+					if (!itemSize || count <= (data.size() - offset) / itemSize) return count;
+					ok = false;
+					return 0;
 				}
 
 				std::string String() {
@@ -2834,14 +2407,15 @@ namespace Sapphire {
 					return value;
 				}
 
+				bool Signature(char kind) { return Read<std::uint8_t>() == 'S' && Read<std::uint8_t>() == '3' && Read<std::uint8_t>() == kind && Read<std::uint8_t>() == 0; }
 				Vector3 Vector() { return {Read<float>(), Read<float>(), Read<float>()}; }
 				Transform TransformValue() { return {Vector(), Vector(), Vector()}; }
 				const std::filesystem::path& FilePath() const { return path; }
 				std::size_t Remaining() const { return data.size() - offset; }
-				bool Finished() const { return offset == data.size(); }
+				bool Finished() const { return ok && offset == data.size(); }
 		};
 
-		void ReadS3DModel(S3DReader& reader, S3DRecord& record) {
+		bool ReadS3DModel(S3DReader& reader, S3DRecord& record) {
 			record.data.vertices.resize(reader.Count(48));
 			record.data.indices.resize(reader.Count(4));
 			record.sections.resize(reader.Count(12));
@@ -2875,102 +2449,96 @@ namespace Sapphire {
 				for (auto& index : skin.boneIndices) index = reader.Read<std::uint16_t>();
 				for (auto& weight : skin.weights) weight = reader.Read<std::uint16_t>();
 			}
-			record.data.Validate();
-			Mesh::ValidateSections(record.data.indices.size(), record.materials.size(), record.sections);
-			if (!record.bones.empty()) {
-				Skeleton skeleton;
-				skeleton.bones = std::move(record.bones);
-				if (!record.data.skinWeights.empty()) record.data.ValidateSkeleton(skeleton);
-				else skeleton.Validate();
-				record.bones = std::move(skeleton.bones);
-			}
-			else if (!record.data.skinWeights.empty()) throw std::runtime_error("Skinned mesh has no skeleton");
+			if (!reader.ok || !record.data.Validate() || !Mesh::ValidateSections(record.data.indices.size(), record.materials.size(), record.sections)) return false;
+			if (record.bones.empty()) return record.data.skinWeights.empty();
+			Skeleton skeleton;
+			skeleton.bones = std::move(record.bones);
+			const bool valid = skeleton.Validate() && Detail::ValidateSkeletonIndices(record.data, skeleton);
+			record.bones = std::move(skeleton.bones);
+			return valid;
 		}
 
-		std::vector<S3DRecord> ReadS3D(const std::string& fileName, std::filesystem::path& filePath, std::unordered_map<std::string, S3DRecord>& models) {
+		bool ReadS3D(const std::string& fileName, std::filesystem::path& filePath, std::unordered_map<std::string, S3DRecord>& models, std::vector<S3DRecord>& records) {
 			S3DReader reader(fileName);
 			filePath = reader.FilePath();
-			if (reader.Read<std::uint8_t>() != 'S' || reader.Read<std::uint8_t>() != '3' || reader.Read<std::uint8_t>() != 'D' || reader.Read<std::uint8_t>() != 0) throw std::runtime_error("Invalid S3D signature");
+			if (!reader.Signature('D')) return false;
 			const auto modelCount = reader.Count(1);
 			models.reserve(modelCount);
 			for (std::uint32_t modelIndex = 0; modelIndex < modelCount; ++modelIndex) {
 				S3DRecord model{};
 				model.name = reader.String();
-				ReadS3DModel(reader, model);
 				std::string name = model.name;
-				if (!models.emplace(std::move(name), std::move(model)).second) throw std::runtime_error("Duplicate S3D model name");
+				if (!ReadS3DModel(reader, model) || !models.emplace(std::move(name), std::move(model)).second) return false;
 			}
 			const auto objectCount = reader.Count(1);
-			if (!objectCount) throw std::runtime_error("S3D contains no objects");
-			std::vector<S3DRecord> records;
+			if (!objectCount) return false;
 			records.reserve(objectCount);
 			std::unordered_set<std::string> names;
 			std::unordered_set<std::string> parents;
-			for (std::uint32_t objectIndex = 0; objectIndex < objectCount; ++objectIndex) {
+			for (std::uint32_t objectIndex = 0; objectIndex < objectCount && reader.ok; ++objectIndex) {
 				S3DRecord record{};
 				record.name = reader.String();
-				if (!names.insert(record.name).second) throw std::runtime_error("Duplicate S3D object name");
 				record.type = reader.Read<std::uint8_t>();
 				const auto parameterCount = reader.Count(8);
-				if (!parameterCount) throw std::runtime_error("S3D object has no hierarchy parameter");
+				if (!names.insert(record.name).second || !parameterCount) return false;
 				record.parameters.reserve(parameterCount);
 				std::unordered_set<std::string> keys;
 				for (std::uint32_t parameterIndex = 0; parameterIndex < parameterCount; ++parameterIndex) {
 					std::string key = reader.String();
 					std::string value = reader.String();
-					if (!keys.insert(key).second || (parameterIndex && (key == "isParent" || key == "parent"))) throw std::runtime_error("Invalid S3D parameter key");
+					if (!keys.insert(key).second || (parameterIndex && (key == "isParent" || key == "parent"))) return false;
 					record.parameters.emplace_back(std::move(key), std::move(value));
 				}
 				const auto& hierarchy = record.parameters.front();
 				if (hierarchy.first == "isParent") {
-					if (hierarchy.second != "True" && hierarchy.second != "False") throw std::runtime_error("Invalid S3D isParent value");
+					if (hierarchy.second != "True" && hierarchy.second != "False") return false;
 					if (hierarchy.second == "True") parents.insert(record.name);
 				}
-				else if (hierarchy.first == "parent") {
-					if (!parents.count(hierarchy.second)) throw std::runtime_error("S3D child references a missing or later parent");
-				}
-				else throw std::runtime_error("Invalid S3D hierarchy parameter");
+				else if (hierarchy.first != "parent" || !parents.count(hierarchy.second)) return false;
 				record.transform = reader.TransformValue();
 				if (record.type == 0) {
 					record.source = reader.String();
-					if (!models.count(record.source)) throw std::runtime_error("S3D object references a missing model");
+					if (!models.count(record.source)) return false;
 				}
 				else if (record.type == 1) {
 					const auto type = reader.Read<std::uint8_t>();
-					if (type > 2) throw std::runtime_error("Invalid S3D light type");
+					if (type > 2) return false;
 					record.light.type = static_cast<Light::Type>(type);
 					record.light.color = reader.Vector();
 					record.light.intensity = reader.Read<float>(); record.light.range = reader.Read<float>(); record.light.innerSpotAngle = reader.Read<float>(); record.light.outerSpotAngle = reader.Read<float>();
 					record.light.castShadows = reader.Read<std::uint8_t>() != 0;
-					reader.Read<float>(); // Consume the stored bias; loaded lights use the current Light default.
+					reader.Read<float>();
 				}
-				else throw std::runtime_error("Invalid S3D object type");
+				else return false;
 				records.push_back(std::move(record));
 			}
-			if (!reader.Finished()) throw std::runtime_error("Invalid S3D structure");
-			return records;
+			return reader.Finished();
 		}
 	}
 
 	AnimationClip* Animator::Load(const std::string& path) {
 		if (auto found = clips.find(path); found != clips.end()) return &found->second;
-		try {
-			S3DReader reader(path);
-			if (reader.Read<std::uint8_t>() != 'S' || reader.Read<std::uint8_t>() != '3' || reader.Read<std::uint8_t>() != 'A' || reader.Read<std::uint8_t>() != 0) throw std::runtime_error("Invalid S3A signature");
-			AnimationClip clip;
-			clip.boneCount = reader.Read<std::uint32_t>();
-			clip.frameCount = reader.Read<std::uint32_t>();
-			clip.sampleRate = reader.Read<float>();
-			if (!clip.boneCount || !clip.frameCount || clip.sampleRate <= 0.0f || static_cast<std::uint64_t>(clip.boneCount) * clip.frameCount != reader.Remaining() / 40 || reader.Remaining() % 40) throw std::runtime_error("Invalid S3A dimensions");
-			clip.samples.resize(static_cast<std::size_t>(clip.boneCount) * clip.frameCount);
-			for (auto& sample : clip.samples) {
-				sample.position = reader.Vector();
-				sample.rotation = Math::NormalizeQuaternion({reader.Read<float>(), reader.Read<float>(), reader.Read<float>(), reader.Read<float>()});
-				sample.scale = reader.Vector();
-			}
-			return &clips.emplace(path, std::move(clip)).first->second;
+		S3DReader reader(path);
+		AnimationClip clip;
+		const bool signature = reader.Signature('A');
+		clip.boneCount = reader.Read<std::uint32_t>();
+		clip.frameCount = reader.Read<std::uint32_t>();
+		clip.sampleRate = reader.Read<float>();
+		if (!signature || !reader.ok || !clip.boneCount || !clip.frameCount || clip.sampleRate <= 0.0f || static_cast<std::uint64_t>(clip.boneCount) * clip.frameCount != reader.Remaining() / 40 || reader.Remaining() % 40) {
+			SDL_Log("Could not load animation %s", path.c_str());
+			return nullptr;
 		}
-		catch (const std::exception& error) { SDL_Log("Could not load animation %s: %s", path.c_str(), error.what()); return nullptr; }
+		clip.samples.resize(static_cast<std::size_t>(clip.boneCount) * clip.frameCount);
+		for (auto& sample : clip.samples) {
+			sample.position = reader.Vector();
+			sample.rotation = Math::NormalizeQuaternion({reader.Read<float>(), reader.Read<float>(), reader.Read<float>(), reader.Read<float>()});
+			sample.scale = reader.Vector();
+		}
+		if (!reader.ok) {
+			SDL_Log("Could not load animation %s", path.c_str());
+			return nullptr;
+		}
+		return &clips.emplace(path, std::move(clip)).first->second;
 	}
 
 	bool Animator::Start(const std::string& path, bool loop, float duration) {
@@ -3168,18 +2736,17 @@ namespace Sapphire {
 		std::filesystem::path sourcePath;
 		std::vector<S3DRecord> records;
 		std::unordered_map<std::string, S3DRecord> models;
-		try {
-			records = ReadS3D(fileName, sourcePath, models);
-			const auto parentPath = sourcePath.parent_path();
-			for (auto& [name, model] : models) for (auto& material : model.materials) {
-				for (const auto path : materialTexturePaths) {
-					auto& value = material.*path;
-					if (!value.empty() && std::filesystem::path(value).is_relative()) value = (parentPath / value).lexically_normal().string();
-				}
+		if (!ReadS3D(fileName, sourcePath, models, records) || (records.size() > 1 && !scene)) {
+			SDL_Log("Could not load %s", fileName.c_str());
+			return false;
+		}
+		const auto parentPath = sourcePath.parent_path();
+		for (auto& [name, model] : models) for (auto& material : model.materials) {
+			for (const auto path : materialTexturePaths) {
+				auto& value = material.*path;
+				if (!value.empty() && std::filesystem::path(value).is_relative()) value = (parentPath / value).lexically_normal().string();
 			}
 		}
-		catch (const std::exception&) { return false; }
-		if (records.size() > 1 && !scene) return false;
 		std::unordered_map<std::string, std::size_t> remainingReferences;
 		for (const auto& record : records) if (record.type == 0) ++remainingReferences[record.source];
 		std::unordered_map<std::string, Object*> created;
@@ -3213,8 +2780,7 @@ namespace Sapphire {
 					else if (normalized == "false" || normalized == "0") target = false;
 				}
 			};
-			if (record.type == 0) loadBoolean("isStatic", object->isStatic);
-			loadBoolean("objectIsStatic", object->isStatic);
+			if (record.type == 0) loadBoolean("renderStatic", object->renderStatic);
 			for (const auto& [key, value] : record.parameters) {
 				if (key != "mapResolution") continue;
 				int resolution = 0;
@@ -3248,13 +2814,8 @@ namespace Sapphire {
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
-				loadBoolean("isStatic", light->isStatic);
-				for (const auto& [key, value] : record.parameters) {
-					if (key == "castShadows") {
-						if (value == "False" || value == "false" || value == "0") light->castShadows = false;
-						else if (value == "True" || value == "true" || value == "1") light->castShadows = true;
-					}
-				}
+				loadBoolean("renderStatic", light->renderStatic);
+				loadBoolean("castShadows", light->castShadows);
 			}
 			created.emplace(record.name, object);
 		}
@@ -3272,7 +2833,6 @@ namespace Sapphire {
 			}
 			else object->transform.localPosition = object->transform.position;
 		}
-		if (scene) scene->UpdateWorldPartition();
 		return true;
 	}
 }

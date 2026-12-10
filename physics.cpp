@@ -145,7 +145,13 @@ namespace Sapphire {
 				bool liveTransform = false;
 			};
 			std::vector<ColliderRecord> colliderRecords;
-			std::vector<std::size_t> staticTargets, dynamicPrimitives;
+			std::vector<std::size_t> staticTargets, dynamicPrimitives, bodyTargets, largeTargets;
+			std::unordered_map<std::uint64_t, std::vector<std::size_t>> staticGrid;
+			std::vector<std::uint32_t> queryVisits;
+			std::uint32_t queryStamp = 0;
+			bool collidersStale = true;
+			constexpr float gridCellSize = 16.0f;
+			constexpr std::int64_t gridCellLimit = 64;
 			MeshTree& GetTree(const MeshData& data, const Mesh* ownerMesh);
 			const MeshData& BuiltinPlane() { static const MeshData plane = Primitive::Plane.Mesh(); return plane; }
 			Bounds DataBounds(const MeshData& data);
@@ -194,7 +200,6 @@ namespace Sapphire {
 			}
 
 			Vector3 ColliderSize(Object& object, const Collider& collider, const MeshData* source = nullptr, const Bounds* sourceBounds = nullptr) {
-				for (float value : {collider.size.x, collider.size.y, collider.size.z}) if (!std::isfinite(value) || value < 0.0f) throw std::invalid_argument("Collider size must be finite and nonnegative");
 				if (collider.size.x > 0.0f && collider.size.y > 0.0f && collider.size.z > 0.0f) return collider.size;
 				const Mesh* ownerMesh = object.GetComponent<Mesh>();
 				const MeshData* reference = ownerMesh && !ownerMesh->data.vertices.empty() ? &ownerMesh->data : source;
@@ -267,8 +272,37 @@ namespace Sapphire {
 
 			void MoveObject(Object& object, const Vector3& offset) { object.SetWorldPosition(Add(object.transform.position, offset)); }
 
-			bool IsDefaultOwnerCollider(const Collider& collider) {
-				return std::holds_alternative<std::monostate>(collider.mesh) && collider.size.x == 0.0f && collider.size.y == 0.0f && collider.size.z == 0.0f && collider.localPosition.x == 0.0f && collider.localPosition.y == 0.0f && collider.localPosition.z == 0.0f && collider.localRotation.x == 0.0f && collider.localRotation.y == 0.0f && collider.localRotation.z == 0.0f;
+			bool GridRange(const Bounds& bounds, std::array<std::int64_t, 6>& range) {
+				const float values[6] = {bounds.minimum.x, bounds.minimum.y, bounds.minimum.z, bounds.maximum.x, bounds.maximum.y, bounds.maximum.z};
+				for (int axis = 0; axis < 6; ++axis) {
+					if (!std::isfinite(values[axis]) || std::abs(values[axis]) > 1.0e7f) return false;
+					range[axis] = static_cast<std::int64_t>(std::floor(values[axis] / gridCellSize));
+				}
+				return (range[3] - range[0] + 1) * (range[4] - range[1] + 1) * (range[5] - range[2] + 1) <= gridCellLimit;
+			}
+
+			std::uint64_t GridKey(std::int64_t x, std::int64_t y, std::int64_t z) {
+				return (static_cast<std::uint64_t>(x & 0x1FFFFF) << 42) | (static_cast<std::uint64_t>(y & 0x1FFFFF) << 21) | static_cast<std::uint64_t>(z & 0x1FFFFF);
+			}
+
+			template <typename Visit>
+			void ForEachStatic(const Bounds& bounds, const Visit& visit) {
+				++queryStamp;
+				auto test = [&](std::size_t index) {
+					if (queryVisits[index] == queryStamp) return;
+					queryVisits[index] = queryStamp;
+					if (Overlaps(bounds, colliderRecords[index].bounds)) visit(colliderRecords[index]);
+				};
+				std::array<std::int64_t, 6> range;
+				if (!GridRange(bounds, range)) {
+					for (const auto index : staticTargets) test(index);
+					return;
+				}
+				for (const auto index : largeTargets) test(index);
+				for (auto x = range[0]; x <= range[3]; ++x) for (auto y = range[1]; y <= range[4]; ++y) for (auto z = range[2]; z <= range[5]; ++z) {
+					const auto cell = staticGrid.find(GridKey(x, y, z));
+					if (cell != staticGrid.end()) for (const auto index : cell->second) test(index);
+				}
 			}
 
 			template <typename T>
@@ -279,30 +313,26 @@ namespace Sapphire {
 				}
 			}
 
-			void SyncColliders(Scene& scene, bool refreshPartition = true) {
-				if (refreshPartition) scene.UpdateWorldPartition();
+			void SyncColliders(Scene& scene) {
 				++cacheGeneration;
 				colliderRecords.clear();
 				staticTargets.clear();
 				dynamicPrimitives.clear();
+				bodyTargets.clear();
+				largeTargets.clear();
 				bodyRecords.clear();
-				for (auto* object : scene.ResidentObjects()) {
+				for (auto& [key, cell] : staticGrid) cell.clear();
+				for (const auto& owned : scene.Objects()) {
+					Object* object = owned.get();
+					if (!object->initializedForApp) continue;
 					Collider* collider = object->GetComponent<Collider>();
-					if (object->worldPartitionCell && object->worldPartitionSourceObject) {
-						if (auto* sourceCollider = object->worldPartitionSourceObject->GetComponent<Collider>(); sourceCollider && IsDefaultOwnerCollider(*sourceCollider)) {
-							if (!collider) collider = &object->AddComponent<Collider>();
-						}
-						else continue;
-					}
-					if (object->worldPartitionedMesh && collider && IsDefaultOwnerCollider(*collider)) collider = nullptr;
 					const CollisionType type = collider ? ColliderType(*object, *collider) : CollisionType::None;
 					auto* body = object->GetComponent<PhysicsBody>();
 					if (body) bodyRecords.push_back({object, body, type != CollisionType::None ? collider : nullptr});
 					if (!collider || type == CollisionType::None) continue;
 					ColliderRecord record{object, collider, body, {}, {}, {}};
 					record.type = type;
-					for (Object* ancestor = object->parent; ancestor; ancestor = ancestor->parent) if (ancestor->scene == &scene && ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
-					if (Object* source = object->worldPartitionSourceObject) for (Object* ancestor = source; ancestor; ancestor = ancestor->parent) if (ancestor->scene == &scene && ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
+					for (Object* ancestor = object->parent; ancestor; ancestor = ancestor->parent) if (ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
 					if (record.type == CollisionType::Capsule) {
 						record.capsule = WorldCapsule(*object, *collider);
 						record.bounds = CapsuleBounds(record.capsule);
@@ -310,8 +340,7 @@ namespace Sapphire {
 					else if (record.type == CollisionType::Mesh) {
 						record.data = CollisionMesh(*object, *collider);
 						if (!record.data || record.data->vertices.empty()) continue;
-						record.ownerMesh = object->GetComponent<Mesh>();
-						if (!std::holds_alternative<std::monostate>(collider->mesh)) record.ownerMesh = nullptr;
+						record.ownerMesh = std::holds_alternative<std::monostate>(collider->mesh) ? object->GetComponent<Mesh>() : nullptr;
 						record.tree = &GetTree(*record.data, record.ownerMesh);
 						const Bounds dataBounds = record.ownerMesh ? GetMeshBounds(*record.ownerMesh) : record.data == &BuiltinPlane() ? Bounds{{-0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 0.0f}} : DataBounds(*record.data);
 						Vector3 objectAxes[3];
@@ -324,10 +353,22 @@ namespace Sapphire {
 						record.box = WorldBox(*object, *collider);
 						record.bounds = BoxBounds(record.box);
 					}
-					if (!body) staticTargets.push_back(colliderRecords.size());
-					else if (type == CollisionType::Cube || type == CollisionType::Capsule) dynamicPrimitives.push_back(colliderRecords.size());
+					const std::size_t index = colliderRecords.size();
+					if (body) {
+						bodyTargets.push_back(index);
+						if (type == CollisionType::Cube || type == CollisionType::Capsule) dynamicPrimitives.push_back(index);
+					}
+					else {
+						staticTargets.push_back(index);
+						std::array<std::int64_t, 6> range;
+						if (!GridRange(record.bounds, range)) largeTargets.push_back(index);
+						else for (auto x = range[0]; x <= range[3]; ++x) for (auto y = range[1]; y <= range[4]; ++y) for (auto z = range[2]; z <= range[5]; ++z) staticGrid[GridKey(x, y, z)].push_back(index);
+					}
 					colliderRecords.push_back(record);
 				}
+				queryVisits.assign(colliderRecords.size(), 0);
+				queryStamp = 0;
+				collidersStale = false;
 				PruneCache(meshBounds);
 				PruneCache(meshTrees);
 			}
@@ -500,10 +541,10 @@ namespace Sapphire {
 			};
 
 			MeshTree BuildTree(const MeshData& data, const Mesh* ownerMesh) {
-				data.Validate();
 				MeshTree tree;
 				if (ownerMesh) tree.revision.Set(*ownerMesh);
 				tree.ownerSource = ownerMesh != nullptr;
+				if (!data.Validate()) return tree;
 				const std::size_t triangleCount = data.indices.size() / 3;
 				tree.triangles.reserve(triangleCount);
 				tree.order.reserve(triangleCount);
@@ -1007,28 +1048,23 @@ namespace Sapphire {
 			template <typename Prefer> bool SphereTrace(const Object* ignoredObject, const Capsule& capsule, const Vector3& displacement, Contact& result, const Prefer& prefer, bool includeBodies = false, const ColliderRecord** hitRecord = nullptr) {
 				const Bounds sweptBounds = SweptBounds(capsule, displacement);
 				const float displacementLength = Length(displacement);
-				const std::size_t count = includeBodies ? colliderRecords.size() : staticTargets.size();
-				for (std::size_t index = 0; index < count; ++index) {
-					const auto& record = colliderRecords[includeBodies ? index : staticTargets[index]];
-					Object* obstacle = record.object;
-					if (obstacle == ignoredObject || (ignoredObject && obstacle->worldPartitionSourceObject == ignoredObject)) continue;
-					if (!Overlaps(sweptBounds, record.bounds)) continue;
+				auto test = [&](const ColliderRecord& record) {
+					if (record.object == ignoredObject) return;
 					Contact contact;
 					if (record.type == CollisionType::Capsule) {
-						if (!CapsuleContact(capsule, record.capsule, displacement, true, contact)) continue;
+						if (!CapsuleContact(capsule, record.capsule, displacement, true, contact)) return;
 					}
 					else if (record.type == CollisionType::Mesh) {
-						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepCapsuleTriangle(capsule, triangle, displacement, displacementLength, winding, closed, candidate); }, [&](const Contact& candidate, const Contact& best, bool) { return prefer(candidate, best); }, contact)) continue;
+						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepCapsuleTriangle(capsule, triangle, displacement, displacementLength, winding, closed, candidate); }, [&](const Contact& candidate, const Contact& best, bool) { return prefer(candidate, best); }, contact)) return;
 					}
-					else {
-						const Box& box = record.box;
-						if (!FindCapsuleBoxSweep(box, capsule, displacement, contact, prefer)) continue;
-					}
+					else if (!FindCapsuleBoxSweep(record.box, capsule, displacement, contact, prefer)) return;
 					if (prefer(contact, result)) {
 						result = contact;
 						if (hitRecord) *hitRecord = &record;
 					}
-				}
+				};
+				ForEachStatic(sweptBounds, test);
+				if (includeBodies) for (const auto index : bodyTargets) if (Overlaps(sweptBounds, colliderRecords[index].bounds)) test(colliderRecords[index]);
 				return result.hit;
 			}
 
@@ -1143,13 +1179,10 @@ namespace Sapphire {
 				Bounds movingBounds = capsule ? CapsuleBounds(movingCapsule) : BoxBounds(movingBox);
 				for (int iteration = 0; iteration < maxOverlapIterations; ++iteration) {
 					bool corrected = false;
-					for (const auto index : staticTargets) {
-						const auto& record = colliderRecords[index];
-						Object* obstacle = record.object;
-						if (obstacle == &object) continue;
-						if (!Overlaps(movingBounds, record.bounds)) continue;
+					ForEachStatic(movingBounds, [&](const ColliderRecord& record) {
+						if (record.object == &object || !Overlaps(movingBounds, record.bounds)) return;
 						Contact contact;
-						if (!(capsule ? FindOverlap(movingCapsule, record, contact) : FindOverlap(movingBox, record, contact))) continue;
+						if (!(capsule ? FindOverlap(movingCapsule, record, contact) : FindOverlap(movingBox, record, contact))) return;
 						if (capsule) ConstrainCapsuleContact(body, contact, true);
 						else ConstrainContact(body, contact);
 						MoveObject(object, Scale(contact.normal, -(contact.penetration + skinWidth)));
@@ -1157,7 +1190,7 @@ namespace Sapphire {
 						else { movingBox = WorldBox(object, collider); movingBounds = BoxBounds(movingBox); }
 						if (!capsule || !IsWalkable(body, contact)) RemoveIntoSurface(body, contact.normal);
 						corrected = true;
-					}
+					});
 					if (!corrected) return;
 				}
 			}
@@ -1166,26 +1199,20 @@ namespace Sapphire {
 				if (ColliderType(object, collider) == CollisionType::Capsule) return SphereTrace(&object, WorldCapsule(object, collider), displacement, result, EarlierContact{});
 				const Box movingBox = WorldBox(object, collider);
 				const Bounds sweptBounds = SweptBounds(movingBox, displacement);
-				for (const auto index : staticTargets) {
-					const auto& record = colliderRecords[index];
-					Object* obstacle = record.object;
-					if (obstacle == &object) continue;
-					if (!Overlaps(sweptBounds, record.bounds)) continue;
+				ForEachStatic(sweptBounds, [&](const ColliderRecord& record) {
+					if (record.object == &object) return;
 					Contact contact;
 					if (record.type == CollisionType::Capsule) {
-						if (!FindCapsuleBoxSweep(movingBox, record.capsule, Scale(displacement, -1.0f), contact, EarlierContact{})) continue;
+						if (!FindCapsuleBoxSweep(movingBox, record.capsule, Scale(displacement, -1.0f), contact, EarlierContact{})) return;
 						ReverseContactNormal(contact);
 						contact.point += Scale(displacement, contact.time);
 					}
 					else if (record.type == CollisionType::Mesh) {
-						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepTriangleBox(triangle, movingBox, displacement, winding, closed, candidate); }, [](const Contact& candidate, const Contact& best, bool) { return EarlierContact{}(candidate, best); }, contact)) continue;
+						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepTriangleBox(triangle, movingBox, displacement, winding, closed, candidate); }, [](const Contact& candidate, const Contact& best, bool) { return EarlierContact{}(candidate, best); }, contact)) return;
 					}
-					else {
-						const Box& obstacleBox = record.box;
-						if (!SweepBoxes(movingBox, obstacleBox, displacement, contact)) continue;
-					}
+					else if (!SweepBoxes(movingBox, record.box, displacement, contact)) return;
 					if (!result.hit || contact.time < result.time) result = contact;
-				}
+				});
 				return result.hit;
 			}
 
@@ -1353,11 +1380,11 @@ namespace Sapphire {
 			const Vector3 displacement = Math::Subtract(end, start.position);
 			const float distance = Math::Length(displacement);
 			if (!std::isfinite(distance) || distance <= axisEpsilon || !std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) || size.x <= 0.0f || size.y <= 0.0f || size.z <= 0.0f) return false;
-			SyncColliders(scene);
+			if (collidersStale) SyncColliders(scene);
 			Contact contact;
 			const ColliderRecord* record = nullptr;
 			if (!SphereTrace(ignoredObject, CapsuleFromPose(start, size), displacement, contact, EarlierContact{}, true, &record)) return false;
-			hit = {record->object->worldPartitionSourceObject ? record->object->worldPartitionSourceObject : record->object, record->collider, contact.point, contact.surfaceNormal, contact.time * distance};
+			hit = {record->object, record->collider, contact.point, contact.surfaceNormal, contact.time * distance};
 			return true;
 		}
 
@@ -1368,11 +1395,11 @@ namespace Sapphire {
 			const Vector3 ray = Scale(direction, 1.0f / length);
 			float closest = maxDistance;
 			const RaySlabs worldSlabs(origin, ray);
-			SyncColliders(scene);
+			if (collidersStale) SyncColliders(scene);
 			for (const auto& record : colliderRecords) {
 				Object* object = record.object;
 				Collider* collider = record.collider;
-				if (object == ignoredObject || (ignoredObject && object->worldPartitionSourceObject == ignoredObject)) continue;
+				if (object == ignoredObject) continue;
 				if (RayBounds(record.bounds, worldSlabs, closest) < 0.0f) continue;
 				float distance = closest;
 				Vector3 normal;
@@ -1456,7 +1483,7 @@ namespace Sapphire {
 				}
 				if (found) {
 					closest = distance;
-					hit = {object->worldPartitionSourceObject ? object->worldPartitionSourceObject : object, collider, Add(origin, Scale(ray, distance)), normal, distance};
+					hit = {object, collider, Add(origin, Scale(ray, distance)), normal, distance};
 				}
 			}
 			return hit.collider != nullptr;
@@ -1468,6 +1495,8 @@ namespace Sapphire {
 				if (record.type == CollisionType::Mesh) GetTree(*record.data, record.ownerMesh);
 			}
 		}
+
+		void MarkStale() { collidersStale = true; }
 
 		void Simulate(Scene& scene, float deltaTime) {
 			SyncColliders(scene);
@@ -1488,10 +1517,11 @@ namespace Sapphire {
 				if (body.grounded && body.velocity.z < 0.0f) body.velocity.z = 0.0f;
 			}
 			ResolveDynamicPairs();
+			collidersStale = true;
 		}
 
-		static void FillColliderDebugLines(Scene& scene, std::vector<Vector3>& lines, bool refreshPartition) {
-			SyncColliders(scene, refreshPartition);
+		static void FillColliderDebugLines(Scene& scene, std::vector<Vector3>& lines) {
+			if (collidersStale) SyncColliders(scene);
 			lines.clear();
 			constexpr int segments = 16;
 			constexpr float pi = 3.14159265358979323846f;
@@ -1570,12 +1600,12 @@ namespace Sapphire {
 
 		std::vector<Vector3> ColliderDebugLines(Scene& scene) {
 			std::vector<Vector3> lines;
-			FillColliderDebugLines(scene, lines, true);
+			FillColliderDebugLines(scene, lines);
 			return lines;
 		}
 
 		static const std::vector<Vector3>& PreparedColliderDebugLines(Scene& scene) {
-			FillColliderDebugLines(scene, retainedDebugLines, false);
+			FillColliderDebugLines(scene, retainedDebugLines);
 			return retainedDebugLines;
 		}
 
@@ -1583,6 +1613,11 @@ namespace Sapphire {
 			std::vector<ColliderRecord>().swap(colliderRecords);
 			std::vector<std::size_t>().swap(staticTargets);
 			std::vector<std::size_t>().swap(dynamicPrimitives);
+			std::vector<std::size_t>().swap(bodyTargets);
+			std::vector<std::size_t>().swap(largeTargets);
+			std::vector<std::uint32_t>().swap(queryVisits);
+			decltype(staticGrid)().swap(staticGrid);
+			collidersStale = true;
 			std::vector<BodyRecord>().swap(bodyRecords);
 			std::vector<Vector3>().swap(retainedDebugLines);
 			decltype(meshBounds)().swap(meshBounds);

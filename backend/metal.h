@@ -57,7 +57,11 @@ namespace Sapphire::Graphics::RayTracing {
 		id instances = nullptr;
 		id structures = nullptr;
 		id scene = nullptr;
+		id triangles = nullptr;
+		id lights = nullptr;
 		~Geometry() {
+			Send(lights, "release");
+			Send(triangles, "release");
 			Send(scene, "release");
 			Send(structures, "release");
 			Send(instances, "release");
@@ -288,23 +292,23 @@ namespace Sapphire::Graphics::RayTracing {
 			Send(library, "release");
 		}
 		TraceLight empty{};
-		id buffers[4] = {
+		if (!geometry->triangles) geometry->triangles = Send<id>(context->device, "newBufferWithBytes:length:options:", triangles, triangleCount * sizeof(TriangleSurface), std::size_t(0));
+		if (!geometry->lights) geometry->lights = Send<id>(context->device, "newBufferWithBytes:length:options:", lightCount ? lights : &empty, (lightCount ? lightCount : 1) * sizeof(TraceLight), std::size_t(0));
+		id buffers[2] = {
 			Send<id>(context->device, "newBufferWithBytes:length:options:", surfaces, count * sizeof(SurfaceSample), std::size_t(0)),
-			Send<id>(context->device, "newBufferWithLength:options:", count * sizeof(LightingResult), std::size_t(0)),
-			Send<id>(context->device, "newBufferWithBytes:length:options:", triangles, triangleCount * sizeof(TriangleSurface), std::size_t(0)),
-			Send<id>(context->device, "newBufferWithBytes:length:options:", lightCount ? lights : &empty, (lightCount ? lightCount : 1) * sizeof(TraceLight), std::size_t(0))
+			Send<id>(context->device, "newBufferWithLength:options:", count * sizeof(LightingResult), std::size_t(0))
 		};
 		id command = Send<id>(context->queue, "commandBuffer");
 		id encoder = Send<id>(command, "computeCommandEncoder");
-		bool valid = context->lightingPipeline && encoder && buffers[0] && buffers[1] && buffers[2] && buffers[3];
+		bool valid = context->lightingPipeline && encoder && buffers[0] && buffers[1] && geometry->triangles && geometry->lights;
 		if (valid) {
 			Send(encoder, "setComputePipelineState:", context->lightingPipeline);
 			Send(encoder, "setBuffer:offset:atIndex:", buffers[0], std::size_t(0), std::size_t(0));
 			Send(encoder, "setBuffer:offset:atIndex:", buffers[1], std::size_t(0), std::size_t(1));
 			Send(encoder, "setAccelerationStructure:atBufferIndex:", geometry->scene, std::size_t(2));
 			Send(encoder, "useResource:usage:", geometry->structure, std::size_t(1));
-			Send(encoder, "setBuffer:offset:atIndex:", buffers[2], std::size_t(0), std::size_t(3));
-			Send(encoder, "setBuffer:offset:atIndex:", buffers[3], std::size_t(0), std::size_t(4));
+			Send(encoder, "setBuffer:offset:atIndex:", geometry->triangles, std::size_t(0), std::size_t(3));
+			Send(encoder, "setBuffer:offset:atIndex:", geometry->lights, std::size_t(0), std::size_t(4));
 			const std::uint32_t parameters[] = {static_cast<std::uint32_t>(lightCount), samples, seed, static_cast<std::uint32_t>(triangleCount)};
 			Send(encoder, "setBytes:length:atIndex:", static_cast<const void*>(parameters), sizeof(parameters), std::size_t(5));
 			struct Size { std::size_t width, height, depth; };
@@ -389,25 +393,19 @@ namespace Sapphire::Graphics::Shaders {
 	#include <metal_stdlib>
 	using namespace metal;
 	struct InstanceAxes { float3 x; float3 y; float3 z; };
-	InstanceAxes PrepareInstanceAxes(float3 degrees) {
-		float3 angle = degrees * 0.01745329252;
-		float3 cosine = cos(angle);
-		float3 sine = sin(angle);
-		float3 axisX = float3(cosine.z * cosine.y, sine.z * cosine.y, -sine.y);
-		float3 axisY = float3(cosine.z * sine.y * sine.x - sine.z * cosine.x, sine.z * sine.y * sine.x + cosine.z * cosine.x, cosine.y * sine.x);
-		float3 axisZ = float3(cosine.z * sine.y * cosine.x + sine.z * sine.x, sine.z * sine.y * cosine.x - cosine.z * sine.x, cosine.y * cosine.x);
-		InstanceAxes axes = {axisX, axisY, axisZ};
+	InstanceAxes PrepareInstanceAxes(float4 q) {
+		float3 d = q.xyz * 2.0;
+		float xx = q.x * d.x, yy = q.y * d.y, zz = q.z * d.z, xy = q.x * d.y, xz = q.x * d.z, yz = q.y * d.z, wx = q.w * d.x, wy = q.w * d.y, wz = q.w * d.z;
+		InstanceAxes axes = {float3(1.0 - yy - zz, xy + wz, xz - wy), float3(xy - wz, 1.0 - xx - zz, yz + wx), float3(xz + wy, yz - wx, 1.0 - xx - yy)};
 		return axes;
 	}
 	float3 InstanceRotate(float3 point, InstanceAxes axes) { return axes.x * point.x + axes.y * point.y + axes.z * point.z; }
-	float3 InstanceRotate(float3 point, float3 degrees) { return InstanceRotate(point, PrepareInstanceAxes(degrees)); }
 	float3 InstanceNormal(float3 normal, float3 scale, InstanceAxes axes) {
 		float3 inverseScale = select(float3(0.0), 1.0 / scale, abs(scale) > float3(0.0001));
 		float3 result = InstanceRotate(normal * inverseScale, axes);
 		float lengthSquared = dot(result, result);
 		return lengthSquared > 0.0 ? result * rsqrt(lengthSquared) : float3(0.0);
 	}
-	float3 InstanceNormal(float3 normal, float3 scale, float3 rotation) { return InstanceNormal(normal, scale, PrepareInstanceAxes(rotation)); }
 
 	float3 Deform(float3 position, float3 normal, float2 uv, float4 color, float4x4 model, float4 parameters, MaterialTexture heightMap, sampler heightSampler, MaterialTexture maskMap, sampler maskSampler) {
 		if (parameters.x != 0.0) position += normal * ((SAMPLE_SURFACE(heightMap, heightSampler, uv, MaterialWorldNormal(normal, model), float2(0.0), float2(0.0), false).r - 0.5) * SAMPLE_SURFACE(maskMap, maskSampler, uv, MaterialWorldNormal(normal, model), float2(0.0), float2(0.0), false).r * parameters.x);
@@ -424,7 +422,7 @@ namespace Sapphire::Graphics::Shaders {
 		ushort4 boneIndices [[attribute(4)]]; float4 boneWeights [[attribute(5)]];
 		#endif
 		#if INSTANCED
-		float3 instancePosition [[attribute(4)]]; float3 instanceRotation [[attribute(5)]]; float3 instanceScale [[attribute(6)]]; float4 instanceData [[attribute(7)]];
+		float3 instancePosition [[attribute(4)]]; float4 instanceRotation [[attribute(5)]]; float3 instanceScale [[attribute(6)]]; float4 instanceData [[attribute(7)]];
 		#endif
 	};
 	void PrepareVertex(VertexInput input, float4 uvTransform, float4 displacementParameters, float4x4 model,
@@ -934,9 +932,8 @@ namespace Sapphire::Graphics::Shaders {
 		float grazingSquared = grazing * grazing;
 		float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
 		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
-		float3 scatter = waterColor * ambient * (0.35 + 0.45 * shallows);
 		float horizon = 1.0 - saturate(reflect(-view, normal).z);
-		radiance = mix(scatter, ambient * (0.4 + 0.6 * horizon), fresnel) * (1.0 - foam);
+		radiance = ambient * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam));
 	}
 	)";
 }
