@@ -502,7 +502,9 @@ namespace Sapphire::Graphics::Shaders {
 		float4 cameraPosition; float4 modifierTime; float4 fogColor; float4 fogParameters; float4 fogHeightParameters;
 		float4 fogVolumeParameters; float4 fogSliceParameters; float4 fogScreenParameters; float4 fogViewParameters;
 		float4 cameraRight; float4 cameraUp; float4 cameraForward;
-		float4 ambientLight;
+		float4 ambientLightDown;
+		float4 ambientLightUp;
+		float4 toneParameters;
 		float4 lightInfo;
 		uint4 lightTiles;
 	};
@@ -530,8 +532,22 @@ namespace Sapphire::Graphics::Shaders {
 		if (frame.fogParameters.z < 0.5) return 0.0;
 		return HeightFogProfile(position, frame, float4(frame.fogHeightParameters.x, frame.fogHeightParameters.y, frame.fogHeightParameters.z, frame.fogParameters.y));
 	}
+	float3 AmbientLight(float3 direction, constant FrameUniforms& frame) {
+		return mix(frame.ambientLightUp.rgb, frame.ambientLightDown.rgb, saturate(direction.z * 0.5 + 0.5)) * frame.ambientLightDown.a;
+	}
+	float3 DecodeColor(float3 color, constant FrameUniforms& frame) {
+		if (frame.fogHeightParameters.w < 0.5) color = select(pow((color + 0.055) / 1.055, float3(2.4)), color / 12.92, color <= 0.04045);
+		if (frame.toneParameters.y > 0.5) {
+			color = min(color, float3(0.999));
+			float3 a = color * 2.43 - 2.51;
+			float3 b = color * 0.59 - 0.03;
+			color = (-b - sqrt(max(b * b - 4.0 * a * color * 0.14, float3(0.0)))) / (2.0 * a);
+		}
+		return color / max(frame.toneParameters.x, 0.0001);
+	}
 	float3 EncodeColor(float3 color, constant FrameUniforms& frame, float2 pixelPosition) {
-		color = max(color, float3(0.0));
+		color = max(color, float3(0.0)) * frame.toneParameters.x;
+		if (frame.toneParameters.y > 0.5) color = saturate(color * (2.51 * color + 0.03) / (color * (2.43 * color + 0.59) + 0.14));
 		if (frame.fogHeightParameters.w < 0.5) color = select(1.055 * pow(color, float3(1.0 / 2.4)) - 0.055, color * 12.92, color <= 0.0031308);
 		uint2 pixel = uint2(pixelPosition);
 		uint noiseBits = pixel.x * 0x8da6b343u ^ pixel.y * 0xd8163841u;
@@ -560,7 +576,7 @@ namespace Sapphire::Graphics::Shaders {
 		float previousFog[5] = {0.0};
 		float transmittance = 1.0;
 		float3 scattering = float3(0.0);
-		float3 baseLighting = frame.ambientLight.rgb * frame.ambientLight.a;
+		float3 baseLighting = (frame.ambientLightDown.rgb + frame.ambientLightUp.rgb) * (0.5 * frame.ambientLightDown.a);
 		for (uint slice = 0; slice < sliceCount; ++slice) {
 			float distance = uniforms.sliceDistances[slice / 4][slice % 4];
 			float3 position = frame.cameraPosition.xyz + ray * distance;
@@ -740,7 +756,7 @@ namespace Sapphire::Graphics::Shaders {
 		}
 		constexpr sampler colorSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 		float3 behind = sceneColor.sample(colorSampler, refracted, level(0.0)).rgb;
-		if (frame.fogHeightParameters.w < 0.5) behind = select(pow((behind + 0.055) / 1.055, float3(2.4)), behind / 12.92, behind <= 0.04045);
+		behind = DecodeColor(behind, frame);
 		float3 transmittance = exp(-absorption * refractedDistance);
 		float grazing = 1.0 - saturate(dot(normal, view));
 		float3 transmitted = behind * transmittance * (0.98 - 0.98 * grazing * grazing * grazing * grazing * grazing);
@@ -748,11 +764,13 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
 		float ao = (materialFlags & 4u) != 0u ? mix(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
-		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
 		#if CUSTOM_DEPTH_SURFACE
-		float3 color = albedo * ambient * ao * 0.2 + surfaceRadiance;
+		float3 color = albedo * AmbientLight(normal, frame) * ao * 0.2 + surfaceRadiance;
 		#else
-		float3 color = albedo * ambient * ao + surfaceRadiance;
+		float3 ambientReflectance = mix(float3(0.04), albedo, uniforms.baseColor.a);
+		float ambientGrazing = 1.0 - saturate(dot(normal, view));
+		ambientReflectance += (max(float3(1.0 - roughness), ambientReflectance) - ambientReflectance) * (ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing);
+		float3 color = (DiffuseColor(albedo, uniforms.baseColor.a) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
 		#endif
 		float3 geometricNormal = cross(dfdx(input.worldPosition), dfdy(input.worldPosition));
 		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
@@ -909,9 +927,9 @@ namespace Sapphire::Graphics::Shaders {
 		float grazing = 1.0 - saturate(dot(normal, view));
 		float grazingSquared = grazing * grazing;
 		float fresnel = 0.02 + 0.98 * (grazingSquared * grazingSquared * grazing);
-		float3 ambient = frame.ambientLight.rgb * frame.ambientLight.a;
-		float horizon = 1.0 - saturate(reflect(-view, normal).z);
-		radiance = ambient * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam) * 0.2);
+		float3 reflected = reflect(-view, normal);
+		float horizon = 1.0 - saturate(reflected.z);
+		radiance = AmbientLight(reflected, frame) * ((0.4 + 0.6 * horizon) * fresnel * (1.0 - foam) * 0.2);
 	}
 	)";
 }

@@ -1557,6 +1557,13 @@ namespace Sapphire {
 			float blendTime = 0.0f;
 			float blendLength = 0.0f;
 			std::vector<BonePose> blendFrom;
+			AnimationClip* previousClip = nullptr;
+			std::string previousPath;
+			double previousTime = 0.0;
+			bool previousLooping = false;
+			AnimationClip* layerPreviousClip = nullptr;
+			double layerPreviousTime = 0.0;
+			std::vector<float> layerPreviousMask;
 			std::vector<BonePose> basePoses;
 			std::string layerPath;
 			std::string layerRoot;
@@ -1568,7 +1575,6 @@ namespace Sapphire {
 			float layerFadeDuration = 0.0f;
 			float maskBlendTime = 0.0f;
 			bool layerFading = false;
-			std::vector<BonePose> layerFrom;
 			std::vector<float> layerMask;
 			std::vector<float> maskFrom;
 			std::vector<float> maskTarget;
@@ -1580,9 +1586,19 @@ namespace Sapphire {
 			AnimationClip* Load(const std::string& path);
 			bool Start(const std::string& path, bool loop, float duration);
 			void UpdateBase(float deltaTime);
-			static BonePose SamplePose(const AnimationClip& clip, std::size_t first, std::size_t second, std::size_t index, float fraction) {
-				if (first != second) return Math::InterpolatePose(clip.samples[first + index], clip.samples[second + index], fraction);
-				BonePose pose = clip.samples[first + index];
+			void ClearBase();
+			static double Duration(const AnimationClip& clip) { return static_cast<double>(clip.frameCount - 1) / clip.sampleRate; }
+			static double Advance(const AnimationClip& clip, double time, double step, bool loop) {
+				const double duration = Duration(clip);
+				return loop && duration > 0.0 ? std::fmod(time + step, duration) : std::min(time + step, duration);
+			}
+			static BonePose SamplePose(const AnimationClip& clip, double time, std::size_t index) {
+				const double frame = std::clamp(time * clip.sampleRate, 0.0, static_cast<double>(clip.frameCount - 1));
+				const auto first = static_cast<std::uint32_t>(frame);
+				const auto second = std::min(first + 1, clip.frameCount - 1);
+				const std::size_t firstOffset = static_cast<std::size_t>(first) * clip.boneCount;
+				if (first != second) return Math::InterpolatePose(clip.samples[firstOffset + index], clip.samples[static_cast<std::size_t>(second) * clip.boneCount + index], static_cast<float>(frame - first));
+				BonePose pose = clip.samples[firstOffset + index];
 				pose.rotation = Math::NormalizeQuaternion(pose.rotation);
 				return pose;
 			}
@@ -1778,7 +1794,10 @@ namespace Sapphire {
 			int anisotropy = 0;
 			int mapResolution = 4096;
 			bool ambientLight = true;
-			Vector3 ambientLightColor{1.0f, 1.0f, 1.0f};
+			Vector3 ambientLightUp{1.0f, 1.0f, 1.0f};
+			Vector3 ambientLightDown{1.0f, 1.0f, 1.0f};
+			float exposure = 1.0f;
+			bool tonemapping = true;
 			bool fogEnabled = false;
 			bool fogVolumetric = false;
 			float fogQuality = 1.0f;
@@ -2543,18 +2562,39 @@ namespace Sapphire {
 		AnimationClip* clip = Load(path);
 		if (!clip || clip->boneCount != skeleton->bones.size()) { if (clip) SDL_Log("Animation bone count does not match skeleton: %s", path.c_str()); return false; }
 		if (loop && looping && currentPath == path) return true;
-		blendFrom.clear();
-		blendFrom.reserve(skeleton->bones.size());
-		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
-			const auto& bone = skeleton->bones[index];
-			blendFrom.push_back(!layerPath.empty() && basePoses.size() == skeleton->bones.size() ? basePoses[index] : bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		const float length = std::isfinite(duration) && duration >= 0.0f ? duration : std::max(0.0f, std::isfinite(blendDuration) ? blendDuration : 0.0f);
+		const bool blending = blendLength > 0.0f && blendTime < blendLength;
+		if (blending && previousClip == clip && previousPath == path && previousLooping == loop) {
+			std::swap(currentClip, previousClip);
+			std::swap(currentPath, previousPath);
+			std::swap(time, previousTime);
+			std::swap(looping, previousLooping);
+			blendTime = length * (1.0f - blendTime / blendLength);
+			blendLength = length;
+			return true;
 		}
+		blendFrom.clear();
+		if (blending || !currentClip) {
+			for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
+				const auto& bone = skeleton->bones[index];
+				blendFrom.push_back(basePoses.size() == skeleton->bones.size() ? basePoses[index] : bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+			}
+			previousClip = nullptr;
+			previousPath.clear();
+		}
+		else {
+			previousClip = currentClip;
+			previousPath = currentPath;
+			previousTime = time;
+			previousLooping = looping;
+		}
+		const double previousDuration = previousClip ? Duration(*previousClip) : 0.0;
+		time = loop && previousClip && previousLooping && previousDuration > 0.0 ? previousTime / previousDuration * Duration(*clip) : 0.0;
 		currentPath = path;
 		currentClip = clip;
 		looping = loop;
-		time = 0.0;
 		blendTime = 0.0f;
-		blendLength = std::isfinite(duration) && duration >= 0.0f ? duration : std::max(0.0f, std::isfinite(blendDuration) ? blendDuration : 0.0f);
+		blendLength = length;
 		return true;
 	}
 
@@ -2571,8 +2611,13 @@ namespace Sapphire {
 		for (const auto& name : excludedBones) if (skeleton->FindBone(name) < 0) return false;
 		auto* clip = Load(path);
 		if (!clip || clip->boneCount != skeleton->bones.size()) return false;
-		layerFrom.clear();
-		for (const auto& bone : skeleton->bones) layerFrom.push_back(bone.animated ? bone.animatedPose : BonePose{bone.poseTransform.position, Math::Quaternion(bone.poseTransform.rotation), bone.poseTransform.scale});
+		layerPreviousClip = !layerPath.empty() && layerClip && layerMask.size() == skeleton->bones.size() ? layerClip : nullptr;
+		if (layerPreviousClip) {
+			const float fade = layerFading && layerFadeDuration > 0.0f ? std::clamp(1.0f - layerFadeTime / layerFadeDuration, 0.0f, 1.0f) : 1.0f;
+			layerPreviousMask = layerMask;
+			for (auto& value : layerPreviousMask) value *= fade;
+			layerPreviousTime = layerTime;
+		}
 		layerPath = path;
 		layerClip = clip;
 		layerTime = 0.0;
@@ -2639,41 +2684,53 @@ namespace Sapphire {
 		layerFadeTime = 0.0f;
 	}
 	bool Animator::LoopAnimation(const std::string& path, float duration) { return Start(path, true, duration); }
-	void Animator::StopAnimation() { if (!defaultPath.empty()) Start(defaultPath, true, -1.0f); else { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); } }
+	void Animator::StopAnimation() { if (!defaultPath.empty()) Start(defaultPath, true, -1.0f); else ClearBase(); }
+	void Animator::ClearBase() {
+		currentPath.clear();
+		currentClip = nullptr;
+		previousClip = nullptr;
+		previousPath.clear();
+		blendFrom.clear();
+	}
 
 	void Animator::UpdateBase(float deltaTime) {
 		if (currentPath.empty() || !owner) return;
 		Skeleton* skeleton = owner->GetComponent<Skeleton>();
 		if (!skeleton || !currentClip || currentClip->boneCount != skeleton->bones.size()) return;
 		const AnimationClip& clip = *currentClip;
-		const double duration = static_cast<double>(clip.frameCount - 1) / clip.sampleRate;
+		const double duration = Duration(clip);
 		const double playbackSpeed = std::isfinite(speed) ? std::max(0.0f, speed) : 1.0;
-		const double step = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) * playbackSpeed : 0.0;
+		const float dt = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) : 0.0f;
+		const double step = dt * playbackSpeed;
 		const bool finished = !looping && time + step >= duration;
 		const double used = finished && !defaultPath.empty() ? std::max(0.0, duration - time) : step;
-		time = !looping ? std::min(time + used, duration) : time + used;
-		if (looping && duration > 0.0) time = std::fmod(time, duration);
-		const double frame = std::min(time * clip.sampleRate, static_cast<double>(clip.frameCount - 1));
-		const auto first = static_cast<std::uint32_t>(frame);
-		const auto second = std::min(first + 1, clip.frameCount - 1);
-		blendTime += static_cast<float>(used);
+		const float elapsed = playbackSpeed > 0.0 && used < step ? static_cast<float>(used / playbackSpeed) : dt;
+		time = Advance(clip, time, used, looping);
+		blendTime += elapsed;
 		const float blend = blendLength > 0.0f ? std::clamp(blendTime / blendLength, 0.0f, 1.0f) : 1.0f;
-		const std::size_t firstOffset = static_cast<std::size_t>(first) * clip.boneCount, secondOffset = static_cast<std::size_t>(second) * clip.boneCount;
-		const float fraction = static_cast<float>(frame - first);
-		const bool transitioning = blend < 1.0f && blendFrom.size() == skeleton->bones.size();
+		if (previousClip && previousClip->boneCount != skeleton->bones.size()) previousClip = nullptr;
+		if (previousClip) previousTime = Advance(*previousClip, previousTime, used, previousLooping);
+		const bool fromClip = blend < 1.0f && previousClip;
+		const bool fromPose = blend < 1.0f && !previousClip && blendFrom.size() == skeleton->bones.size();
 		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
-			BonePose pose = SamplePose(clip, firstOffset, secondOffset, index, fraction);
-			if (transitioning) pose = Math::InterpolatePose(blendFrom[index], pose, blend);
+			BonePose pose = SamplePose(clip, time, index);
+			if (fromClip) pose = Math::InterpolatePose(SamplePose(*previousClip, previousTime, index), pose, blend);
+			else if (fromPose) pose = Math::InterpolatePose(blendFrom[index], pose, blend);
 			skeleton->bones[index].animatedPose = pose;
 			skeleton->bones[index].animated = true;
 		}
 		skeleton->MarkPoseDirty();
+		if (blend >= 1.0f) {
+			previousClip = nullptr;
+			previousPath.clear();
+			blendFrom.clear();
+		}
 		if (finished) {
 			if (!defaultPath.empty()) {
-				if (Start(defaultPath, true, -1.0f)) UpdateBase(playbackSpeed > 0.0 ? static_cast<float>((step - used) / playbackSpeed) : 0.0f);
-				else { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); }
+				if (Start(defaultPath, true, -1.0f)) UpdateBase(dt - elapsed);
+				else ClearBase();
 			}
-			else if (blend >= 1.0f) { currentPath.clear(); currentClip = nullptr; blendFrom.clear(); }
+			else if (blend >= 1.0f) ClearBase();
 		}
 	}
 
@@ -2695,7 +2752,7 @@ namespace Sapphire {
 		const auto& clip = *layerClip;
 		const float dt = std::isfinite(deltaTime) ? std::max(0.0f, deltaTime) : 0.0f;
 		const float playback = std::isfinite(layerSpeed) ? std::max(0.0f, layerSpeed) : 1.0f;
-		const double duration = static_cast<double>(clip.frameCount - 1) / clip.sampleRate;
+		const double duration = Duration(clip);
 		if (!layerFading) layerTime = std::min(duration, layerTime + dt * playback);
 		layerBlendTime += dt;
 		const float transition = std::isfinite(blendDuration) ? std::max(0.0f, blendDuration) : 0.0f;
@@ -2704,21 +2761,18 @@ namespace Sapphire {
 		const float blend = transition > 0.0f ? std::clamp(layerBlendTime / transition, 0.0f, 1.0f) : 1.0f;
 		if (layerFading) layerFadeTime += dt;
 		const float fade = layerFading ? std::clamp(1.0f - layerFadeTime / layerFadeDuration, 0.0f, 1.0f) : 1.0f;
-		const double frame = std::min(layerTime * clip.sampleRate, static_cast<double>(clip.frameCount - 1));
-		const auto first = static_cast<std::uint32_t>(frame);
-		const auto second = std::min(first + 1, clip.frameCount - 1);
-		const std::size_t firstOffset = static_cast<std::size_t>(first) * clip.boneCount, secondOffset = static_cast<std::size_t>(second) * clip.boneCount;
-		const float fraction = static_cast<float>(frame - first);
-		const bool transitioning = blend < 1.0f && layerFrom.size() == skeleton->bones.size();
+		if (layerPreviousClip && (layerPreviousClip->boneCount != skeleton->bones.size() || layerPreviousMask.size() != skeleton->bones.size() || blend >= 1.0f)) layerPreviousClip = nullptr;
+		if (layerPreviousClip) layerPreviousTime = Advance(*layerPreviousClip, layerPreviousTime, dt * playback, false);
 		for (std::size_t index = 0; index < skeleton->bones.size(); ++index) {
 			layerMask[index] = maskFrom[index] + (maskTarget[index] - maskFrom[index]) * maskBlend;
-			const float effectiveWeight = layerMask[index] * fade;
-			if (effectiveWeight == 0.0f) skeleton->bones[index].animatedPose = basePoses[index];
-			else {
-				BonePose pose = SamplePose(clip, firstOffset, secondOffset, index, fraction);
-				if (transitioning) pose = Math::InterpolatePose(layerFrom[index], pose, blend);
-				skeleton->bones[index].animatedPose = Math::InterpolatePose(basePoses[index], pose, effectiveWeight);
+			const float weight = layerMask[index] * fade * (layerPreviousClip ? 1.0f : blend);
+			BonePose pose = weight == 0.0f ? basePoses[index] : Math::InterpolatePose(basePoses[index], SamplePose(clip, layerTime, index), weight);
+			if (layerPreviousClip) {
+				const float previousWeight = layerPreviousMask[index];
+				const BonePose previous = previousWeight == 0.0f ? basePoses[index] : Math::InterpolatePose(basePoses[index], SamplePose(*layerPreviousClip, layerPreviousTime, index), previousWeight);
+				pose = Math::InterpolatePose(previous, pose, blend);
 			}
+			skeleton->bones[index].animatedPose = pose;
 			skeleton->bones[index].animated = true;
 		}
 		skeleton->MarkPoseDirty();

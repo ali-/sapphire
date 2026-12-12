@@ -172,7 +172,9 @@ namespace Sapphire::Graphics {
 			float cameraRight[4];
 			float cameraUp[4];
 			float cameraForward[4];
-			float ambientLight[4];
+			float ambientLightDown[4];
+			float ambientLightUp[4];
+			float toneParameters[4];
 			float lightInfo[4];
 			Uint32 lightTiles[4];
 		};
@@ -3087,10 +3089,15 @@ namespace Sapphire::Graphics {
 		frame.cameraForward[1] = frustum.forward.y;
 		frame.cameraForward[2] = frustum.forward.z;
 		frame.cameraForward[3] = scene.activeCamera ? 1.0f : 0.0f;
-		frame.ambientLight[0] = scene.ambientLightColor.x;
-		frame.ambientLight[1] = scene.ambientLightColor.y;
-		frame.ambientLight[2] = scene.ambientLightColor.z;
-		frame.ambientLight[3] = scene.ambientLight ? 1.0f : 0.0f;
+		frame.ambientLightDown[0] = scene.ambientLightDown.x;
+		frame.ambientLightDown[1] = scene.ambientLightDown.y;
+		frame.ambientLightDown[2] = scene.ambientLightDown.z;
+		frame.ambientLightDown[3] = scene.ambientLight ? 1.0f : 0.0f;
+		frame.ambientLightUp[0] = scene.ambientLightUp.x;
+		frame.ambientLightUp[1] = scene.ambientLightUp.y;
+		frame.ambientLightUp[2] = scene.ambientLightUp.z;
+		frame.toneParameters[0] = std::isfinite(scene.exposure) ? std::max(scene.exposure, 0.0f) : 1.0f;
+		frame.toneParameters[1] = scene.tonemapping ? 1.0f : 0.0f;
 		frame.lightInfo[0] = static_cast<float>(lightRecords.size());
 		PrepareLightTiles(frustum, width, height, frame);
 		FlushUploads();
@@ -3163,7 +3170,7 @@ namespace Sapphire::Graphics {
 				volumetricFogSupported = false;
 			}
 		}
-		if (!volumetricFogActive) for (int channel = 0; channel < 3; ++channel) frame.fogColor[channel] *= frame.ambientLight[channel] * frame.ambientLight[3] * frame.fogVolumeParameters[1];
+		if (!volumetricFogActive) for (int channel = 0; channel < 3; ++channel) frame.fogColor[channel] *= (frame.ambientLightDown[channel] + frame.ambientLightUp[channel]) * 0.5f * frame.ambientLightDown[3] * frame.fogVolumeParameters[1];
 		bool needsSceneDepth = false;
 		for (const auto* item : visibleItems) {
 			auto& prepared = item->state->gpu->materials.at(item->materialIndex);
@@ -3198,11 +3205,12 @@ namespace Sapphire::Graphics {
 		}
 		SDL_GPUColorTargetInfo colorInfo{};
 		colorInfo.texture = sceneColorTexture;
-		Vector3 background = scene.backgroundColor;
-		if (!linearOutput) {
-			auto encode = [](float value) { return value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f; };
-			background = {encode(std::max(background.x, 0.0f)), encode(std::max(background.y, 0.0f)), encode(std::max(background.z, 0.0f))};
-		}
+		auto encode = [&](float value) {
+			value = std::max(value, 0.0f) * frame.toneParameters[0];
+			if (scene.tonemapping) value = std::clamp(value * (2.51f * value + 0.03f) / (value * (2.43f * value + 0.59f) + 0.14f), 0.0f, 1.0f);
+			return linearOutput ? value : value <= 0.0031308f ? value * 12.92f : 1.055f * std::pow(value, 1.0f / 2.4f) - 0.055f;
+		};
+		const Vector3 background{encode(scene.backgroundColor.x), encode(scene.backgroundColor.y), encode(scene.backgroundColor.z)};
 		colorInfo.clear_color = {background.x, background.y, background.z, 1.0f};
 		colorInfo.load_op = SDL_GPU_LOADOP_CLEAR;
 		colorInfo.store_op = SDL_GPU_STOREOP_STORE;
