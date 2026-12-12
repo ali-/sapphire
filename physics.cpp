@@ -105,6 +105,10 @@ namespace Sapphire {
 				std::vector<BvhNode> nodes;
 				float winding = 1.0f;
 				bool closed = false;
+				bool debugReady = false;
+				std::vector<std::pair<std::uint32_t, std::uint32_t>> debugEdges;
+				std::vector<Vector3> debugPositions;
+				std::vector<std::uint8_t> debugPositionReady;
 			};
 
 			struct Contact {
@@ -121,7 +125,6 @@ namespace Sapphire {
 			};
 
 			std::unordered_map<const Mesh*, MeshBounds> meshBounds;
-			std::vector<std::uint32_t> triangleCandidates;
 			std::uint64_t cacheGeneration = 0;
 			std::unordered_map<const MeshData*, MeshTree> meshTrees;
 			enum class CollisionType { None, Cube, Capsule, Mesh };
@@ -138,8 +141,19 @@ namespace Sapphire {
 				const MeshData* data = nullptr;
 				Transform transform;
 				Mesh* ownerMesh = nullptr;
+				MeshTree* tree = nullptr;
+				bool liveTransform = false;
 			};
 			std::vector<ColliderRecord> colliderRecords;
+			std::vector<std::size_t> staticTargets, dynamicPrimitives, bodyTargets, largeTargets;
+			std::unordered_map<std::uint64_t, std::vector<std::size_t>> staticGrid;
+			std::vector<std::uint32_t> queryVisits;
+			std::uint32_t queryStamp = 0;
+			bool collidersStale = true;
+			constexpr float gridCellSize = 16.0f;
+			constexpr std::int64_t gridCellLimit = 64;
+			MeshTree& GetTree(const MeshData& data, const Mesh* ownerMesh);
+			const MeshData& BuiltinPlane() { static const MeshData plane = Primitive::Plane.Mesh(); return plane; }
 			Bounds DataBounds(const MeshData& data);
 			struct BodyRecord {
 				Object* object;
@@ -147,6 +161,7 @@ namespace Sapphire {
 				Collider* collider;
 			};
 			std::vector<BodyRecord> bodyRecords;
+			std::vector<Vector3> retainedDebugLines;
 
 			const Bounds& GetMeshBounds(const Mesh& mesh) {
 				auto [entry, inserted] = meshBounds.try_emplace(&mesh);
@@ -161,8 +176,7 @@ namespace Sapphire {
 			const MeshData* CollisionMesh(Object& object, const Collider& collider) {
 				if (const auto* primitive = std::get_if<Primitive>(&collider.mesh)) {
 					if (primitive->shape != Primitive::Shape::Plane) return nullptr;
-					static const MeshData plane = Primitive::Plane.Mesh();
-					return &plane;
+					return &BuiltinPlane();
 				}
 				if (const auto* data = std::get_if<MeshData>(&collider.mesh)) return data;
 				if (auto* mesh = object.GetComponent<Mesh>()) return &mesh->data;
@@ -186,7 +200,6 @@ namespace Sapphire {
 			}
 
 			Vector3 ColliderSize(Object& object, const Collider& collider, const MeshData* source = nullptr, const Bounds* sourceBounds = nullptr) {
-				for (float value : {collider.size.x, collider.size.y, collider.size.z}) if (!std::isfinite(value) || value < 0.0f) throw std::invalid_argument("Collider size must be finite and nonnegative");
 				if (collider.size.x > 0.0f && collider.size.y > 0.0f && collider.size.z > 0.0f) return collider.size;
 				const Mesh* ownerMesh = object.GetComponent<Mesh>();
 				const MeshData* reference = ownerMesh && !ownerMesh->data.vertices.empty() ? &ownerMesh->data : source;
@@ -195,7 +208,7 @@ namespace Sapphire {
 					const Bounds bounds = sourceBounds && reference == source ? *sourceBounds : ownerMesh && reference == &ownerMesh->data ? GetMeshBounds(*ownerMesh) : DataBounds(*reference);
 					dimensions = Subtract(bounds.maximum, bounds.minimum);
 				}
-				const Vector3& scale = object.transform.scale;
+				const Vector3 scale = TransformAccess::Scale(object.transform);
 				return {collider.size.x > 0.0f ? collider.size.x : dimensions.x * std::abs(scale.x), collider.size.y > 0.0f ? collider.size.y : dimensions.y * std::abs(scale.y), collider.size.z > 0.0f ? collider.size.z : dimensions.z * std::abs(scale.z)};
 			}
 
@@ -204,7 +217,8 @@ namespace Sapphire {
 				Vector3 axes[3];
 				if (preparedAxes) std::copy_n(preparedAxes, 3, axes);
 				else GetAxes(object.transform, axes);
-				const Vector3 offset{collider.localPosition.x * object.transform.scale.x, collider.localPosition.y * object.transform.scale.y, collider.localPosition.z * object.transform.scale.z};
+				const auto scale = TransformAccess::Scale(object.transform);
+				const Vector3 offset{collider.localPosition.x * scale.x, collider.localPosition.y * scale.y, collider.localPosition.z * scale.z};
 				pose.position = Add(object.transform.position, Add(Add(Scale(axes[0], offset.x), Scale(axes[1], offset.y)), Scale(axes[2], offset.z)));
 				pose.rotation = ComposeRotation(object.transform.rotation, collider.localRotation, axes);
 				return pose;
@@ -216,8 +230,8 @@ namespace Sapphire {
 				const Bounds bounds = preparedBounds ? *preparedBounds : ownerMesh && &ownerMesh->data == &data ? GetMeshBounds(*ownerMesh) : DataBounds(data);
 				const Vector3 sourceSize = Subtract(bounds.maximum, bounds.minimum);
 				const Vector3 targetSize = ColliderSize(object, collider, &data, preparedBounds ? &bounds : nullptr);
-				const Vector3& ownerScale = object.transform.scale;
-				pose.scale = {sourceSize.x > 0.0f ? std::copysign(targetSize.x / sourceSize.x, ownerScale.x) : ownerScale.x, sourceSize.y > 0.0f ? std::copysign(targetSize.y / sourceSize.y, ownerScale.y) : ownerScale.y, sourceSize.z > 0.0f ? std::copysign(targetSize.z / sourceSize.z, ownerScale.z) : ownerScale.z};
+				const Vector3 ownerScale = TransformAccess::Scale(object.transform);
+				TransformAccess::SetScale(pose, {sourceSize.x > 0.0f ? std::copysign(targetSize.x / sourceSize.x, ownerScale.x) : ownerScale.x, sourceSize.y > 0.0f ? std::copysign(targetSize.y / sourceSize.y, ownerScale.y) : ownerScale.y, sourceSize.z > 0.0f ? std::copysign(targetSize.z / sourceSize.z, ownerScale.z) : ownerScale.z});
 				return pose;
 			}
 
@@ -258,8 +272,37 @@ namespace Sapphire {
 
 			void MoveObject(Object& object, const Vector3& offset) { object.SetWorldPosition(Add(object.transform.position, offset)); }
 
-			bool IsDefaultOwnerCollider(const Collider& collider) {
-				return std::holds_alternative<std::monostate>(collider.mesh) && collider.size.x == 0.0f && collider.size.y == 0.0f && collider.size.z == 0.0f && collider.localPosition.x == 0.0f && collider.localPosition.y == 0.0f && collider.localPosition.z == 0.0f && collider.localRotation.x == 0.0f && collider.localRotation.y == 0.0f && collider.localRotation.z == 0.0f;
+			bool GridRange(const Bounds& bounds, std::array<std::int64_t, 6>& range) {
+				const float values[6] = {bounds.minimum.x, bounds.minimum.y, bounds.minimum.z, bounds.maximum.x, bounds.maximum.y, bounds.maximum.z};
+				for (int axis = 0; axis < 6; ++axis) {
+					if (!std::isfinite(values[axis]) || std::abs(values[axis]) > 1.0e7f) return false;
+					range[axis] = static_cast<std::int64_t>(std::floor(values[axis] / gridCellSize));
+				}
+				return (range[3] - range[0] + 1) * (range[4] - range[1] + 1) * (range[5] - range[2] + 1) <= gridCellLimit;
+			}
+
+			std::uint64_t GridKey(std::int64_t x, std::int64_t y, std::int64_t z) {
+				return (static_cast<std::uint64_t>(x & 0x1FFFFF) << 42) | (static_cast<std::uint64_t>(y & 0x1FFFFF) << 21) | static_cast<std::uint64_t>(z & 0x1FFFFF);
+			}
+
+			template <typename Visit>
+			void ForEachStatic(const Bounds& bounds, const Visit& visit) {
+				++queryStamp;
+				auto test = [&](std::size_t index) {
+					if (queryVisits[index] == queryStamp) return;
+					queryVisits[index] = queryStamp;
+					if (Overlaps(bounds, colliderRecords[index].bounds)) visit(colliderRecords[index]);
+				};
+				std::array<std::int64_t, 6> range;
+				if (!GridRange(bounds, range)) {
+					for (const auto index : staticTargets) test(index);
+					return;
+				}
+				for (const auto index : largeTargets) test(index);
+				for (auto x = range[0]; x <= range[3]; ++x) for (auto y = range[1]; y <= range[4]; ++y) for (auto z = range[2]; z <= range[5]; ++z) {
+					const auto cell = staticGrid.find(GridKey(x, y, z));
+					if (cell != staticGrid.end()) for (const auto index : cell->second) test(index);
+				}
 			}
 
 			template <typename T>
@@ -271,25 +314,25 @@ namespace Sapphire {
 			}
 
 			void SyncColliders(Scene& scene) {
-				scene.UpdateWorldPartition();
 				++cacheGeneration;
 				colliderRecords.clear();
+				staticTargets.clear();
+				dynamicPrimitives.clear();
+				bodyTargets.clear();
+				largeTargets.clear();
 				bodyRecords.clear();
-				for (auto* object : scene.ResidentObjects()) {
+				for (auto& [key, cell] : staticGrid) cell.clear();
+				for (const auto& owned : scene.Objects()) {
+					Object* object = owned.get();
+					if (!object->initializedForApp) continue;
 					Collider* collider = object->GetComponent<Collider>();
-					if (object->worldPartitionCell && object->worldPartitionSourceObject) {
-						if (auto* sourceCollider = object->worldPartitionSourceObject->GetComponent<Collider>(); sourceCollider && IsDefaultOwnerCollider(*sourceCollider)) {
-							if (!collider) collider = &object->AddComponent<Collider>();
-						}
-						else continue;
-					}
-					if (object->worldPartitionedMesh && collider && IsDefaultOwnerCollider(*collider)) collider = nullptr;
-				const CollisionType type = collider ? ColliderType(*object, *collider) : CollisionType::None;
+					const CollisionType type = collider ? ColliderType(*object, *collider) : CollisionType::None;
 					auto* body = object->GetComponent<PhysicsBody>();
-				if (body) bodyRecords.push_back({object, body, type != CollisionType::None ? collider : nullptr});
-				if (!collider || type == CollisionType::None) continue;
+					if (body) bodyRecords.push_back({object, body, type != CollisionType::None ? collider : nullptr});
+					if (!collider || type == CollisionType::None) continue;
 					ColliderRecord record{object, collider, body, {}, {}, {}};
-				record.type = type;
+					record.type = type;
+					for (Object* ancestor = object->parent; ancestor; ancestor = ancestor->parent) if (ancestor->GetComponent<PhysicsBody>()) { record.liveTransform = true; break; }
 					if (record.type == CollisionType::Capsule) {
 						record.capsule = WorldCapsule(*object, *collider);
 						record.bounds = CapsuleBounds(record.capsule);
@@ -297,10 +340,9 @@ namespace Sapphire {
 					else if (record.type == CollisionType::Mesh) {
 						record.data = CollisionMesh(*object, *collider);
 						if (!record.data || record.data->vertices.empty()) continue;
-						record.ownerMesh = object->GetComponent<Mesh>();
-						if (!std::holds_alternative<std::monostate>(collider->mesh)) record.ownerMesh = nullptr;
-						if (auto tree = meshTrees.find(record.data); tree != meshTrees.end()) tree->second.generation = cacheGeneration;
-						const Bounds dataBounds = record.ownerMesh ? GetMeshBounds(*record.ownerMesh) : DataBounds(*record.data);
+						record.ownerMesh = std::holds_alternative<std::monostate>(collider->mesh) ? object->GetComponent<Mesh>() : nullptr;
+						record.tree = &GetTree(*record.data, record.ownerMesh);
+						const Bounds dataBounds = record.ownerMesh ? GetMeshBounds(*record.ownerMesh) : record.data == &BuiltinPlane() ? Bounds{{-0.5f, -0.5f, 0.0f}, {0.5f, 0.5f, 0.0f}} : DataBounds(*record.data);
 						Vector3 objectAxes[3];
 						GetAxes(object->transform, objectAxes);
 						record.transform = CollisionMeshTransform(*object, *collider, *record.data, &dataBounds, objectAxes);
@@ -311,8 +353,22 @@ namespace Sapphire {
 						record.box = WorldBox(*object, *collider);
 						record.bounds = BoxBounds(record.box);
 					}
+					const std::size_t index = colliderRecords.size();
+					if (body) {
+						bodyTargets.push_back(index);
+						if (type == CollisionType::Cube || type == CollisionType::Capsule) dynamicPrimitives.push_back(index);
+					}
+					else {
+						staticTargets.push_back(index);
+						std::array<std::int64_t, 6> range;
+						if (!GridRange(record.bounds, range)) largeTargets.push_back(index);
+						else for (auto x = range[0]; x <= range[3]; ++x) for (auto y = range[1]; y <= range[4]; ++y) for (auto z = range[2]; z <= range[5]; ++z) staticGrid[GridKey(x, y, z)].push_back(index);
+					}
 					colliderRecords.push_back(record);
 				}
+				queryVisits.assign(colliderRecords.size(), 0);
+				queryStamp = 0;
+				collidersStale = false;
 				PruneCache(meshBounds);
 				PruneCache(meshTrees);
 			}
@@ -386,11 +442,11 @@ namespace Sapphire {
 						secondParameter = (b * firstParameter + f) / e;
 						if (secondParameter < 0.0f) {
 							secondParameter = 0.0f;
-						firstParameter = std::clamp(-c / a, 0.0f, 1.0f);
+							firstParameter = std::clamp(-c / a, 0.0f, 1.0f);
 						}
 						else if (secondParameter > 1.0f) {
 							secondParameter = 1.0f;
-						firstParameter = std::clamp((b - c) / a, 0.0f, 1.0f);
+							firstParameter = std::clamp((b - c) / a, 0.0f, 1.0f);
 						}
 					}
 				}
@@ -431,9 +487,14 @@ namespace Sapphire {
 				}
 			}
 
+			void GetBoxCorners(const Box& box, Vector3 (&corners)[8]) {
+				const Vector3 halfAxes[3] = {Scale(box.axes[0], box.halfSize[0]), Scale(box.axes[1], box.halfSize[1]), Scale(box.axes[2], box.halfSize[2])};
+				for (int corner = 0; corner < 8; ++corner) corners[corner] = Add(box.center, Add(corner & 1 ? halfAxes[0] : Scale(halfAxes[0], -1.0f), Add(corner & 2 ? halfAxes[1] : Scale(halfAxes[1], -1.0f), corner & 4 ? halfAxes[2] : Scale(halfAxes[2], -1.0f))));
+			}
+
 			void GetBoxTriangles(const Box& box, Vector3 (&triangles)[12][3]) {
 				Vector3 corners[8];
-				for (int corner = 0; corner < 8; ++corner) corners[corner] = Add(box.center, Add(Scale(box.axes[0], corner & 1 ? box.halfSize[0] : -box.halfSize[0]), Add(Scale(box.axes[1], corner & 2 ? box.halfSize[1] : -box.halfSize[1]), Scale(box.axes[2], corner & 4 ? box.halfSize[2] : -box.halfSize[2]))));
+				GetBoxCorners(box, corners);
 				const int indices[12][3] = {{1, 3, 7}, {1, 7, 5}, {0, 4, 6}, {0, 6, 2}, {2, 6, 7}, {2, 7, 3}, {0, 1, 5}, {0, 5, 4}, {4, 5, 7}, {4, 7, 6}, {0, 2, 3}, {0, 3, 1}};
 				for (int index = 0; index < 12; ++index) for (int vertex = 0; vertex < 3; ++vertex) triangles[index][vertex] = corners[indices[index][vertex]];
 			}
@@ -480,10 +541,10 @@ namespace Sapphire {
 			};
 
 			MeshTree BuildTree(const MeshData& data, const Mesh* ownerMesh) {
-				data.Validate();
 				MeshTree tree;
 				if (ownerMesh) tree.revision.Set(*ownerMesh);
 				tree.ownerSource = ownerMesh != nullptr;
+				if (!data.Validate()) return tree;
 				const std::size_t triangleCount = data.indices.size() / 3;
 				tree.triangles.reserve(triangleCount);
 				tree.order.reserve(triangleCount);
@@ -559,6 +620,7 @@ namespace Sapphire {
 			}
 
 			MeshTree& GetTree(const MeshData& data, const Mesh* ownerMesh = nullptr) {
+				if (&data == &BuiltinPlane()) { static MeshTree planeTree = BuildTree(BuiltinPlane(), nullptr); return planeTree; }
 				auto [entry, inserted] = meshTrees.try_emplace(&data);
 				if (!ownerMesh && !inserted && !entry->second.ownerSource && entry->second.checkedGeneration == cacheGeneration) return entry->second;
 				const std::uint64_t signature = ownerMesh ? 0 : GeometrySignature(data);
@@ -572,49 +634,61 @@ namespace Sapphire {
 				return entry->second;
 			}
 
-			void QueryNode(const MeshTree& tree, int nodeIndex, const Bounds& queryBounds, std::vector<std::uint32_t>& output) {
+			template <typename Visitor>
+			void QueryNode(const MeshTree& tree, int nodeIndex, const Bounds& queryBounds, const Visitor& visit) {
 				const BvhNode& node = tree.nodes[nodeIndex];
 				if (!Overlaps(node.bounds, queryBounds)) return;
 				if (node.count) {
-					for (std::uint32_t index = node.first; index < node.first + node.count; ++index) output.push_back(tree.order[index]);
+					for (std::uint32_t index = node.first; index < node.first + node.count; ++index) visit(tree.order[index]);
 					return;
 				}
-				QueryNode(tree, node.left, queryBounds, output);
-				QueryNode(tree, node.right, queryBounds, output);
+				QueryNode(tree, node.left, queryBounds, visit);
+				QueryNode(tree, node.right, queryBounds, visit);
 			}
 
-			void QueryTree(const MeshTree& tree, const Transform& transform, const Bounds& queryBounds, const Vector3 (&axes)[3], std::vector<std::uint32_t>& output) {
-				output.clear();
+			template <typename Visitor>
+			void QueryTree(const MeshTree& tree, const Transform& transform, const Bounds& queryBounds, const Vector3 (&axes)[3], const Visitor& visit) {
 				if (tree.nodes.empty()) return;
-				if (std::abs(transform.scale.x) < axisEpsilon || std::abs(transform.scale.y) < axisEpsilon || std::abs(transform.scale.z) < axisEpsilon) {
-					output.assign(tree.order.begin(), tree.order.end());
+				if (std::abs(TransformAccess::Scale(transform).x) < axisEpsilon || std::abs(TransformAccess::Scale(transform).y) < axisEpsilon || std::abs(TransformAccess::Scale(transform).z) < axisEpsilon) {
+					for (const auto index : tree.order) visit(index);
 					return;
 				}
 				const Vector3 center = Subtract(Scale(Add(queryBounds.minimum, queryBounds.maximum), 0.5f), transform.position);
 				const Vector3 extent = Scale(Subtract(queryBounds.maximum, queryBounds.minimum), 0.5f);
-				const Vector3 localCenter{Dot(center, axes[0]) / transform.scale.x, Dot(center, axes[1]) / transform.scale.y, Dot(center, axes[2]) / transform.scale.z};
+				const Vector3 localCenter{Dot(center, axes[0]) / TransformAccess::Scale(transform).x, Dot(center, axes[1]) / TransformAccess::Scale(transform).y, Dot(center, axes[2]) / TransformAccess::Scale(transform).z};
 				const auto radius = [&](const Vector3& axis, float scale) { return (std::abs(axis.x) * extent.x + std::abs(axis.y) * extent.y + std::abs(axis.z) * extent.z) / std::abs(scale); };
-				const Vector3 localExtent{radius(axes[0], transform.scale.x), radius(axes[1], transform.scale.y), radius(axes[2], transform.scale.z)};
+				const Vector3 localExtent{radius(axes[0], TransformAccess::Scale(transform).x), radius(axes[1], TransformAccess::Scale(transform).y), radius(axes[2], TransformAccess::Scale(transform).z)};
 				Bounds localBounds{Subtract(localCenter, localExtent), Add(localCenter, localExtent)};
 				const Vector3 padding{axisEpsilon, axisEpsilon, axisEpsilon};
 				localBounds.minimum = Subtract(localBounds.minimum, padding);
 				localBounds.maximum = Add(localBounds.maximum, padding);
-				QueryNode(tree, 0, localBounds, output);
+				QueryNode(tree, 0, localBounds, visit);
 			}
 
-			float RayBounds(const Bounds& bounds, const Vector3& origin, const Vector3& direction, float distance) {
+			struct RaySlabs {
+				float origins[3], directions[3], reciprocals[3];
+				bool zero[3], finiteReciprocal[3];
+				RaySlabs(const Vector3& origin, const Vector3& direction) : origins{origin.x, origin.y, origin.z}, directions{direction.x, direction.y, direction.z} {
+					for (int axis = 0; axis < 3; ++axis) {
+						zero[axis] = directions[axis] == 0.0f;
+						reciprocals[axis] = zero[axis] ? 0.0f : 1.0f / directions[axis];
+						finiteReciprocal[axis] = std::isfinite(reciprocals[axis]);
+					}
+				}
+			};
+
+			float RayBounds(const Bounds& bounds, const RaySlabs& ray, float distance) {
 				float enter = 0.0f;
-				const float positions[3] = {origin.x, origin.y, origin.z};
-				const float velocities[3] = {direction.x, direction.y, direction.z};
 				const float minimum[3] = {bounds.minimum.x, bounds.minimum.y, bounds.minimum.z};
 				const float maximum[3] = {bounds.maximum.x, bounds.maximum.y, bounds.maximum.z};
 				for (int axis = 0; axis < 3; ++axis) {
-					if (velocities[axis] == 0.0f) {
-						if (positions[axis] < minimum[axis] || positions[axis] > maximum[axis]) return -1.0f;
+					if (ray.zero[axis]) {
+						if (ray.origins[axis] < minimum[axis] || ray.origins[axis] > maximum[axis]) return -1.0f;
 						continue;
 					}
-					float near = (minimum[axis] - positions[axis]) / velocities[axis];
-					float far = (maximum[axis] - positions[axis]) / velocities[axis];
+					const float first = minimum[axis] - ray.origins[axis], second = maximum[axis] - ray.origins[axis];
+					float near = ray.finiteReciprocal[axis] ? first * ray.reciprocals[axis] : first / ray.directions[axis];
+					float far = ray.finiteReciprocal[axis] ? second * ray.reciprocals[axis] : second / ray.directions[axis];
 					if (near > far) std::swap(near, far);
 					enter = std::max(enter, near);
 					distance = std::min(distance, far);
@@ -623,7 +697,7 @@ namespace Sapphire {
 				return enter;
 			}
 
-			bool RayNode(const MeshTree& tree, const MeshData& data, int index, const Vector3& origin, const Vector3& ray, float rayLength, float& distance, Vector3& normal) {
+			bool RayNode(const MeshTree& tree, const MeshData& data, int index, const Vector3& origin, const Vector3& ray, const RaySlabs& slabs, float rayLength, float& distance, Vector3& normal) {
 				const auto& node = tree.nodes[index];
 				bool found = false;
 				if (node.count) {
@@ -635,13 +709,14 @@ namespace Sapphire {
 						const Vector3 perpendicular = Cross(ray, edgeB);
 						const float determinant = Dot(edgeA, perpendicular);
 						if (std::abs(determinant) <= axisEpsilon * Length(edgeA) * Length(edgeB) * rayLength) continue;
+						const float inverseDeterminant = 1.0f / determinant;
 						const Vector3 offset = Subtract(origin, a);
-						const float u = Dot(offset, perpendicular) / determinant;
+						const float u = Dot(offset, perpendicular) * inverseDeterminant;
 						if (u < 0.0f || u > 1.0f) continue;
 						const Vector3 cross = Cross(offset, edgeA);
-						const float v = Dot(ray, cross) / determinant;
+						const float v = Dot(ray, cross) * inverseDeterminant;
 						if (v < 0.0f || u + v > 1.0f) continue;
-						const float candidate = Dot(edgeB, cross) / determinant;
+						const float candidate = Dot(edgeB, cross) * inverseDeterminant;
 						if (candidate < 0.0f || candidate > distance) continue;
 						distance = candidate;
 						normal = Cross(edgeA, edgeB);
@@ -649,13 +724,13 @@ namespace Sapphire {
 					}
 					return found;
 				}
-				const float left = RayBounds(tree.nodes[node.left].bounds, origin, ray, distance);
-				const float right = RayBounds(tree.nodes[node.right].bounds, origin, ray, distance);
+				const float left = RayBounds(tree.nodes[node.left].bounds, slabs, distance);
+				const float right = RayBounds(tree.nodes[node.right].bounds, slabs, distance);
 				const bool leftFirst = left >= 0.0f && (right < 0.0f || left <= right);
 				const float firstEntry = leftFirst ? left : right;
 				const float secondEntry = leftFirst ? right : left;
-				if (firstEntry >= 0.0f && firstEntry <= distance) found = RayNode(tree, data, leftFirst ? node.left : node.right, origin, ray, rayLength, distance, normal);
-				if (secondEntry >= 0.0f && secondEntry <= distance) found = RayNode(tree, data, leftFirst ? node.right : node.left, origin, ray, rayLength, distance, normal) || found;
+				if (firstEntry >= 0.0f && firstEntry <= distance) found = RayNode(tree, data, leftFirst ? node.left : node.right, origin, ray, slabs, rayLength, distance, normal);
+				if (secondEntry >= 0.0f && secondEntry <= distance) found = RayNode(tree, data, leftFirst ? node.right : node.left, origin, ray, slabs, rayLength, distance, normal) || found;
 				return found;
 			}
 
@@ -686,10 +761,10 @@ namespace Sapphire {
 				return true;
 			}
 
-			bool TestTriangleAxis(const Box& box, const Vector3 (&triangle)[3], const Vector3& axis, float& penetration, Vector3& normal) {
-				const float axisLength = Length(axis);
+			bool TestTriangleAxis(const Box& box, const Vector3 (&triangle)[3], const Vector3& triangleCenter, const Vector3& axis, float& penetration, Vector3& normal, bool preparedUnit = false) {
+				const float axisLength = preparedUnit ? 1.0f : Length(axis);
 				if (axisLength < axisEpsilon) return true;
-				const Vector3 unitAxis = Scale(axis, 1.0f / axisLength);
+				const Vector3 unitAxis = preparedUnit ? axis : Scale(axis, 1.0f / axisLength);
 				const float boxCenter = Dot(box.center, unitAxis);
 				const float boxRadius = Radius(box, unitAxis);
 				const float boxMinimum = boxCenter - boxRadius;
@@ -709,7 +784,6 @@ namespace Sapphire {
 					if (overlap <= 0.0f) return false;
 				}
 				if (overlap < penetration) {
-					const Vector3 triangleCenter = Scale(Add(Add(triangle[0], triangle[1]), triangle[2]), 1.0f / 3.0f);
 					penetration = overlap;
 					normal = Dot(Subtract(triangleCenter, box.center), unitAxis) >= 0.0f ? unitAxis : Scale(unitAxis, -1.0f);
 				}
@@ -723,14 +797,16 @@ namespace Sapphire {
 				const Vector3 face = Cross(edge0, Subtract(triangle[2], triangle[0]));
 				const float faceLength = Length(face);
 				if (faceLength < axisEpsilon) return false;
+				const Vector3 unitFace = Scale(face, 1.0f / faceLength);
 				const Vector3 outward = Scale(face, winding / faceLength);
 				if (closed && Dot(Subtract(box.center, triangle[0]), outward) < -skinWidth) return false;
 				float penetration = std::numeric_limits<float>::max();
 				Vector3 normal;
-				for (const auto& axis : box.axes) if (!TestTriangleAxis(box, triangle, axis, penetration, normal)) return false;
-				if (!TestTriangleAxis(box, triangle, face, penetration, normal)) return false;
+				const Vector3 triangleCenter = Scale(Add(Add(triangle[0], triangle[1]), triangle[2]), 1.0f / 3.0f);
+				for (const auto& axis : box.axes) if (!TestTriangleAxis(box, triangle, triangleCenter, axis, penetration, normal)) return false;
+				if (!TestTriangleAxis(box, triangle, triangleCenter, unitFace, penetration, normal, true)) return false;
 				const Vector3 edges[3] = {edge0, edge1, edge2};
-				for (const auto& boxAxis : box.axes) for (const auto& edge : edges) if (!TestTriangleAxis(box, triangle, Cross(boxAxis, edge), penetration, normal)) return false;
+				for (const auto& boxAxis : box.axes) for (const auto& edge : edges) if (!TestTriangleAxis(box, triangle, triangleCenter, Cross(boxAxis, edge), penetration, normal)) return false;
 				contact.penetration = penetration;
 				contact.normal = normal;
 				contact.surfaceNormal = closed ? outward : Scale(normal, -1.0f);
@@ -738,10 +814,12 @@ namespace Sapphire {
 				return true;
 			}
 
-			bool SweepAxis(const Box& box, const Vector3 (&triangle)[3], const Vector3& displacement, const Vector3& axis, float& enter, float& exit, Vector3& enterAxis) {
-				const float axisLength = Length(axis);
+			bool UpdateSweepInterval(float first, float second, const Vector3& axis, float& enter, float& exit, Vector3& enterAxis);
+
+			bool SweepAxis(const Box& box, const Vector3 (&triangle)[3], const Vector3& displacement, const Vector3& axis, float& enter, float& exit, Vector3& enterAxis, bool preparedUnit = false) {
+				const float axisLength = preparedUnit ? 1.0f : Length(axis);
 				if (axisLength < axisEpsilon) return true;
-				const Vector3 unitAxis = Scale(axis, 1.0f / axisLength);
+				const Vector3 unitAxis = preparedUnit ? axis : Scale(axis, 1.0f / axisLength);
 				const float boxCenter = Dot(box.center, unitAxis);
 				const float boxRadius = Radius(box, unitAxis);
 				const float projection0 = Dot(triangle[0], unitAxis);
@@ -755,14 +833,7 @@ namespace Sapphire {
 				if (std::abs(speed) < axisEpsilon) return boxMaximum >= triangleMinimum && boxMinimum <= triangleMaximum;
 				const float first = (triangleMinimum - boxMaximum) / speed;
 				const float second = (triangleMaximum - boxMinimum) / speed;
-				const float axisEnter = std::min(first, second);
-				const float axisExit = std::max(first, second);
-				if (axisEnter > enter || (enterAxis.x == 0.0f && enterAxis.y == 0.0f && enterAxis.z == 0.0f && axisEnter >= enter)) {
-					enter = axisEnter;
-					enterAxis = unitAxis;
-				}
-				exit = std::min(exit, axisExit);
-				return enter <= exit;
+				return UpdateSweepInterval(first, second, unitAxis, enter, exit, enterAxis);
 			}
 
 			bool SweepTriangleBox(const Vector3 (&triangle)[3], const Box& box, const Vector3& displacement, float winding, bool closed, Contact& contact) {
@@ -772,13 +843,14 @@ namespace Sapphire {
 				const Vector3 face = Cross(edge0, Subtract(triangle[2], triangle[0]));
 				const float faceLength = Length(face);
 				if (faceLength < axisEpsilon) return false;
+				const Vector3 unitFace = Scale(face, 1.0f / faceLength);
 				const Vector3 outward = Scale(face, winding / faceLength);
 				if (closed && (Dot(Subtract(box.center, triangle[0]), outward) < -skinWidth || Dot(displacement, outward) >= 0.0f)) return false;
 				float enter = 0.0f;
 				float exit = 1.0f;
 				Vector3 enterAxis;
 				for (const auto& axis : box.axes) if (!SweepAxis(box, triangle, displacement, axis, enter, exit, enterAxis)) return false;
-				if (!SweepAxis(box, triangle, displacement, face, enter, exit, enterAxis)) return false;
+				if (!SweepAxis(box, triangle, displacement, unitFace, enter, exit, enterAxis, true)) return false;
 				const Vector3 edges[3] = {edge0, edge1, edge2};
 				for (const auto& boxAxis : box.axes) for (const auto& edge : edges) if (!SweepAxis(box, triangle, displacement, Cross(boxAxis, edge), enter, exit, enterAxis)) return false;
 				if (enterAxis.x == 0.0f && enterAxis.y == 0.0f && enterAxis.z == 0.0f) return false;
@@ -895,21 +967,27 @@ namespace Sapphire {
 			template <typename Test, typename Prefer>
 			bool FindMeshContacts(const ColliderRecord& record, const Bounds& queryBounds, const Test& test, const Prefer& prefer, Contact& result) {
 				const MeshData& data = *record.data;
-				MeshTree& tree = GetTree(data, record.ownerMesh);
-				const Transform transform = CollisionMeshTransform(*record.object, *record.collider, data);
-				const float winding = tree.winding * ((transform.scale.x < 0.0f) ^ (transform.scale.y < 0.0f) ^ (transform.scale.z < 0.0f) ? -1.0f : 1.0f);
-				QueryTree(tree, transform, queryBounds, record.axes, triangleCandidates);
+				const MeshTree& tree = *record.tree;
+				Transform refreshed;
+				Vector3 refreshedAxes[3];
+				if (record.liveTransform) {
+					refreshed = CollisionMeshTransform(*record.object, *record.collider, data);
+					GetAxes(refreshed, refreshedAxes);
+				}
+				const Transform& transform = record.liveTransform ? refreshed : record.transform;
+				const auto& axes = record.liveTransform ? refreshedAxes : record.axes;
+				const float winding = tree.winding * ((TransformAccess::Scale(transform).x < 0.0f) ^ (TransformAccess::Scale(transform).y < 0.0f) ^ (TransformAccess::Scale(transform).z < 0.0f) ? -1.0f : 1.0f);
 				bool found = false;
 				Contact best = result;
-				for (const auto index : triangleCandidates) {
+				QueryTree(tree, transform, queryBounds, axes, [&](std::uint32_t index) {
 					Vector3 triangle[3];
-					GetWorldTriangle(transform, data, tree.triangles[index], record.axes, triangle);
+					GetWorldTriangle(transform, data, tree.triangles[index], axes, triangle);
 					Contact candidate;
 					if (test(triangle, winding, tree.closed, candidate) && prefer(candidate, best, found)) {
 						best = candidate;
 						found = true;
 					}
-				}
+				});
 				if (found) result = best;
 				return found;
 			}
@@ -970,26 +1048,23 @@ namespace Sapphire {
 			template <typename Prefer> bool SphereTrace(const Object* ignoredObject, const Capsule& capsule, const Vector3& displacement, Contact& result, const Prefer& prefer, bool includeBodies = false, const ColliderRecord** hitRecord = nullptr) {
 				const Bounds sweptBounds = SweptBounds(capsule, displacement);
 				const float displacementLength = Length(displacement);
-				for (const auto& record : colliderRecords) {
-					Object* obstacle = record.object;
-					if (obstacle == ignoredObject || (!includeBodies && record.body)) continue;
-					if (!Overlaps(sweptBounds, record.bounds)) continue;
+				auto test = [&](const ColliderRecord& record) {
+					if (record.object == ignoredObject) return;
 					Contact contact;
 					if (record.type == CollisionType::Capsule) {
-						if (!CapsuleContact(capsule, record.capsule, displacement, true, contact)) continue;
+						if (!CapsuleContact(capsule, record.capsule, displacement, true, contact)) return;
 					}
 					else if (record.type == CollisionType::Mesh) {
-						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepCapsuleTriangle(capsule, triangle, displacement, displacementLength, winding, closed, candidate); }, [&](const Contact& candidate, const Contact& best, bool) { return prefer(candidate, best); }, contact)) continue;
+						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepCapsuleTriangle(capsule, triangle, displacement, displacementLength, winding, closed, candidate); }, [&](const Contact& candidate, const Contact& best, bool) { return prefer(candidate, best); }, contact)) return;
 					}
-					else {
-						const Box& box = record.box;
-						if (!FindCapsuleBoxSweep(box, capsule, displacement, contact, prefer)) continue;
-					}
+					else if (!FindCapsuleBoxSweep(record.box, capsule, displacement, contact, prefer)) return;
 					if (prefer(contact, result)) {
 						result = contact;
 						if (hitRecord) *hitRecord = &record;
 					}
-				}
+				};
+				ForEachStatic(sweptBounds, test);
+				if (includeBodies) for (const auto index : bodyTargets) if (Overlaps(sweptBounds, colliderRecords[index].bounds)) test(colliderRecords[index]);
 				return result.hit;
 			}
 
@@ -1104,12 +1179,10 @@ namespace Sapphire {
 				Bounds movingBounds = capsule ? CapsuleBounds(movingCapsule) : BoxBounds(movingBox);
 				for (int iteration = 0; iteration < maxOverlapIterations; ++iteration) {
 					bool corrected = false;
-					for (const auto& record : colliderRecords) {
-						Object* obstacle = record.object;
-						if (obstacle == &object || record.body) continue;
-						if (!Overlaps(movingBounds, record.bounds)) continue;
+					ForEachStatic(movingBounds, [&](const ColliderRecord& record) {
+						if (record.object == &object || !Overlaps(movingBounds, record.bounds)) return;
 						Contact contact;
-						if (!(capsule ? FindOverlap(movingCapsule, record, contact) : FindOverlap(movingBox, record, contact))) continue;
+						if (!(capsule ? FindOverlap(movingCapsule, record, contact) : FindOverlap(movingBox, record, contact))) return;
 						if (capsule) ConstrainCapsuleContact(body, contact, true);
 						else ConstrainContact(body, contact);
 						MoveObject(object, Scale(contact.normal, -(contact.penetration + skinWidth)));
@@ -1117,7 +1190,7 @@ namespace Sapphire {
 						else { movingBox = WorldBox(object, collider); movingBounds = BoxBounds(movingBox); }
 						if (!capsule || !IsWalkable(body, contact)) RemoveIntoSurface(body, contact.normal);
 						corrected = true;
-					}
+					});
 					if (!corrected) return;
 				}
 			}
@@ -1126,26 +1199,20 @@ namespace Sapphire {
 				if (ColliderType(object, collider) == CollisionType::Capsule) return SphereTrace(&object, WorldCapsule(object, collider), displacement, result, EarlierContact{});
 				const Box movingBox = WorldBox(object, collider);
 				const Bounds sweptBounds = SweptBounds(movingBox, displacement);
-				for (const auto& record : colliderRecords) {
-					Object* obstacle = record.object;
-					if (obstacle == &object || record.body) continue;
-					if (!Overlaps(sweptBounds, record.bounds)) continue;
+				ForEachStatic(sweptBounds, [&](const ColliderRecord& record) {
+					if (record.object == &object) return;
 					Contact contact;
 					if (record.type == CollisionType::Capsule) {
-						if (!FindCapsuleBoxSweep(movingBox, record.capsule, Scale(displacement, -1.0f), contact, EarlierContact{})) continue;
-						contact.normal = Scale(contact.normal, -1.0f);
-						contact.surfaceNormal = Scale(contact.normal, -1.0f);
+						if (!FindCapsuleBoxSweep(movingBox, record.capsule, Scale(displacement, -1.0f), contact, EarlierContact{})) return;
+						ReverseContactNormal(contact);
 						contact.point += Scale(displacement, contact.time);
 					}
 					else if (record.type == CollisionType::Mesh) {
-						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepTriangleBox(triangle, movingBox, displacement, winding, closed, candidate); }, [](const Contact& candidate, const Contact& best, bool) { return EarlierContact{}(candidate, best); }, contact)) continue;
+						if (!FindMeshContacts(record, sweptBounds, [&](const Vector3 (&triangle)[3], float winding, bool closed, Contact& candidate) { return SweepTriangleBox(triangle, movingBox, displacement, winding, closed, candidate); }, [](const Contact& candidate, const Contact& best, bool) { return EarlierContact{}(candidate, best); }, contact)) return;
 					}
-					else {
-						const Box& obstacleBox = record.box;
-						if (!SweepBoxes(movingBox, obstacleBox, displacement, contact)) continue;
-					}
+					else if (!SweepBoxes(movingBox, record.box, displacement, contact)) return;
 					if (!result.hit || contact.time < result.time) result = contact;
-				}
+				});
 				return result.hit;
 			}
 
@@ -1173,7 +1240,7 @@ namespace Sapphire {
 			bool TryCapsuleTransition(Object& object, PhysicsBody& body, Collider& collider, const Vector3& remaining, const Contact& obstacle, const Contact& support, float riseLimit, bool allowFall) {
 				if (riseLimit <= 0.0f || obstacle.point.z > WorldCapsule(object, collider).end.z) return false;
 				const Vector3 forward{remaining.x, remaining.y, 0.0f};
-				if (Length(forward) <= axisEpsilon) return false;
+				if (Dot(forward, forward) <= axisEpsilon * axisEpsilon) return false;
 				const Vector3 original = object.transform.position;
 				const Vector3 up{0.0f, 0.0f, riseLimit};
 				Contact ceiling;
@@ -1216,8 +1283,7 @@ namespace Sapphire {
 				Vector3 previousNormal;
 				bool hasPreviousNormal = false;
 				for (int iteration = 0; iteration < maxMoveIterations; ++iteration) {
-					const float distance = Length(remaining);
-					if (distance < axisEpsilon) return;
+					if (Dot(remaining, remaining) < axisEpsilon * axisEpsilon) return;
 					Contact contact;
 					if (!FindEarliestHit( object, collider, remaining, contact)) {
 						MoveObject(object, remaining);
@@ -1279,12 +1345,10 @@ namespace Sapphire {
 			}
 
 			void ResolveDynamicPairs() {
-				for (std::size_t i = 0; i < colliderRecords.size(); ++i) {
-					const auto& a = colliderRecords[i];
-					if (!a.body || a.type == CollisionType::Mesh) continue;
-					for (std::size_t j = i + 1; j < colliderRecords.size(); ++j) {
-						const auto& b = colliderRecords[j];
-						if (!b.body || b.type == CollisionType::Mesh) continue;
+				for (std::size_t i = 0; i < dynamicPrimitives.size(); ++i) {
+					const auto& a = colliderRecords[dynamicPrimitives[i]];
+					for (std::size_t j = i + 1; j < dynamicPrimitives.size(); ++j) {
+						const auto& b = colliderRecords[dynamicPrimitives[j]];
 						const Capsule capsuleA = a.type == CollisionType::Capsule ? WorldCapsule(*a.object, *a.collider) : Capsule{};
 						const Capsule capsuleB = b.type == CollisionType::Capsule ? WorldCapsule(*b.object, *b.collider) : Capsule{};
 						const Box boxA = a.type == CollisionType::Cube ? WorldBox(*a.object, *a.collider) : Box{};
@@ -1316,11 +1380,11 @@ namespace Sapphire {
 			const Vector3 displacement = Math::Subtract(end, start.position);
 			const float distance = Math::Length(displacement);
 			if (!std::isfinite(distance) || distance <= axisEpsilon || !std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) || size.x <= 0.0f || size.y <= 0.0f || size.z <= 0.0f) return false;
-			SyncColliders(scene);
+			if (collidersStale) SyncColliders(scene);
 			Contact contact;
 			const ColliderRecord* record = nullptr;
 			if (!SphereTrace(ignoredObject, CapsuleFromPose(start, size), displacement, contact, EarlierContact{}, true, &record)) return false;
-			hit = {record->object->worldPartitionSourceObject ? record->object->worldPartitionSourceObject : record->object, record->collider, contact.point, contact.surfaceNormal, contact.time * distance};
+			hit = {record->object, record->collider, contact.point, contact.surfaceNormal, contact.time * distance};
 			return true;
 		}
 
@@ -1330,23 +1394,25 @@ namespace Sapphire {
 			if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) || !std::isfinite(length) || length <= axisEpsilon || !std::isfinite(maxDistance) || maxDistance <= 0.0f) return false;
 			const Vector3 ray = Scale(direction, 1.0f / length);
 			float closest = maxDistance;
-			SyncColliders(scene);
+			const RaySlabs worldSlabs(origin, ray);
+			if (collidersStale) SyncColliders(scene);
 			for (const auto& record : colliderRecords) {
 				Object* object = record.object;
 				Collider* collider = record.collider;
 				if (object == ignoredObject) continue;
-				if (RayBounds(record.bounds, origin, ray, closest) < 0.0f) continue;
+				if (RayBounds(record.bounds, worldSlabs, closest) < 0.0f) continue;
 				float distance = closest;
 				Vector3 normal;
 				bool found = false;
 				if (record.type == CollisionType::Mesh) {
-					MeshTree& tree = GetTree(*record.data, record.ownerMesh);
+					const MeshTree& tree = *record.tree;
 					const Transform& transform = record.transform;
-					if (tree.nodes.empty() || std::abs(transform.scale.x) < axisEpsilon || std::abs(transform.scale.y) < axisEpsilon || std::abs(transform.scale.z) < axisEpsilon) continue;
+					if (tree.nodes.empty() || std::abs(TransformAccess::Scale(transform).x) < axisEpsilon || std::abs(TransformAccess::Scale(transform).y) < axisEpsilon || std::abs(TransformAccess::Scale(transform).z) < axisEpsilon) continue;
 					const Vector3 offset = Subtract(origin, transform.position);
-					const Vector3 localOrigin{Dot(offset, record.axes[0]) / transform.scale.x, Dot(offset, record.axes[1]) / transform.scale.y, Dot(offset, record.axes[2]) / transform.scale.z};
-					const Vector3 localRay{Dot(ray, record.axes[0]) / transform.scale.x, Dot(ray, record.axes[1]) / transform.scale.y, Dot(ray, record.axes[2]) / transform.scale.z};
-					found = RayBounds(tree.nodes[0].bounds, localOrigin, localRay, distance) >= 0.0f && RayNode(tree, *record.data, 0, localOrigin, localRay, Length(localRay), distance, normal);
+					const Vector3 localOrigin{Dot(offset, record.axes[0]) / TransformAccess::Scale(transform).x, Dot(offset, record.axes[1]) / TransformAccess::Scale(transform).y, Dot(offset, record.axes[2]) / TransformAccess::Scale(transform).z};
+					const Vector3 localRay{Dot(ray, record.axes[0]) / TransformAccess::Scale(transform).x, Dot(ray, record.axes[1]) / TransformAccess::Scale(transform).y, Dot(ray, record.axes[2]) / TransformAccess::Scale(transform).z};
+					const RaySlabs localSlabs(localOrigin, localRay);
+					found = RayBounds(tree.nodes[0].bounds, localSlabs, distance) >= 0.0f && RayNode(tree, *record.data, 0, localOrigin, localRay, localSlabs, Length(localRay), distance, normal);
 					if (found) {
 						normal = TransformNormal(NormalMatrix(transform, record.axes), normal);
 						if (Dot(normal, ray) > 0.0f) normal = Scale(normal, -1.0f);
@@ -1399,7 +1465,7 @@ namespace Sapphire {
 						const float position = Dot(offset, box.axes[axis]);
 						const float velocity = Dot(ray, box.axes[axis]);
 						if (std::abs(velocity) <= axisEpsilon) {
-							if (std::abs(position) > box.halfSize[axis]) intersects = false;
+							if (std::abs(position) > box.halfSize[axis]) { intersects = false; break; }
 							continue;
 						}
 						float near = (-box.halfSize[axis] - position) / velocity;
@@ -1410,14 +1476,14 @@ namespace Sapphire {
 							normal = Scale(box.axes[axis], velocity > 0.0f ? -1.0f : 1.0f);
 						}
 						exit = std::min(exit, far);
-						if (enter > exit) intersects = false;
+						if (enter > exit) { intersects = false; break; }
 					}
 					found = intersects && enter >= 0.0f && enter <= closest;
 					distance = enter;
 				}
 				if (found) {
 					closest = distance;
-					hit = {object->worldPartitionSourceObject ? object->worldPartitionSourceObject : object, collider, Add(origin, Scale(ray, distance)), normal, distance};
+					hit = {object, collider, Add(origin, Scale(ray, distance)), normal, distance};
 				}
 			}
 			return hit.collider != nullptr;
@@ -1429,6 +1495,8 @@ namespace Sapphire {
 				if (record.type == CollisionType::Mesh) GetTree(*record.data, record.ownerMesh);
 			}
 		}
+
+		void MarkStale() { collidersStale = true; }
 
 		void Simulate(Scene& scene, float deltaTime) {
 			SyncColliders(scene);
@@ -1449,19 +1517,35 @@ namespace Sapphire {
 				if (body.grounded && body.velocity.z < 0.0f) body.velocity.z = 0.0f;
 			}
 			ResolveDynamicPairs();
+			collidersStale = true;
 		}
 
-		std::vector<Vector3> ColliderDebugLines(Scene& scene) {
-			SyncColliders(scene);
-			std::vector<Vector3> lines;
+		static void FillColliderDebugLines(Scene& scene, std::vector<Vector3>& lines) {
+			if (collidersStale) SyncColliders(scene);
+			lines.clear();
+			constexpr int segments = 16;
+			constexpr float pi = 3.14159265358979323846f;
+			static const auto phases = [] {
+				std::array<std::array<float, 2>, segments> values;
+				for (int index = 0; index < segments; ++index) {
+					const float phase = index * 2.0f * pi / segments;
+					values[index] = {std::cos(phase), std::sin(phase)};
+				}
+				return values;
+			}();
+			static const auto rings = [] {
+				std::array<std::array<float, 2>, 10> values;
+				for (int ring = 0; ring <= 9; ++ring) {
+					const float angle = (ring <= 4 ? ring - 4 : ring - 5) * pi / 8.0f;
+					values[ring] = {std::cos(angle), std::sin(angle)};
+				}
+				return values;
+			}();
 			auto line = [&](const Vector3& a, const Vector3& b) { lines.push_back(a); lines.push_back(b); };
 			for (const auto& record : colliderRecords) {
 				if (record.type == CollisionType::Cube) {
 					Vector3 corners[8];
-					for (int index = 0; index < 8; ++index) {
-						corners[index] = record.box.center;
-						for (int axis = 0; axis < 3; ++axis) corners[index] = Add(corners[index], Scale(record.box.axes[axis], record.box.halfSize[axis] * (index & (1 << axis) ? 1.0f : -1.0f)));
-					}
+					GetBoxCorners(record.box, corners);
 					for (int index = 0; index < 8; ++index) for (int axis = 0; axis < 3; ++axis) if (!(index & (1 << axis))) line(corners[index], corners[index | (1 << axis)]);
 				}
 				else if (record.type == CollisionType::Capsule) {
@@ -1469,18 +1553,14 @@ namespace Sapphire {
 					const Vector3 direction = Length(Subtract(capsule.end, capsule.start)) > axisEpsilon ? Normalize(Subtract(capsule.end, capsule.start)) : Vector3{0.0f, 0.0f, 1.0f};
 					const Vector3 right = Normalize(Cross(direction, std::abs(direction.z) < 0.9f ? Vector3{0.0f, 0.0f, 1.0f} : Vector3{0.0f, 1.0f, 0.0f}));
 					const Vector3 forward = Cross(direction, right);
-					constexpr int segments = 16;
-					constexpr float pi = 3.14159265358979323846f;
 					std::array<Vector3, segments> previous{};
 					for (int ring = 0; ring <= 9; ++ring) {
-						const float angle = (ring <= 4 ? ring - 4 : ring - 5) * pi / 8.0f;
 						const Vector3 center = ring <= 4 ? capsule.start : capsule.end;
-						const Vector3 ringCenter = Add(center, Scale(direction, std::sin(angle) * capsule.radius));
-						const float radius = std::cos(angle) * capsule.radius;
+						const Vector3 ringCenter = Add(center, Scale(direction, rings[ring][1] * capsule.radius));
+						const float radius = rings[ring][0] * capsule.radius;
 						std::array<Vector3, segments> current{};
 						for (int index = 0; index < segments; ++index) {
-							const float phase = index * 2.0f * pi / segments;
-							current[index] = Add(ringCenter, Add(Scale(right, std::cos(phase) * radius), Scale(forward, std::sin(phase) * radius)));
+							current[index] = Add(ringCenter, Add(Scale(right, phases[index][0] * radius), Scale(forward, phases[index][1] * radius)));
 							if (ring && index % 4 == 0) line(previous[index], current[index]);
 						}
 						for (int index = 0; index < segments; ++index) line(current[index], current[(index + 1) % segments]);
@@ -1490,24 +1570,56 @@ namespace Sapphire {
 				else if (record.type == CollisionType::Mesh) {
 					const auto& data = *record.data;
 					const Matrix4 model = Model(record.transform, record.axes);
-					std::unordered_set<std::uint64_t> edges;
-					for (std::size_t index = 0; index + 2 < data.indices.size(); index += 3) {
-						for (int edge = 0; edge < 3; ++edge) {
-							const std::uint32_t a = data.indices[index + edge], b = data.indices[index + (edge + 1) % 3];
-							if (a >= data.vertices.size() || b >= data.vertices.size()) continue;
-							const std::uint64_t key = (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
-							if (edges.insert(key).second) line(TransformPoint(model, data.vertices[a].position), TransformPoint(model, data.vertices[b].position));
+					MeshTree& tree = *record.tree;
+					if (!tree.debugReady) {
+						tree.debugEdges.clear();
+						std::unordered_set<std::uint64_t> edges;
+						for (std::size_t index = 0; index + 2 < data.indices.size(); index += 3) {
+							for (int edge = 0; edge < 3; ++edge) {
+								const std::uint32_t a = data.indices[index + edge], b = data.indices[index + (edge + 1) % 3];
+								if (a >= data.vertices.size() || b >= data.vertices.size()) continue;
+								const std::uint64_t key = (static_cast<std::uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+								if (edges.insert(key).second) tree.debugEdges.emplace_back(a, b);
+							}
 						}
+						tree.debugReady = true;
 					}
+					tree.debugPositions.resize(data.vertices.size());
+					tree.debugPositionReady.assign(data.vertices.size(), 0);
+					auto position = [&](std::uint32_t index) -> const Vector3& {
+						if (!tree.debugPositionReady[index]) {
+							tree.debugPositions[index] = TransformPoint(model, data.vertices[index].position);
+							tree.debugPositionReady[index] = 1;
+						}
+						return tree.debugPositions[index];
+					};
+					for (const auto& edge : tree.debugEdges) line(position(edge.first), position(edge.second));
 				}
 			}
+		}
+
+		std::vector<Vector3> ColliderDebugLines(Scene& scene) {
+			std::vector<Vector3> lines;
+			FillColliderDebugLines(scene, lines);
 			return lines;
 		}
 
+		static const std::vector<Vector3>& PreparedColliderDebugLines(Scene& scene) {
+			FillColliderDebugLines(scene, retainedDebugLines);
+			return retainedDebugLines;
+		}
+
 		void Shutdown() {
-			std::vector<std::uint32_t>().swap(triangleCandidates);
 			std::vector<ColliderRecord>().swap(colliderRecords);
+			std::vector<std::size_t>().swap(staticTargets);
+			std::vector<std::size_t>().swap(dynamicPrimitives);
+			std::vector<std::size_t>().swap(bodyTargets);
+			std::vector<std::size_t>().swap(largeTargets);
+			std::vector<std::uint32_t>().swap(queryVisits);
+			decltype(staticGrid)().swap(staticGrid);
+			collidersStale = true;
 			std::vector<BodyRecord>().swap(bodyRecords);
+			std::vector<Vector3>().swap(retainedDebugLines);
 			decltype(meshBounds)().swap(meshBounds);
 			decltype(meshTrees)().swap(meshTrees);
 			cacheGeneration = 0;
