@@ -102,7 +102,7 @@ def material_record(material):
         "normal_scale": 1.0, "ao_strength": 1.0, "displacement_scale": 0.05,
         "uv_scale": (1.0, 1.0), "uv_offset": (0.0, 0.0), "flip_normal_y": False,
         "transparent": False, "unlit": False, "opacity": 1.0,
-        "textures": ["", "", "", "", "", ""], "base_alpha": False, "modifier": "",
+        "textures": ["", "", "", "", "", ""], "opacity_texture": "", "base_alpha": False, "modifier": "",
     }
     if not material:
         return record
@@ -182,7 +182,7 @@ def bake_size(material, maximum):
 
 
 def save_png(image, path, scene, channel, alpha=False, red_only=False):
-    scalar = channel in {"roughness", "ao", "displacement", "displacement_mask"}
+    scalar = channel in {"roughness", "ao", "displacement", "displacement_mask", "opacity"}
     settings = scene.render.image_settings
     original_mode = settings.color_mode
     temporary = None
@@ -221,18 +221,21 @@ def png_info(path):
 def normalize_references(records, export_path, maximum, scene):
     normalized = set()
     for record in records:
-        for index, reference in enumerate(record["textures"]):
+        for index, reference in enumerate(record["textures"] + [record["opacity_texture"]]):
             if not reference or not reference.lower().endswith(".png"):
                 continue
             source = os.path.abspath(os.path.join(os.path.dirname(export_path), reference))
             if not os.path.exists(source):
-                record["textures"][index] = ""
+                if index == 6:
+                    record["opacity_texture"] = ""
+                else:
+                    record["textures"][index] = ""
                 continue
             if source not in normalized:
                 width, height, color_type = png_info(source)
                 target_width, target_height = limited_size(width, height, maximum)
-                channel = ("base", "normal", "roughness", "ao", "displacement", "displacement_mask")[index]
-                expected_type = 0 if channel in {"roughness", "ao", "displacement", "displacement_mask"} else 6 if channel == "base" and record["base_alpha"] else 2
+                channel = ("base", "normal", "roughness", "ao", "displacement", "displacement_mask", "opacity")[index]
+                expected_type = 0 if channel in {"roughness", "ao", "displacement", "displacement_mask", "opacity"} else 6 if channel == "base" and record["base_alpha"] else 2
                 if (target_width, target_height) != (width, height) or color_type != expected_type:
                     image = bpy.data.images.load(source, check_existing=False)
                     try:
@@ -242,7 +245,10 @@ def normalize_references(records, export_path, maximum, scene):
                     finally:
                         bpy.data.images.remove(image)
                 normalized.add(source)
-            record["textures"][index] = texture_reference(source, export_path)
+            if index == 6:
+                record["opacity_texture"] = texture_reference(source, export_path)
+            else:
+                record["textures"][index] = texture_reference(source, export_path)
 
 
 def texture_path(material, channel, texture_dir):
@@ -386,6 +392,11 @@ def reference_direct_images(materials, records, export_path, texture_dir, maximu
             if base_alpha and records[index]["textures"][0]:
                 records[index]["opacity"] = 1.0
                 records[index]["base_alpha"] = True
+            opacity_image = None if base_alpha else direct_image(alpha)
+            if opacity_image:
+                records[index]["opacity_texture"] = reference(opacity_image, "opacity")
+                if records[index]["opacity_texture"]:
+                    records[index]["opacity"] = 1.0
             normal = linked_input(principled, "Normal")
             if normal:
                 link = source_link(normal)
@@ -627,6 +638,7 @@ def write_material(file, record):
     file.write(struct.pack("<3Bf", int(record["flip_normal_y"]), int(record["transparent"]), int(record["unlit"]), record["opacity"]))
     for path in record["textures"]:
         write_string(file, path)
+    write_string(file, record["opacity_texture"])
     write_string(file, record["modifier"])
 
 

@@ -840,6 +840,7 @@ namespace Sapphire {
 		std::string aoTexturePath;
 		std::string displacementTexturePath;
 		std::string displacementMaskTexturePath;
+		std::string opacityTexturePath;
 		std::string vertexModifierSource;
 		std::string fragmentNormalSource;
 		std::string depthSurfaceSource;
@@ -858,7 +859,7 @@ namespace Sapphire {
 		std::array<float, 16> customData{};
 
 		auto Key() const {
-			return std::tie(baseTexturePath, normalTexturePath, roughnessTexturePath, aoTexturePath, displacementTexturePath, displacementMaskTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
+			return std::tie(baseTexturePath, normalTexturePath, roughnessTexturePath, aoTexturePath, displacementTexturePath, displacementMaskTexturePath, opacityTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
 		}
 
 		bool HasShaderModifiers() const { return !vertexModifierSource.empty() || !fragmentNormalSource.empty() || !depthSurfaceSource.empty(); }
@@ -893,6 +894,39 @@ namespace Sapphire {
 			return result;
 		}
 
+		std::string OpacityTexture(const Material& material) {
+			if (material.opacityTexturePath.empty() || material.baseTexturePath.substr(0, 17) == "sapphire:aligned:") return material.baseTexturePath;
+			try {
+				static std::map<std::pair<std::string, std::string>, std::string> cache;
+				std::pair<std::string, std::string> key{material.baseTexturePath, material.opacityTexturePath};
+				if (auto found = cache.find(key); found != cache.end()) return found->second;
+				Texture base(material.baseTexturePath), opacity(material.opacityTexturePath);
+				const auto* baseData = TextureAccess::Data(base);
+				const auto* opacityData = TextureAccess::Data(opacity);
+				if (!opacityData || opacityData->layers != 1 || (baseData && baseData->layers != 1)) return material.baseTexturePath;
+				auto image = std::make_shared<TextureAccess::Resource>();
+				image->width = std::max(baseData ? baseData->width : 1, opacityData->width);
+				image->height = std::max(baseData ? baseData->height : 1, opacityData->height);
+				if (image->width <= 0 || image->height <= 0 || static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height) return material.baseTexturePath;
+				image->pixels.resize(static_cast<std::size_t>(image->width) * image->height * 4);
+				auto fetch = [&](const TextureAccess::Resource* data, const Texture& texture, int x, int y, int channel, float fallback) -> std::uint8_t {
+					if (!data) return static_cast<std::uint8_t>(fallback * 255.0f);
+					if (data->width == image->width && data->height == image->height) return data->pixels[(static_cast<std::size_t>(y) * image->width + x) * 4 + channel];
+					const auto value = SampleBlendTexture(texture, (x + 0.5) / image->width, (y + 0.5) / image->height, {fallback, fallback, fallback, fallback})[channel];
+					return static_cast<std::uint8_t>(std::round(BlendUnit(value) * 255.0f));
+				};
+				for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
+					const auto offset = (static_cast<std::size_t>(y) * image->width + x) * 4;
+					for (int c = 0; c < 3; ++c) image->pixels[offset + c] = fetch(baseData, base, x, y, c, 1.0f);
+					image->pixels[offset + 3] = static_cast<std::uint8_t>((fetch(baseData, base, x, y, 3, 1.0f) * fetch(opacityData, opacity, x, y, 0, 1.0f) + 127) / 255);
+				}
+				auto path = TextureAccess::Store(std::move(image));
+				cache.emplace(std::move(key), path);
+				return path;
+			}
+			catch (...) { return material.baseTexturePath; }
+		}
+
 	}
 
 	template <typename Amount, std::enable_if_t<std::is_arithmetic_v<std::decay_t<Amount>> || std::is_same_v<std::decay_t<Amount>, Texture>, int> = 0>
@@ -912,8 +946,9 @@ namespace Sapphire {
 			if (auto found = cache.find(key); found != cache.end()) return found->second;
 			constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
 			std::array<Texture, 6> first, second;
-			for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(a.*paths[i]); second[i] = Texture(b.*paths[i]); }
+			for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(i ? a.*paths[i] : Detail::OpacityTexture(a)); second[i] = Texture(i ? b.*paths[i] : Detail::OpacityTexture(b)); }
 			Material result = a;
+			result.opacityTexturePath.clear();
 			result.baseColor = {1.0f, 1.0f, 1.0f};
 			result.roughness = 1.0f;
 			result.normalScale = 1.0f;
@@ -2453,6 +2488,7 @@ namespace Sapphire {
 				material.flipNormalY = reader.Read<std::uint8_t>() != 0; material.transparent = reader.Read<std::uint8_t>() != 0; material.unlit = reader.Read<std::uint8_t>() != 0;
 				material.opacity = reader.Read<float>();
 				for (const auto path : materialTexturePaths) material.*path = reader.String();
+				material.opacityTexturePath = reader.String();
 				material.vertexModifierSource = reader.String();
 			}
 			for (auto& bone : record.bones) {
@@ -2796,6 +2832,7 @@ namespace Sapphire {
 				auto& value = material.*path;
 				if (!value.empty() && std::filesystem::path(value).is_relative()) value = (parentPath / value).lexically_normal().string();
 			}
+			if (!material.opacityTexturePath.empty() && std::filesystem::path(material.opacityTexturePath).is_relative()) material.opacityTexturePath = (parentPath / material.opacityTexturePath).lexically_normal().string();
 		}
 		std::unordered_map<std::string, std::size_t> remainingReferences;
 		for (const auto& record : records) if (record.type == 0) ++remainingReferences[record.source];

@@ -860,6 +860,7 @@ namespace Sapphire::Graphics {
 			const auto& paths = materialTexturePaths;
 			MaterialTextures key;
 			for (std::size_t index = 0; index < paths.size(); ++index) key[index] = material.*paths[index];
+			key[0] = Detail::OpacityTexture(material);
 			key[6] = material.transparent ? "blended" : "masked";
 			auto [entry, inserted] = gpuMaterials.try_emplace(std::move(key));
 			auto& gpu = entry->second;
@@ -1250,7 +1251,8 @@ namespace Sapphire::Graphics {
 		bool MatchesMaterial(const GpuMaterial* gpu, const Material& material) {
 			if (!gpu || !gpu->source) return false;
 			const auto& paths = materialTexturePaths;
-			for (std::size_t index = 0; index < paths.size(); ++index) if (material.*paths[index] != (*gpu->source)[index]) return false;
+			for (std::size_t index = 1; index < paths.size(); ++index) if (material.*paths[index] != (*gpu->source)[index]) return false;
+			if (Detail::OpacityTexture(material) != (*gpu->source)[0]) return false;
 			return (*gpu->source)[6] == (material.transparent ? "blended" : "masked");
 		}
 
