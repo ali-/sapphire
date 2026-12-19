@@ -790,22 +790,20 @@ namespace Sapphire::Graphics::Shaders {
 	SamplerState imageSampler : register(s0, space2);
 	MaterialTexture normalMap : register(t1, space2);
 	SamplerState normalSampler : register(s1, space2);
-	MaterialTexture roughnessMap : register(t2, space2);
-	SamplerState roughnessSampler : register(s2, space2);
-	MaterialTexture aoMap : register(t3, space2);
-	SamplerState aoSampler : register(s3, space2);
-	Texture3D<float4> fogVolumeMap : register(t4, space2);
-	SamplerState fogVolumeSampler : register(s4, space2);
-	Texture2D<float4> lightingMap : register(t5, space2);
-	SamplerState lightingSampler : register(s5, space2);
-	Texture2D<float4> shadowMaskMap : register(t6, space2);
-	Texture2DArray<float> cascadeShadowMap : register(t7, space2);
-	SamplerComparisonState shadowSampler : register(s7, space2);
-	Texture2DArray<float> localShadowMap : register(t8, space2);
+	MaterialTexture ormMap : register(t2, space2);
+	SamplerState ormSampler : register(s2, space2);
+	Texture3D<float4> fogVolumeMap : register(t3, space2);
+	SamplerState fogVolumeSampler : register(s3, space2);
+	Texture2D<float4> lightingMap : register(t4, space2);
+	SamplerState lightingSampler : register(s4, space2);
+	Texture2D<float4> shadowMaskMap : register(t5, space2);
+	Texture2DArray<float> cascadeShadowMap : register(t6, space2);
+	SamplerComparisonState shadowSampler : register(s6, space2);
+	Texture2DArray<float> localShadowMap : register(t7, space2);
 	#if CUSTOM_DEPTH_SURFACE
-	Texture2D<float> sceneDepth : register(t9, space2);
-	Texture2D<float4> sceneColor : register(t10, space2);
-	SamplerState sceneColorSampler : register(s10, space2);
+	Texture2D<float> sceneDepth : register(t8, space2);
+	Texture2D<float4> sceneColor : register(t9, space2);
+	SamplerState sceneColorSampler : register(s9, space2);
 	float ViewDepth(float2 uv) {
 		float depth = sceneDepth.Load(int3(int2(saturate(uv) * (frame.fogScreenParameters.xy - 1.0)), 0));
 		return frame.fogViewParameters.z * frame.fogViewParameters.w / (frame.fogViewParameters.w - depth * (frame.fogViewParameters.w - frame.fogViewParameters.z));
@@ -869,7 +867,9 @@ namespace Sapphire::Graphics::Shaders {
 			return float4(EncodeColor(color, frame, input.position.xy), opacity);
 		}
 		float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
-		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r : 1.0), 0.045, 1.0);
+		float3 orm = (materialFlags & 2u) != 0u ? SAMPLE_SURFACE(ormMap, ormSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).rgb : (1.0).xxx;
+		float metallic = clamp(uniforms.baseColor.a * orm.b, 0.0, 1.0);
+		float roughness = clamp(uniforms.surfaceParameters.x * orm.g, 0.045, 1.0);
 		float3 view = frame.cameraPosition.xyz - input.worldPosition;
 		view *= rsqrt(max(dot(view, view), 0.000001));
 		float3 surfaceRadiance = (0.0).xxx;
@@ -901,14 +901,14 @@ namespace Sapphire::Graphics::Shaders {
 		albedo *= 1.0 - transmittance;
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
-		float ao = (materialFlags & 4u) != 0u ? lerp(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
+		float ao = lerp(1.0, orm.r, uniforms.surfaceParameters.z);
 		#if CUSTOM_DEPTH_SURFACE
 		float3 color = albedo * AmbientLight(normal, frame) * ao * 0.2 + surfaceRadiance;
 		#else
-		float3 ambientReflectance = lerp((0.04).xxx, albedo, uniforms.baseColor.a);
+		float3 ambientReflectance = lerp((0.04).xxx, albedo, metallic);
 		float ambientGrazing = 1.0 - saturate(dot(normal, view));
 		ambientReflectance += (max((1.0 - roughness).xxx, ambientReflectance) - ambientReflectance) * (ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing);
-		float3 color = (DiffuseColor(albedo, uniforms.baseColor.a) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
+		float3 color = (DiffuseColor(albedo, metallic) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
 		#endif
 		float3 geometricNormal = cross(ddx(input.worldPosition), ddy(input.worldPosition));
 		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
@@ -916,14 +916,14 @@ namespace Sapphire::Graphics::Shaders {
 		bool baked = (materialFlags & 128u) != 0u;
 		float4 shadowMask = float4(1.0, 1.0, 1.0, 1.0);
 		if (baked) {
-			color += DiffuseColor(albedo, uniforms.baseColor.a) * lightingMap.SampleLevel(lightingSampler, input.lightingUV, 0.0).rgb;
+			color += DiffuseColor(albedo, metallic) * lightingMap.SampleLevel(lightingSampler, input.lightingUV, 0.0).rgb;
 			shadowMask = shadowMaskMap.SampleLevel(lightingSampler, input.lightingUV, 0.0);
 		}
 		bool tiled = frame.lightTiles.z != 0u;
 		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
 		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;
 		uint lightCount = tiled ? lightTiles[tile * 2u + 1u] : uint(frame.lightInfo.x);
-		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, uniforms.baseColor.a, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
+		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, metallic, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : lerp(color, frame.fogColor.rgb, fog);
 		#if CUSTOM_DEPTH_SURFACE

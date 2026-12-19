@@ -836,8 +836,7 @@ namespace Sapphire {
 		Vector3 baseColor{1.0f, 1.0f, 1.0f};
 		std::string baseTexturePath;
 		std::string normalTexturePath;
-		std::string roughnessTexturePath;
-		std::string aoTexturePath;
+		std::string ormTexturePath;
 		std::string displacementTexturePath;
 		std::string displacementMaskTexturePath;
 		std::string opacityTexturePath;
@@ -859,7 +858,7 @@ namespace Sapphire {
 		std::array<float, 16> customData{};
 
 		auto Key() const {
-			return std::tie(baseTexturePath, normalTexturePath, roughnessTexturePath, aoTexturePath, displacementTexturePath, displacementMaskTexturePath, opacityTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
+			return std::tie(baseTexturePath, normalTexturePath, ormTexturePath, displacementTexturePath, displacementMaskTexturePath, opacityTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
 		}
 
 		bool HasShaderModifiers() const { return !vertexModifierSource.empty() || !fragmentNormalSource.empty() || !depthSurfaceSource.empty(); }
@@ -944,13 +943,14 @@ namespace Sapphire {
 			if (!maskData && amount == 1.0f) return b;
 			Key key{a, b, amount, maskData};
 			if (auto found = cache.find(key); found != cache.end()) return found->second;
-			constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
-			std::array<Texture, 6> first, second;
+			constexpr std::array<std::string Material::*, 5> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::ormTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
+			std::array<Texture, 5> first, second;
 			for (std::size_t i = 0; i < paths.size(); ++i) { first[i] = Texture(i ? a.*paths[i] : Detail::OpacityTexture(a)); second[i] = Texture(i ? b.*paths[i] : Detail::OpacityTexture(b)); }
 			Material result = a;
 			result.opacityTexturePath.clear();
 			result.baseColor = {1.0f, 1.0f, 1.0f};
 			result.roughness = 1.0f;
+			result.metallic = 1.0f;
 			result.normalScale = 1.0f;
 			result.aoStrength = 1.0f;
 			result.opacity = 1.0f;
@@ -960,14 +960,14 @@ namespace Sapphire {
 			result.uvOffset[0] = result.uvOffset[1] = 0.0f;
 			result.displacementScale = std::max(std::abs(a.displacementScale), std::abs(b.displacementScale));
 			result.displacementMaskTexturePath.clear();
-			for (std::size_t channel = 0; channel < 5; ++channel) {
+			for (std::size_t channel = 0; channel < 4; ++channel) {
 				if (channel != 0 && channel != 2 && !first[channel].Width() && !second[channel].Width()) { (result.*paths[channel]).clear(); continue; }
 				auto image = std::make_shared<TextureAccess::Resource>();
 				image->width = std::max({1, first[channel].Width(), second[channel].Width(), mask.Width()});
 				image->height = std::max({1, first[channel].Height(), second[channel].Height(), mask.Height()});
-				if (channel == 4) {
-					image->width = std::max({image->width, first[5].Width(), second[5].Width()});
-					image->height = std::max({image->height, first[5].Height(), second[5].Height()});
+				if (channel == 3) {
+					image->width = std::max({image->width, first[4].Width(), second[4].Width()});
+					image->height = std::max({image->height, first[4].Height(), second[4].Height()});
 				}
 				if (static_cast<std::size_t>(image->width) > std::numeric_limits<std::size_t>::max() / 4 / image->height) return a;
 				image->pixels.resize(static_cast<std::size_t>(image->width) * image->height * 4);
@@ -979,7 +979,7 @@ namespace Sapphire {
 						const auto& material = side ? b : a;
 						const auto& textures = side ? second : first;
 						const double su = u * material.uvScale[0] + material.uvOffset[0], sv = v * material.uvScale[1] + material.uvOffset[1];
-						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 3 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
 						auto value = Detail::SampleBlendTexture(textures[channel], su, sv, fallback, channel == 0);
 						if (channel == 0) {
 							value[0] *= material.baseColor.x; value[1] *= material.baseColor.y; value[2] *= material.baseColor.z;
@@ -993,11 +993,11 @@ namespace Sapphire {
 							if (length > 0.0f) for (int c = 0; c < 3; ++c) value[c] /= length;
 						}
 						else if (channel == 2) {
-							value[0] *= Detail::BlendUnit(material.roughness);
-							if (material.roughnessTexturePath.substr(0, 15) != "sapphire:blend:") value[1] = Detail::BlendUnit(material.metallic);
+							value[0] = 1.0f + (value[0] - 1.0f) * Detail::BlendUnit(material.aoStrength);
+							value[1] *= Detail::BlendUnit(material.roughness);
+							value[2] *= Detail::BlendUnit(material.metallic);
 						}
-						else if (channel == 3) value[0] = 1.0f + (value[0] - 1.0f) * Detail::BlendUnit(material.aoStrength);
-						else if (channel == 4) value[0] = result.displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * material.displacementScale * Detail::SampleBlendTexture(textures[5], su, sv, {1.0f, 1.0f, 1.0f, 1.0f})[0] / result.displacementScale : 0.5f;
+						else if (channel == 3) value[0] = result.displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * material.displacementScale * Detail::SampleBlendTexture(textures[4], su, sv, {1.0f, 1.0f, 1.0f, 1.0f})[0] / result.displacementScale : 0.5f;
 						samples[side] = value;
 					}
 					std::array<float, 4> value;
@@ -1091,13 +1091,13 @@ namespace Sapphire {
 				}
 			}
 			shader += "return v" + std::to_string(graph.nodes.size() - 1) + ";\n}\n";
-			constexpr std::array<std::string Material::*, 6> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath, &Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
+			constexpr std::array<std::string Material::*, 5> paths{&Material::baseTexturePath, &Material::normalTexturePath, &Material::ormTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath};
 			std::vector<Material> baked;
 			float displacementScale = 0.0f;
 			for (const auto& leaf : graph.leaves) { baked.push_back(Blend(leaf, leaf, 0.5f)); displacementScale = std::max(displacementScale, std::abs(baked.back().displacementScale)); }
 			Material result = a;
 			result.baseColor = {1.0f, 1.0f, 1.0f};
-			result.roughness = result.normalScale = result.aoStrength = result.opacity = 1.0f;
+			result.roughness = result.metallic = result.normalScale = result.aoStrength = result.opacity = 1.0f;
 			result.flipNormalY = false;
 			result.transparent = a.transparent || b.transparent;
 			result.uvScale[0] = result.uvScale[1] = 1.0f;
@@ -1117,9 +1117,9 @@ namespace Sapphire {
 				for (std::size_t layer = 0; layer < image->layers; ++layer) {
 					for (int y = 0; y < image->height; ++y) for (int x = 0; x < image->width; ++x) {
 						const double u = (x + 0.5) / image->width, v = (y + 0.5) / image->height;
-						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 4 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
+						const std::array<float, 4> fallback = channel == 1 ? std::array<float, 4>{0.5f, 0.5f, 1.0f, 1.0f} : channel == 3 ? std::array<float, 4>{0.5f, 0.5f, 0.5f, 1.0f} : std::array<float, 4>{1.0f, 1.0f, 1.0f, 1.0f};
 						auto value = Detail::SampleBlendTexture(sources[layer], u, v, fallback, channel == 0);
-						if (channel == 4) value[0] = displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * baked[layer].displacementScale / displacementScale : 0.5f;
+						if (channel == 3) value[0] = displacementScale > 0.0f ? 0.5f + (value[0] - 0.5f) * baked[layer].displacementScale / displacementScale : 0.5f;
 						const auto offset = layer * layerBytes + (static_cast<std::size_t>(y) * image->width + x) * 4;
 						for (int c = 0; c < 4; ++c) {
 							if (channel == 0 && c < 3) value[c] = Detail::BlendSRGB(value[c]);
@@ -2382,9 +2382,9 @@ namespace Sapphire {
 	namespace Physics { std::vector<Vector3> ColliderDebugLines(Scene& scene); }
 
 	namespace {
-		inline constexpr std::array<std::string Material::*, 6> materialTexturePaths{
-			&Material::baseTexturePath, &Material::normalTexturePath, &Material::roughnessTexturePath,
-			&Material::aoTexturePath, &Material::displacementTexturePath, &Material::displacementMaskTexturePath
+		inline constexpr std::array<std::string Material::*, 5> materialTexturePaths{
+			&Material::baseTexturePath, &Material::normalTexturePath, &Material::ormTexturePath,
+			&Material::displacementTexturePath, &Material::displacementMaskTexturePath
 		};
 
 		struct S3DRecord {

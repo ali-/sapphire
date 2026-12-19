@@ -207,12 +207,12 @@ namespace Sapphire::Graphics {
 			Bounds bounds;
 		};
 
-		using MaterialTextures = std::array<std::string, 7>;
+		using MaterialTextures = std::array<std::string, 6>;
 
 		struct GpuMaterial {
 			bool valid = true;
 			const MaterialTextures* source = nullptr;
-			std::array<SDL_GPUTexture*, 6> textures{};
+			std::array<SDL_GPUTexture*, 5> textures{};
 			std::size_t references = 0;
 			Uint32 flags = 0;
 			bool masked = false;
@@ -861,17 +861,17 @@ namespace Sapphire::Graphics {
 			MaterialTextures key;
 			for (std::size_t index = 0; index < paths.size(); ++index) key[index] = material.*paths[index];
 			key[0] = Detail::OpacityTexture(material);
-			key[6] = material.transparent ? "blended" : "masked";
+			key[5] = material.transparent ? "blended" : "masked";
 			auto [entry, inserted] = gpuMaterials.try_emplace(std::move(key));
 			auto& gpu = entry->second;
 			if (inserted) {
 				gpu.source = &entry->first;
 				for (std::size_t index = 0; index < gpu.textures.size(); ++index) {
 					const bool blendedSurface = index == 2 && (BlendPath(entry->first[index]) || AlignedPath(entry->first[index]));
-					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 4, index == 0 && material.transparent, index >= 2 && index < 6 && !blendedSurface && !AlignedPath(material.baseTexturePath));
+					SDL_GPUTexture* texture = entry->first[index].empty() ? nullptr : LoadTexture(entry->first[index], index == 0, index < 3, index == 0 && material.transparent, index >= 3 && !AlignedPath(material.baseTexturePath));
 					gpu.textures[index] = texture ? texture : whiteTexture;
 					if (!texture && AlignedPath(material.baseTexturePath)) gpu.valid = false;
-					if (texture && index > 0 && index < 5) gpu.flags |= 1u << (index - 1);
+					if (texture && index > 0 && index < 4) gpu.flags |= index == 3 ? 8u : 1u << (index - 1);
 					if (texture && blendedSurface) gpu.flags |= 64u;
 				}
 				const auto opacity = textureEntries.find(gpu.textures[0]);
@@ -1253,7 +1253,7 @@ namespace Sapphire::Graphics {
 			const auto& paths = materialTexturePaths;
 			for (std::size_t index = 1; index < paths.size(); ++index) if (material.*paths[index] != (*gpu->source)[index]) return false;
 			if (Detail::OpacityTexture(material) != (*gpu->source)[0]) return false;
-			return (*gpu->source)[6] == (material.transparent ? "blended" : "masked");
+			return (*gpu->source)[5] == (material.transparent ? "blended" : "masked");
 		}
 
 		void PrepareMaterial(GpuMeshMaterial& gpu, const Material& material, int mode, const std::shared_ptr<const Material>& snapshot) {
@@ -1270,7 +1270,6 @@ namespace Sapphire::Graphics {
 			gpu.uniformsReady = true;
 			Uint32 materialFlags = gpu.material->flags;
 			if (material.normalScale <= 0.0f) materialFlags &= ~1u;
-			if (material.aoStrength <= 0.0f) materialFlags &= ~4u;
 			if (material.displacementScale == 0.0f) materialFlags &= ~8u;
 			if (material.unlit) materialFlags |= 16u;
 			FragmentUniforms& fragment = gpu.fragment;
@@ -2152,7 +2151,7 @@ namespace Sapphire::Graphics {
 				source = masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n";
 				if (!normalSource.empty()) source += "#define CUSTOM_FRAGMENT_NORMAL 1\n";
 				if (!surfaceSource.empty()) source += "#define CUSTOM_DEPTH_SURFACE 1\n";
-				samplers = surfaceSource.empty() ? 9 : 11;
+				samplers = surfaceSource.empty() ? 8 : 10;
 				source += "#define LIGHT_BUFFER_SLOT " + std::to_string(samplers) + "\n#define LIGHT_TILE_SLOT " + std::to_string(samplers + 1) + "\n#define SHADOW_VIEW_SLOT " + std::to_string(samplers + 2) + "\n";
 				source += materialShaderDefaults; source += fogCommonShaderSource; source += lightingShaderPrelude; source += lightingShaderSource; source += blendSource; source += normalSource; source += surfaceSource;
 				source += fragmentShaderSource.substr(fogCommonShaderSource.size());
@@ -2689,7 +2688,7 @@ namespace Sapphire::Graphics {
 				const auto uniforms = PrepareObjectUniforms(item, material, Multiply(matrix, item.state->model), frameTime);
 				SDL_PushGPUVertexUniformData(commandBuffer, 0, &uniforms, sizeof(uniforms));
 				if (activeMaterial != material.material) {
-					const SDL_GPUTextureSamplerBinding vertexBindings[] = {{material.material->textures[4], sampler}, {material.material->textures[5], sampler}};
+					const SDL_GPUTextureSamplerBinding vertexBindings[] = {{material.material->textures[3], sampler}, {material.material->textures[4], sampler}};
 					SDL_BindGPUVertexSamplers(pass, 0, vertexBindings, 2);
 					if (material.preparedMasked) {
 						const SDL_GPUTextureSamplerBinding fragmentBinding{material.material->textures[0], sampler};
@@ -3240,7 +3239,7 @@ namespace Sapphire::Graphics {
 			++drawCallCount;
 		}
 		SDL_GPUGraphicsPipeline* activePipeline = nullptr;
-		std::array<SDL_GPUTexture*, 9> activeTextures{};
+		std::array<SDL_GPUTexture*, 8> activeTextures{};
 		GpuMaterial* activeMaterial = nullptr;
 		BufferBindings buffers;
 		SDL_GPUBuffer* lightingBuffers[] = {lightStorage.buffer, tileStorage.buffer, shadowViewStorage.buffer};
@@ -3296,27 +3295,26 @@ namespace Sapphire::Graphics {
 			SDL_PushGPUVertexUniformData(commandBuffer, 0, &vertex, sizeof(vertex));
 			SDL_PushGPUFragmentUniformData(commandBuffer, 0, &fragment, sizeof(fragment));
 			buffers.Bind(pass, *item.state);
-			SDL_GPUTextureSamplerBinding bindings[9]{};
+			SDL_GPUTextureSamplerBinding bindings[8]{};
 			bindings[0] = {activeGpuMaterial->textures[0], sampler};
 			bindings[1] = {activeGpuMaterial->textures[1], sampler};
 			bindings[2] = {activeGpuMaterial->textures[2], sampler};
-			bindings[3] = {activeGpuMaterial->textures[3], sampler};
-			bindings[4] = {volumetricFogActive ? fogVolumeTexture : emptyFogVolumeTexture, fogSampler ? fogSampler : sampler};
-			bindings[5] = {gpuMesh.lightingTexture ? gpuMesh.lightingTexture : whiteTexture, lightmapSampler};
-			bindings[6] = {gpuMesh.shadowMaskTexture ? gpuMesh.shadowMaskTexture : whiteTexture, lightmapSampler};
-			bindings[7] = {cascadeShadowTexture, shadowSampler};
-			bindings[8] = {localShadowTexture, shadowSampler};
+			bindings[3] = {volumetricFogActive ? fogVolumeTexture : emptyFogVolumeTexture, fogSampler ? fogSampler : sampler};
+			bindings[4] = {gpuMesh.lightingTexture ? gpuMesh.lightingTexture : whiteTexture, lightmapSampler};
+			bindings[5] = {gpuMesh.shadowMaskTexture ? gpuMesh.shadowMaskTexture : whiteTexture, lightmapSampler};
+			bindings[6] = {cascadeShadowTexture, shadowSampler};
+			bindings[7] = {localShadowTexture, shadowSampler};
 			bool texturesChanged = false;
 			for (std::size_t index = 0; index < activeTextures.size(); ++index) {
 				texturesChanged = texturesChanged || activeTextures[index] != bindings[index].texture;
 				activeTextures[index] = bindings[index].texture;
 			}
-			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 9);
+			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 8);
 			if (!material.depthSurfaceSource.empty()) {
 				const SDL_GPUTextureSamplerBinding sceneBindings[] = {{sceneDepthTexture, lightmapSampler}, {sceneColorCopy, lightmapSampler}};
-				SDL_BindGPUFragmentSamplers(pass, 9, sceneBindings, 2);
+				SDL_BindGPUFragmentSamplers(pass, 8, sceneBindings, 2);
 			}
-			SDL_GPUTextureSamplerBinding vertexBindings[2] = {{activeGpuMaterial->textures[4], sampler}, {activeGpuMaterial->textures[5], sampler}};
+			SDL_GPUTextureSamplerBinding vertexBindings[2] = {{activeGpuMaterial->textures[3], sampler}, {activeGpuMaterial->textures[4], sampler}};
 			if (activeMaterial != activeGpuMaterial) SDL_BindGPUVertexSamplers(pass, 0, vertexBindings, 2);
 			activeMaterial = activeGpuMaterial;
 			SDL_DrawGPUIndexedPrimitives(pass, item.indexCount, instanceCount, item.firstIndex, 0, 0);

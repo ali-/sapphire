@@ -102,7 +102,7 @@ def material_record(material):
         "normal_scale": 1.0, "ao_strength": 1.0, "displacement_scale": 0.05,
         "uv_scale": (1.0, 1.0), "uv_offset": (0.0, 0.0), "flip_normal_y": False,
         "transparent": False, "unlit": False, "opacity": 1.0,
-        "textures": ["", "", "", "", "", ""], "opacity_texture": "", "base_alpha": False, "modifier": "",
+        "textures": ["", "", "", "", ""], "orm": {}, "opacity_texture": "", "base_alpha": False, "modifier": "",
     }
     if not material:
         return record
@@ -147,6 +147,8 @@ def bake_channels(material):
         channels.add("normal")
     if linked_input(principled, "Roughness"):
         channels.add("roughness")
+    if linked_input(principled, "Metallic"):
+        channels.add("metallic")
     if any(node.type == "AMBIENT_OCCLUSION" for node in nodes):
         channels.add("ao")
     if linked_input(output, "Displacement"):
@@ -182,7 +184,7 @@ def bake_size(material, maximum):
 
 
 def save_png(image, path, scene, channel, alpha=False, red_only=False):
-    scalar = channel in {"roughness", "ao", "displacement", "displacement_mask", "opacity"}
+    scalar = channel in {"roughness", "metallic", "ao", "displacement", "displacement_mask", "opacity"}
     settings = scene.render.image_settings
     original_mode = settings.color_mode
     temporary = None
@@ -226,7 +228,7 @@ def normalize_references(records, export_path, maximum, scene):
                 continue
             source = os.path.abspath(os.path.join(os.path.dirname(export_path), reference))
             if not os.path.exists(source):
-                if index == 6:
+                if index == 5:
                     record["opacity_texture"] = ""
                 else:
                     record["textures"][index] = ""
@@ -234,8 +236,8 @@ def normalize_references(records, export_path, maximum, scene):
             if source not in normalized:
                 width, height, color_type = png_info(source)
                 target_width, target_height = limited_size(width, height, maximum)
-                channel = ("base", "normal", "roughness", "ao", "displacement", "displacement_mask", "opacity")[index]
-                expected_type = 0 if channel in {"roughness", "ao", "displacement", "displacement_mask", "opacity"} else 6 if channel == "base" and record["base_alpha"] else 2
+                channel = ("base", "normal", "orm", "displacement", "displacement_mask", "opacity")[index]
+                expected_type = 0 if channel in {"displacement", "displacement_mask", "opacity"} else 6 if channel == "base" and record["base_alpha"] else 2
                 if (target_width, target_height) != (width, height) or color_type != expected_type:
                     image = bpy.data.images.load(source, check_existing=False)
                     try:
@@ -245,7 +247,7 @@ def normalize_references(records, export_path, maximum, scene):
                     finally:
                         bpy.data.images.remove(image)
                 normalized.add(source)
-            if index == 6:
+            if index == 5:
                 record["opacity_texture"] = texture_reference(source, export_path)
             else:
                 record["textures"][index] = texture_reference(source, export_path)
@@ -283,7 +285,8 @@ def reuse_baked_materials(obj, materials, records, export_path, texture_dir):
                 if any(record["textures"]) or (material and material.use_nodes and material.node_tree
                 and any(node.type == "TEX_IMAGE" and node.image for node in material.node_tree.nodes))}
     available = [(index, channel, texture_path(materials[index], channel, texture_dir))
-                 for index, needed in enumerate(channels) if index not in existing for channel in needed if channel != "alpha"]
+                 for index, needed in enumerate(channels) if index not in existing
+                 for channel in sorted({"orm" if channel in {"roughness", "metallic", "ao"} else channel for channel in needed}) if channel != "alpha"]
     available = [(index, channel, path) for index, channel, path in available if os.path.isfile(path)]
     if not available:
         return False
@@ -292,15 +295,16 @@ def reuse_baked_materials(obj, materials, records, export_path, texture_dir):
         record = records[index]
         record["uv_scale"] = (scale_u, scale_v)
         record["uv_offset"] = (offset_u, 1.0 - scale_v - offset_v)
-        slot = {"base": 0, "normal": 1, "roughness": 2, "ao": 3, "displacement": 4}[channel]
+        slot = {"base": 0, "normal": 1, "orm": 2, "displacement": 3}[channel]
         record["textures"][slot] = texture_reference(path, export_path)
         if channel == "base":
             record["color"] = (1.0, 1.0, 1.0)
             if "alpha" in channels[index]:
                 record["opacity"] = 1.0
                 record["base_alpha"] = True
-        elif channel == "roughness":
+        elif channel == "orm":
             record["roughness"] = 1.0
+            record["metallic"] = 1.0
         elif channel == "normal":
             record["normal_scale"] = 1.0
             record["flip_normal_y"] = True
@@ -383,12 +387,15 @@ def reference_direct_images(materials, records, export_path, texture_dir, maximu
             base_link = source_link(base)
             alpha_link = source_link(alpha)
             base_alpha = bool(base_link and alpha_link and base_link.from_node == alpha_link.from_node and alpha_link.from_socket.name == "Alpha")
-            for socket_name, slot, channel in (("Base Color", 0, "base"), ("Roughness", 2, "roughness")):
+            image = direct_image(base)
+            if image:
+                records[index]["textures"][0] = reference(image, "base", alpha=base_alpha)
+                if records[index]["textures"][0]:
+                    records[index]["color"] = (1.0, 1.0, 1.0)
+            for socket_name, channel in (("Roughness", "roughness"), ("Metallic", "metallic")):
                 image = direct_image(linked_input(principled, socket_name))
                 if image:
-                    records[index]["textures"][slot] = reference(image, channel, alpha=base_alpha if channel == "base" else False)
-                    if records[index]["textures"][slot]:
-                        records[index]["color" if slot == 0 else "roughness"] = (1.0, 1.0, 1.0) if slot == 0 else 1.0
+                    records[index]["orm"][channel] = reference(image, channel)
             if base_alpha and records[index]["textures"][0]:
                 records[index]["opacity"] = 1.0
                 records[index]["base_alpha"] = True
@@ -418,7 +425,7 @@ def reference_direct_images(materials, records, export_path, texture_dir, maximu
             midlevel = node.inputs.get("Midlevel") if height else None
             image = direct_image(height)
             if image and scale and not scale.is_linked and midlevel and not midlevel.is_linked and abs(midlevel.default_value - 0.5) <= 0.0001:
-                records[index]["textures"][4] = reference(image, "displacement")
+                records[index]["textures"][3] = reference(image, "displacement")
                 records[index]["displacement_scale"] = float(scale.default_value)
         for node in material.node_tree.nodes:
             image = node_image(node)
@@ -426,9 +433,9 @@ def reference_direct_images(materials, records, export_path, texture_dir, maximu
                 continue
             label = (node.label or node.name).strip().lower().replace("_", " ")
             if label in {"ao", "ambient occlusion"}:
-                records[index]["textures"][3] = reference(image, "ao")
+                records[index]["orm"]["ao"] = reference(image, "ao")
             elif label in {"displacement mask", "height mask"}:
-                records[index]["textures"][5] = reference(image, "displacement_mask")
+                records[index]["textures"][4] = reference(image, "displacement_mask")
             elif image.as_pointer() not in referenced:
                 channel = bpy.path.clean_name(node.label.strip()).lower() if node.label.strip() else ""
                 if not channel or channel in named:
@@ -481,7 +488,7 @@ def emit_socket(material, channel):
         tree.links.new(multiply.outputs[0], add.inputs[0])
         source = add.outputs[0]
     else:
-        socket_name = {"base": "Base Color", "alpha": "Alpha", "roughness": "Roughness"}[channel]
+        socket_name = {"base": "Base Color", "alpha": "Alpha", "roughness": "Roughness", "metallic": "Metallic"}[channel]
         source = principled.inputs.get(socket_name) if principled else None
     if not source:
         raise ValueError("Material has no " + channel + " output: " + material.name)
@@ -537,7 +544,7 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
         obj.select_set(True)
         context.view_layer.objects.active = obj
         scene.render.engine = "CYCLES"
-        for channel in ("base", "alpha", "normal", "roughness", "ao", "displacement"):
+        for channel in ("base", "alpha", "normal", "roughness", "metallic", "ao", "displacement"):
             if not any(channel in needed for needed in channels):
                 continue
             temporary_materials = []
@@ -587,8 +594,6 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
                         if "alpha" in channels[index]:
                             records[index]["base_alpha"] = True
                             continue
-                    elif channel == "roughness":
-                        records[index]["roughness"] = 1.0
                     elif channel == "normal":
                         records[index]["normal_scale"] = 1.0
                         records[index]["flip_normal_y"] = True
@@ -596,7 +601,10 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
                         records[index]["displacement_scale"] = 1.0
                     path = texture_path(materials[index], channel, texture_dir)
                     save_png(image, path, scene, channel, alpha=channel == "base" and "alpha" in channels[index])
-                    slot = {"base": 0, "normal": 1, "roughness": 2, "ao": 3, "displacement": 4}[channel]
+                    if channel in {"roughness", "metallic", "ao"}:
+                        records[index]["orm"][channel] = texture_reference(path, export_path)
+                        continue
+                    slot = {"base": 0, "normal": 1, "displacement": 3}[channel]
                     records[index]["textures"][slot] = texture_reference(path, export_path)
             finally:
                 temporary_mesh.materials.clear()
@@ -619,6 +627,53 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
         context.view_layer.objects.active = active
         if active and active_mode != "OBJECT":
             bpy.ops.object.mode_set(mode=active_mode)
+
+
+def pack_orm(materials, records, export_path, texture_dir, scene):
+    for material, record in zip(materials, records):
+        sources = {channel: os.path.abspath(os.path.join(os.path.dirname(export_path), reference)) for channel, reference in record["orm"].items() if reference}
+        sources = {channel: path for channel, path in sources.items() if os.path.isfile(path)}
+        record["orm"] = {}
+        if not material or not sources:
+            continue
+        destination = texture_path(material, "orm", texture_dir)
+        images = {}
+        try:
+            for channel, path in sources.items():
+                image = bpy.data.images.load(path, check_existing=False)
+                image.colorspace_settings.name = "Non-Color"
+                images[channel] = image
+            width = max(image.size[0] for image in images.values())
+            height = max(image.size[1] for image in images.values())
+            count = width * height
+            packed = array("f", [1.0]) * (count * 4)
+            constants = {"ao": 1.0, "roughness": record["roughness"], "metallic": record["metallic"]}
+            for offset, channel in enumerate(("ao", "roughness", "metallic")):
+                image = images.get(channel)
+                if image is None:
+                    packed[offset::4] = array("f", [constants[channel]]) * count
+                    continue
+                if tuple(image.size) != (width, height):
+                    image.scale(width, height)
+                pixels = array("f", [0.0]) * (count * 4)
+                image.pixels.foreach_get(pixels)
+                packed[offset::4] = pixels[::4]
+            target = bpy.data.images.new("S3D ORM", width=width, height=height, alpha=False, float_buffer=True)
+            images["orm"] = target
+            target.colorspace_settings.name = "Non-Color"
+            target.pixels.foreach_set(packed)
+            target.update()
+            os.makedirs(texture_dir, exist_ok=True)
+            save_png(target, destination, scene, "orm")
+        finally:
+            for image in images.values():
+                bpy.data.images.remove(image)
+        for path in set(sources.values()):
+            if os.path.dirname(path) == os.path.abspath(texture_dir) and path != os.path.abspath(destination) and os.path.isfile(path):
+                os.remove(path)
+        record["textures"][2] = texture_reference(destination, export_path)
+        record["roughness"] = 1.0
+        record["metallic"] = 1.0
 
 
 def emit_socket_constant(material):
@@ -899,6 +954,7 @@ def write_model(file, context, obj, export_path, texture_dir, apply_modifiers, d
     reference_direct_images(direct_materials, material_records, export_path, texture_dir, maximum, context.scene)
     reuse_baked_materials(obj, direct_materials, material_records, export_path, texture_dir)
     bake_materials(context, obj, baked_materials, material_records, export_path, texture_dir, maximum)
+    pack_orm(source_materials, material_records, export_path, texture_dir, context.scene)
     normalize_references(material_records, export_path, maximum, context.scene)
     file.write(struct.pack("<5I", len(vertices), len(indices), len(sections), len(materials), len(bones)))
     for position, normal, uv, color in vertices:

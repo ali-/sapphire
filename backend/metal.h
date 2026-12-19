@@ -659,18 +659,18 @@ namespace Sapphire::Graphics::Shaders {
 		return frame.fogViewParameters.z * frame.fogViewParameters.w / (frame.fogViewParameters.w - depth * (frame.fogViewParameters.w - frame.fogViewParameters.z));
 	}
 	#endif
-	fragment float4 main0(FragmentInput input [[stage_in]], constant FragmentUniforms& uniforms [[buffer(0)]], constant FrameUniforms& frame [[buffer(1)]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]], MaterialTexture normalMap [[texture(1)]], sampler normalSampler [[sampler(1)]], MaterialTexture roughnessMap [[texture(2)]], sampler roughnessSampler [[sampler(2)]], MaterialTexture aoMap [[texture(3)]], sampler aoSampler [[sampler(3)]], texture3d<float> fogVolumeMap [[texture(4)]], sampler fogVolumeSampler [[sampler(4)]]
-	, texture2d<float> lightingMap [[texture(5)]], sampler lightingSampler [[sampler(5)]]
-	, texture2d<float> shadowMaskMap [[texture(6)]], sampler shadowMaskSampler [[sampler(6)]]
-	, depth2d_array<float> cascadeShadowMap [[texture(7)]], sampler shadowSampler [[sampler(7)]]
-	, depth2d_array<float> localShadowMap [[texture(8)]], sampler localShadowSampler [[sampler(8)]]
+	fragment float4 main0(FragmentInput input [[stage_in]], constant FragmentUniforms& uniforms [[buffer(0)]], constant FrameUniforms& frame [[buffer(1)]], MaterialTexture image [[texture(0)]], sampler imageSampler [[sampler(0)]], MaterialTexture normalMap [[texture(1)]], sampler normalSampler [[sampler(1)]], MaterialTexture ormMap [[texture(2)]], sampler ormSampler [[sampler(2)]], texture3d<float> fogVolumeMap [[texture(3)]], sampler fogVolumeSampler [[sampler(3)]]
+	, texture2d<float> lightingMap [[texture(4)]], sampler lightingSampler [[sampler(4)]]
+	, texture2d<float> shadowMaskMap [[texture(5)]], sampler shadowMaskSampler [[sampler(5)]]
+	, depth2d_array<float> cascadeShadowMap [[texture(6)]], sampler shadowSampler [[sampler(6)]]
+	, depth2d_array<float> localShadowMap [[texture(7)]], sampler localShadowSampler [[sampler(7)]]
 	, device const SceneLight* sceneLights [[buffer(2)]]
 	, device const uint* lightTiles [[buffer(3)]]
 	, device const ShadowView* shadowViews [[buffer(4)]]
 	, bool frontFacing [[front_facing]]
 	#if CUSTOM_DEPTH_SURFACE
-	, depth2d<float> sceneDepth [[texture(9)]]
-	, texture2d<float> sceneColor [[texture(10)]]
+	, depth2d<float> sceneDepth [[texture(8)]]
+	, texture2d<float> sceneColor [[texture(9)]]
 	#endif
 	) {
 		uint materialFlags = uint(uniforms.lightingParameters.x);
@@ -730,7 +730,9 @@ namespace Sapphire::Graphics::Shaders {
 			return float4(EncodeColor(color, frame, input.position.xy), opacity);
 		}
 		float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
-		float roughness = clamp(uniforms.surfaceParameters.x * ((materialFlags & 2u) != 0u ? SAMPLE_SURFACE(roughnessMap, roughnessSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r : 1.0), 0.045, 1.0);
+		float3 orm = (materialFlags & 2u) != 0u ? SAMPLE_SURFACE(ormMap, ormSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).rgb : float3(1.0);
+		float metallic = clamp(uniforms.baseColor.a * orm.b, 0.0, 1.0);
+		float roughness = clamp(uniforms.surfaceParameters.x * orm.g, 0.045, 1.0);
 		float3 view = frame.cameraPosition.xyz - input.worldPosition;
 		view *= rsqrt(max(dot(view, view), 0.000001));
 		float3 surfaceRadiance = float3(0.0);
@@ -763,14 +765,14 @@ namespace Sapphire::Graphics::Shaders {
 		albedo *= 1.0 - transmittance;
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
-		float ao = (materialFlags & 4u) != 0u ? mix(1.0, SAMPLE_SURFACE(aoMap, aoSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).r, uniforms.surfaceParameters.z) : 1.0;
+		float ao = mix(1.0, orm.r, uniforms.surfaceParameters.z);
 		#if CUSTOM_DEPTH_SURFACE
 		float3 color = albedo * AmbientLight(normal, frame) * ao * 0.2 + surfaceRadiance;
 		#else
-		float3 ambientReflectance = mix(float3(0.04), albedo, uniforms.baseColor.a);
+		float3 ambientReflectance = mix(float3(0.04), albedo, metallic);
 		float ambientGrazing = 1.0 - saturate(dot(normal, view));
 		ambientReflectance += (max(float3(1.0 - roughness), ambientReflectance) - ambientReflectance) * (ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing);
-		float3 color = (DiffuseColor(albedo, uniforms.baseColor.a) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
+		float3 color = (DiffuseColor(albedo, metallic) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
 		#endif
 		float3 geometricNormal = cross(dfdx(input.worldPosition), dfdy(input.worldPosition));
 		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
@@ -778,14 +780,14 @@ namespace Sapphire::Graphics::Shaders {
 		bool baked = (materialFlags & 128u) != 0u;
 		float4 shadowMask = float4(1.0);
 		if (baked) {
-			color += DiffuseColor(albedo, uniforms.baseColor.a) * lightingMap.sample(lightingSampler, input.lightingUV, level(0.0)).rgb;
+			color += DiffuseColor(albedo, metallic) * lightingMap.sample(lightingSampler, input.lightingUV, level(0.0)).rgb;
 			shadowMask = shadowMaskMap.sample(lightingSampler, input.lightingUV, level(0.0));
 		}
 		bool tiled = frame.lightTiles.z != 0u;
 		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
 		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;
 		uint lightCount = tiled ? lightTiles[tile * 2u + 1u] : uint(frame.lightInfo.x);
-		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, uniforms.baseColor.a, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
+		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, metallic, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : mix(color, frame.fogColor.rgb, fog);
 		#if CUSTOM_DEPTH_SURFACE
