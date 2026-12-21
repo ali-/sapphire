@@ -148,6 +148,12 @@ namespace Sapphire::Input {
 		return ValidGamepadButton(button) && gamepadReleased[button];
 	}
 
+	Vector3 GetMouse() {
+		float x = 0.0f, y = 0.0f;
+		SDL_GetMouseState(&x, &y);
+		return {x, y, 0.0f};
+	}
+
 	enum class Axis {
 		GamepadLeftX,
 		GamepadLeftY,

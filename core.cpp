@@ -94,6 +94,11 @@ namespace Sapphire {
 		Vector3 scale{1.0f, 1.0f, 1.0f};
 	};
 
+	struct Ray {
+		Vector3 origin;
+		Vector3 direction;
+	};
+
 	struct Transform {
 		Vector3 position;
 		Vector3 rotation;
@@ -396,6 +401,7 @@ namespace Sapphire {
 			float fieldOfView = 60.0f;
 			float near = 0.1f;
 			float far = 1000.0f;
+			Ray ScreenToRay(const Vector3& position) const;
 	};
 
 	class Light : public Component {
@@ -1481,6 +1487,20 @@ namespace Sapphire {
 			std::unordered_map<std::string, std::any> properties;
 			std::vector<Object*> children;
 	};
+
+	Ray Camera::ScreenToRay(const Vector3& position) const {
+		if (!owner) return {{}, {0.0f, 1.0f, 0.0f}};
+		Vector3 axes[3];
+		Math::GetAxes(owner->transform, axes);
+		const Vector3 forward = Math::Scale(axes[0], -1.0f), right = Math::Scale(axes[1], -1.0f), up = axes[2];
+		if (Screen::width <= 0 || Screen::height <= 0 || !std::isfinite(position.x) || !std::isfinite(position.y)) return {owner->transform.position, forward};
+		const float tangent = std::tan(fieldOfView * Math::degreesToRadians * 0.5f);
+		const float x = (position.x / Screen::width * 2.0f - 1.0f) * tangent * Screen::width / Screen::height;
+		const float y = (1.0f - position.y / Screen::height * 2.0f) * tangent;
+		const Vector3 direction = Math::Normalize(Math::Add(forward, Math::Add(Math::Scale(right, x), Math::Scale(up, y))));
+		const float facing = Math::Dot(direction, forward);
+		return {Math::Add(owner->transform.position, Math::Scale(direction, facing > 0.0f ? near / facing : 0.0f)), direction};
+	}
 
 	struct AnimationClip {
 		std::uint32_t boneCount = 0;

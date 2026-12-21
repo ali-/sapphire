@@ -1388,7 +1388,11 @@ namespace Sapphire {
 			return true;
 		}
 
-		bool Raycast(Scene& scene, const Vector3& origin, const Vector3& direction, float maxDistance, RaycastHit& hit, const Object* ignoredObject = nullptr) {
+		bool Raycast(Scene& scene, const Vector3& origin, const Vector3& direction, float maxDistance, RaycastHit& hit, const Object* ignoredObject = nullptr);
+
+		bool Raycast(Scene& scene, const Ray& ray, float maxDistance, RaycastHit& hit, const Object* ignoredObject = nullptr) { return Raycast(scene, ray.origin, ray.direction, maxDistance, hit, ignoredObject); }
+
+		bool Raycast(Scene& scene, const Vector3& origin, const Vector3& direction, float maxDistance, RaycastHit& hit, const Object* ignoredObject) {
 			hit = {};
 			const float length = Length(direction);
 			if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) || !std::isfinite(length) || length <= axisEpsilon || !std::isfinite(maxDistance) || maxDistance <= 0.0f) return false;
