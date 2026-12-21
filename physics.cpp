@@ -53,6 +53,12 @@ namespace Sapphire {
 			if (!object.GetComponent<Collider>()) object.AddComponent<Collider>();
 		}
 
+		void SetMeshCollider(Object& object, const MeshData& data) {
+			Collider* collider = object.GetComponent<Collider>();
+			if (!collider) collider = &object.AddComponent<Collider>();
+			collider->mesh = data;
+		}
+
 		namespace {
 			using namespace Math;
 
@@ -202,7 +208,7 @@ namespace Sapphire {
 			Vector3 ColliderSize(Object& object, const Collider& collider, const MeshData* source = nullptr, const Bounds* sourceBounds = nullptr) {
 				if (collider.size.x > 0.0f && collider.size.y > 0.0f && collider.size.z > 0.0f) return collider.size;
 				const Mesh* ownerMesh = object.GetComponent<Mesh>();
-				const MeshData* reference = ownerMesh && !ownerMesh->data.vertices.empty() ? &ownerMesh->data : source;
+				const MeshData* reference = std::holds_alternative<MeshData>(collider.mesh) || !ownerMesh || ownerMesh->data.vertices.empty() ? source : &ownerMesh->data;
 				Vector3 dimensions{1.0f, 1.0f, 1.0f};
 				if (reference && !reference->vertices.empty()) {
 					const Bounds bounds = sourceBounds && reference == source ? *sourceBounds : ownerMesh && reference == &ownerMesh->data ? GetMeshBounds(*ownerMesh) : DataBounds(*reference);

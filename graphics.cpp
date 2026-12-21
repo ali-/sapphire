@@ -3822,6 +3822,7 @@ namespace Sapphire {
 				int resolution;
 				Detail::ChartLayout layout;
 				std::array<int, 3> placement{};
+				float area = 0.0f;
 			};
 			std::vector<float> positions;
 			std::vector<std::uint32_t> indices;
@@ -3870,11 +3871,26 @@ namespace Sapphire {
 					}
 				}
 				if (!lit || mesh->instanced) continue;
-				const int resolution = object->mapResolution > 0 ? object->mapResolution : mapResolution;
-				if (resolution < 8 || resolution > 16384) continue;
-				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), resolution, {}};
-				if (Detail::LayoutCharts(data, model, resolution, receiver.layout)) receivers.push_back(std::move(receiver));
+				if (object->mapResolution > 0 && (object->mapResolution < 8 || object->mapResolution > 16384)) continue;
+				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), object->mapResolution, {}};
+				if (receiver.resolution <= 0) {
+					for (std::size_t offset = 0; offset < data.indices.size(); offset += 3) {
+						const Vector3 a = TransformPoint(model, data.vertices[data.indices[offset]].position);
+						const Vector3 b = TransformPoint(model, data.vertices[data.indices[offset + 1]].position);
+						const Vector3 c = TransformPoint(model, data.vertices[data.indices[offset + 2]].position);
+						receiver.area += Length(Cross(Subtract(b, a), Subtract(c, a))) * 0.5f;
+					}
+					if (!std::isfinite(receiver.area)) receiver.area = 0.0f;
+				}
+				receivers.push_back(std::move(receiver));
 			}
+			float largestArea = 0.0f;
+			for (const auto& receiver : receivers) if (receiver.resolution <= 0) largestArea = std::max(largestArea, receiver.area);
+			const int automaticResolution = std::clamp(mapResolution, 8, 16384);
+			receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [&](Receiver& receiver) {
+				if (receiver.resolution <= 0) receiver.resolution = largestArea > 0.0f ? std::clamp(static_cast<int>(std::ceil(automaticResolution * std::sqrt(receiver.area / largestArea))), 8, automaticResolution) : 8;
+				return !Detail::LayoutCharts(*receiver.data, receiver.model, receiver.resolution, receiver.layout);
+			}), receivers.end());
 			if (indices.empty() || receivers.empty()) return false;
 			std::unique_ptr<Geometry, void (*)(Geometry*)> geometry(CreateGeometry(context.get(), positions.data(), positions.size() / 3, indices.data(), indices.size()), DestroyGeometry);
 			if (!geometry) return false;

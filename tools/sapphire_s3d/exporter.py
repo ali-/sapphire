@@ -1,4 +1,5 @@
 import bpy
+import copy
 import json
 import math
 import os
@@ -123,6 +124,8 @@ def material_record(material):
                 record["roughness"] = float(roughness.default_value)
             if alpha:
                 record["opacity"] *= float(alpha.default_value)
+                if not alpha.is_linked and record["opacity"] < 1.0:
+                    record["transparent"] = True
     return record
 
 
@@ -253,8 +256,15 @@ def normalize_references(records, export_path, maximum, scene):
                 record["textures"][index] = texture_reference(source, export_path)
 
 
-def texture_path(material, channel, texture_dir):
-    return os.path.join(texture_dir, f"{bpy.path.clean_name(material.name)}_{channel}.png")
+MATERIAL_CACHE = {}
+
+
+def texture_path(obj, index, channel, texture_dir):
+    return os.path.join(texture_dir, f"tex{obj.name}_{index}_{channel}.png")
+
+
+def material_texture_path(material, channel, texture_dir):
+    return os.path.join(texture_dir, f"tex{bpy.path.clean_name(material.name)}_{channel}.png")
 
 
 def texture_reference(path, export_path):
@@ -284,7 +294,7 @@ def reuse_baked_materials(obj, materials, records, export_path, texture_dir):
     existing = {index for index, (material, record) in enumerate(zip(materials, records))
                 if any(record["textures"]) or (material and material.use_nodes and material.node_tree
                 and any(node.type == "TEX_IMAGE" and node.image for node in material.node_tree.nodes))}
-    available = [(index, channel, texture_path(materials[index], channel, texture_dir))
+    available = [(index, channel, texture_path(obj, index, channel, texture_dir))
                  for index, needed in enumerate(channels) if index not in existing
                  for channel in sorted({"orm" if channel in {"roughness", "metallic", "ao"} else channel for channel in needed}) if channel != "alpha"]
     available = [(index, channel, path) for index, channel, path in available if os.path.isfile(path)]
@@ -339,7 +349,7 @@ def export_direct_image(image, material, channel, export_path, texture_dir, maxi
         raise ValueError("Image has no pixels: " + image.name)
     target_width, target_height = limited_size(width, height, maximum)
     os.makedirs(texture_dir, exist_ok=True)
-    destination = texture_path(material, channel, texture_dir)
+    destination = material_texture_path(material, channel, texture_dir)
     if (target_width, target_height) != (width, height):
         resized = image.copy()
         try:
@@ -357,7 +367,7 @@ def export_direct_image(image, material, channel, export_path, texture_dir, maxi
     return texture_reference(destination, export_path)
 
 
-def reference_direct_images(materials, records, export_path, texture_dir, maximum, scene):
+def reference_direct_images(obj, materials, records, export_path, texture_dir, maximum, scene):
     for index, material in enumerate(materials):
         if not material or not material.use_nodes or not material.node_tree:
             continue
@@ -599,7 +609,7 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
                         records[index]["flip_normal_y"] = True
                     elif channel == "displacement":
                         records[index]["displacement_scale"] = 1.0
-                    path = texture_path(materials[index], channel, texture_dir)
+                    path = texture_path(obj, index, channel, texture_dir)
                     save_png(image, path, scene, channel, alpha=channel == "base" and "alpha" in channels[index])
                     if channel in {"roughness", "metallic", "ao"}:
                         records[index]["orm"][channel] = texture_reference(path, export_path)
@@ -613,7 +623,7 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
         for index, image in base_images.items():
             if "alpha" not in channels[index]:
                 continue
-            path = texture_path(materials[index], "base", texture_dir)
+            path = texture_path(obj, index, "base", texture_dir)
             save_png(image, path, scene, "base", alpha=True)
             records[index]["textures"][0] = texture_reference(path, export_path)
     finally:
@@ -629,14 +639,14 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
             bpy.ops.object.mode_set(mode=active_mode)
 
 
-def pack_orm(materials, records, export_path, texture_dir, scene):
-    for material, record in zip(materials, records):
+def pack_orm(obj, materials, records, export_path, texture_dir, scene):
+    for index, (material, record) in enumerate(zip(materials, records)):
         sources = {channel: os.path.abspath(os.path.join(os.path.dirname(export_path), reference)) for channel, reference in record["orm"].items() if reference}
         sources = {channel: path for channel, path in sources.items() if os.path.isfile(path)}
         record["orm"] = {}
         if not material or not sources:
             continue
-        destination = texture_path(material, "orm", texture_dir)
+        destination = texture_path(obj, index, "orm", texture_dir) if material_is_baked(material) else material_texture_path(material, "orm", texture_dir)
         images = {}
         try:
             for channel, path in sources.items():
@@ -950,12 +960,18 @@ def write_model(file, context, obj, export_path, texture_dir, apply_modifiers, d
     else:
         vertices, indices, sections, materials, bones, skin = mesh_payload(obj, obj.data, False, material_records)
     baked_materials = [material if material_is_baked(material) else None for material in source_materials]
-    direct_materials = [material if baked is None else None for material, baked in zip(source_materials, baked_materials)]
-    reference_direct_images(direct_materials, material_records, export_path, texture_dir, maximum, context.scene)
+    cached = {index: MATERIAL_CACHE[material.name] for index, (material, baked) in enumerate(zip(source_materials, baked_materials)) if material and baked is None and material.name in MATERIAL_CACHE}
+    direct_materials = [material if baked is None and index not in cached else None for index, (material, baked) in enumerate(zip(source_materials, baked_materials))]
+    reference_direct_images(obj, direct_materials, material_records, export_path, texture_dir, maximum, context.scene)
     reuse_baked_materials(obj, direct_materials, material_records, export_path, texture_dir)
     bake_materials(context, obj, baked_materials, material_records, export_path, texture_dir, maximum)
-    pack_orm(source_materials, material_records, export_path, texture_dir, context.scene)
+    pack_orm(obj, [None if index in cached else material for index, material in enumerate(source_materials)], material_records, export_path, texture_dir, context.scene)
     normalize_references(material_records, export_path, maximum, context.scene)
+    for index, record in cached.items():
+        material_records[index] = copy.deepcopy(record)
+    for index, (material, baked) in enumerate(zip(source_materials, baked_materials)):
+        if material and baked is None and index not in cached:
+            MATERIAL_CACHE[material.name] = copy.deepcopy(material_records[index])
     file.write(struct.pack("<5I", len(vertices), len(indices), len(sections), len(materials), len(bones)))
     for position, normal, uv, color in vertices:
         file.write(struct.pack("<12f", *position, *normal, *uv, *color))
@@ -974,6 +990,50 @@ def write_model(file, context, obj, export_path, texture_dir, apply_modifiers, d
     file.write(struct.pack("<I", len(skin)))
     for indices4, weights4 in skin:
         file.write(struct.pack("<8H", *indices4, *weights4))
+
+
+COLLIDER_SUFFIX = ".collider"
+
+
+def write_colliders(file, colliders, meshes, sources, apply_modifiers, depsgraph):
+    bases = {}
+    for collider in colliders:
+        base_name = collider.name[:-len(COLLIDER_SUFFIX)]
+        base = meshes.get(base_name)
+        if not base:
+            raise ValueError("Collider " + collider.name + " needs its base mesh " + base_name + " selected for export")
+        if sources[base_name] != base_name:
+            raise ValueError("Collider " + collider.name + " must belong to the base object " + sources[base_name] + ", not an instance")
+        if base_name in bases:
+            raise ValueError("Multiple colliders for " + base_name)
+        bases[base_name] = collider
+    file.write(struct.pack("<I", len(bases)))
+    for base_name, collider in sorted(bases.items()):
+        base = meshes[base_name]
+        if apply_modifiers:
+            evaluated = collider.evaluated_get(depsgraph)
+            mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
+        else:
+            evaluated = None
+            mesh = collider.data
+        try:
+            if mesh is None:
+                raise ValueError("Could not evaluate mesh: " + collider.name)
+            mesh.calc_loop_triangles()
+            matrix = base.matrix_world.inverted() @ collider.matrix_world
+            positions = [matrix @ vertex.co for vertex in mesh.vertices]
+            indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
+        finally:
+            if evaluated:
+                evaluated.to_mesh_clear()
+        if not indices:
+            raise ValueError("Collider has no triangles: " + collider.name)
+        write_string(file, base_name)
+        file.write(struct.pack("<I", len(positions)))
+        for position in positions:
+            write_vec3(file, position)
+        file.write(struct.pack("<I", len(indices)))
+        file.write(struct.pack("<%dI" % len(indices), *indices))
 
 
 def source_name(name):
@@ -999,7 +1059,12 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
             self.report({"ERROR"}, "Select at least one mesh or light object")
             return {"CANCELLED"}
         depsgraph = context.evaluated_depsgraph_get() if self.apply_modifiers else None
+        MATERIAL_CACHE.clear()
+        colliders = [obj for obj in objects if obj.type == "MESH" and obj.name.lower().endswith(COLLIDER_SUFFIX)]
+        objects = [obj for obj in objects if obj not in colliders]
         try:
+            if not objects:
+                raise ValueError("Select at least one mesh or light object besides colliders")
             entries = export_objects(context, objects)
             meshes = {obj.name: obj for obj, _, _ in entries if obj.type == "MESH"}
             sources = {name: source_name(name) for name in meshes}
@@ -1030,6 +1095,7 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
                     file.write(struct.pack("<I", len(models)))
                     for obj in models:
                         write_model(file, context, obj, self.filepath, texture_dir, self.apply_modifiers, depsgraph, maximum)
+                    write_colliders(file, colliders, meshes, sources, self.apply_modifiers, depsgraph)
                     file.write(struct.pack("<I", len(entries)))
                     for obj, parent, parameters in entries:
                         write_object(file, obj, parent, parameters, sources[obj.name] if obj.type == "MESH" else "")

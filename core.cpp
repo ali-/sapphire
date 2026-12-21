@@ -1492,7 +1492,7 @@ namespace Sapphire {
 		if (!owner) return {{}, {0.0f, 1.0f, 0.0f}};
 		Vector3 axes[3];
 		Math::GetAxes(owner->transform, axes);
-		const Vector3 forward = Math::Scale(axes[0], -1.0f), right = Math::Scale(axes[1], -1.0f), up = axes[2];
+		const Vector3 forward = Math::Scale(axes[1], -1.0f), right = Math::Scale(axes[0], -1.0f), up = axes[2];
 		if (Screen::width <= 0 || Screen::height <= 0 || !std::isfinite(position.x) || !std::isfinite(position.y)) return {owner->transform.position, forward};
 		const float tangent = std::tan(fieldOfView * Math::degreesToRadians * 0.5f);
 		const float x = (position.x / Screen::width * 2.0f - 1.0f) * tangent * Screen::width / Screen::height;
@@ -2529,7 +2529,7 @@ namespace Sapphire {
 			return valid;
 		}
 
-		bool ReadS3D(const std::string& fileName, std::filesystem::path& filePath, std::unordered_map<std::string, S3DRecord>& models, std::vector<S3DRecord>& records) {
+		bool ReadS3D(const std::string& fileName, std::filesystem::path& filePath, std::unordered_map<std::string, S3DRecord>& models, std::unordered_map<std::string, MeshData>& colliders, std::vector<S3DRecord>& records) {
 			S3DReader reader(fileName);
 			filePath = reader.FilePath();
 			if (!reader.Signature('D')) return false;
@@ -2540,6 +2540,17 @@ namespace Sapphire {
 				model.name = reader.String();
 				std::string name = model.name;
 				if (!ReadS3DModel(reader, model) || !models.emplace(std::move(name), std::move(model)).second) return false;
+			}
+			const auto colliderCount = reader.Count(1);
+			colliders.reserve(colliderCount);
+			for (std::uint32_t colliderIndex = 0; colliderIndex < colliderCount; ++colliderIndex) {
+				std::string name = reader.String();
+				MeshData data;
+				data.vertices.resize(reader.Count(12));
+				for (auto& vertex : data.vertices) vertex.position = reader.Vector();
+				data.indices.resize(reader.Count(4));
+				for (auto& index : data.indices) index = reader.Read<std::uint32_t>();
+				if (!reader.ok || data.indices.empty() || data.indices.size() % 3 || !data.Validate() || !models.count(name) || !colliders.emplace(std::move(name), std::move(data)).second) return false;
 			}
 			const auto objectCount = reader.Count(1);
 			if (!objectCount) return false;
@@ -2836,13 +2847,17 @@ namespace Sapphire {
 		else if (!layerFading && layerTime >= duration) StopAnimationLayer();
 	}
 
-	namespace Physics { void EnsureMeshCollider(Object& object); }
+	namespace Physics {
+		void EnsureMeshCollider(Object& object);
+		void SetMeshCollider(Object& object, const MeshData& data);
+	}
 
 	bool Object::LoadS3D(const std::string& fileName) {
 		std::filesystem::path sourcePath;
 		std::vector<S3DRecord> records;
 		std::unordered_map<std::string, S3DRecord> models;
-		if (!ReadS3D(fileName, sourcePath, models, records) || (records.size() > 1 && !scene)) {
+		std::unordered_map<std::string, MeshData> colliders;
+		if (!ReadS3D(fileName, sourcePath, models, colliders, records) || (records.size() > 1 && !scene)) {
 			SDL_Log("Could not load %s", fileName.c_str());
 			return false;
 		}
@@ -2907,7 +2922,8 @@ namespace Sapphire {
 				if (lastReference) mesh->sections = std::move(model.sections);
 				else mesh->sections = model.sections;
 				mesh->MarkDirty();
-				Physics::EnsureMeshCollider(*object);
+				if (const auto found = colliders.find(record.source); found != colliders.end()) Physics::SetMeshCollider(*object, found->second);
+				else Physics::EnsureMeshCollider(*object);
 				if (!model.bones.empty()) {
 					Skeleton* skeleton = object->GetComponent<Skeleton>();
 					if (!skeleton) skeleton = &object->AddComponent<Skeleton>();
