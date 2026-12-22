@@ -36,7 +36,7 @@ namespace Sapphire::Graphics {
 		Math::GetAxes(object.transform, axes);
 		const auto direction = Math::Normalize(Math::Scale(axes[2], -1.0f));
 		if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return false;
-		const float outer = std::isfinite(light.outerSpotAngle) ? std::clamp(light.outerSpotAngle, 0.1f, 179.0f) : 30.0f;
+		const float outer = std::isfinite(light.outerSpotAngle) ? std::clamp(light.outerSpotAngle, 0.1f, 160.0f) : 30.0f;
 		const float inner = std::isfinite(light.innerSpotAngle) ? std::clamp(light.innerSpotAngle, 0.1f, outer) : std::min(25.0f, outer);
 		record = {
 			{position.x, position.y, position.z, light.type == Light::Type::Directional ? 0.0f : light.range},
@@ -128,6 +128,7 @@ namespace Sapphire::Graphics {
 			mutable Matrix4 mvp;
 			mutable std::uint64_t mvpGeneration = 0;
 			bool staticCaster = false;
+			int probe = -2;
 		};
 
 		struct RenderItem {
@@ -157,6 +158,11 @@ namespace Sapphire::Graphics {
 			float baseColor[4];
 			float surfaceParameters[4];
 			float customData[4][4];
+			float probePosition[4];
+			float probeExtent[4];
+			float emissive[4];
+			float probeParameters[4];
+			float probeIrradiance[4][4];
 		};
 
 		struct FrameUniforms {
@@ -354,6 +360,10 @@ namespace Sapphire::Graphics {
 		std::uint64_t shadowFrame = 0;
 		SDL_GPUSampler* shadowSampler = nullptr;
 		SDL_GPUSampler* lightmapSampler = nullptr;
+		SDL_GPUSampler* reflectionSampler = nullptr;
+		SDL_GPUTexture* reflectionTexture = nullptr;
+		SDL_GPUTexture* emptyReflectionTexture = nullptr;
+		std::vector<std::shared_ptr<const ReflectionCapture>> reflectionCaptures;
 		SDL_GPUTexture* emptyShadowTexture = nullptr;
 		std::vector<RayTracing::TraceLight> lightRecords;
 		std::vector<ShadowViewData> shadowViews;
@@ -1019,6 +1029,27 @@ namespace Sapphire::Graphics {
 		}
 
 
+		int FindCapture(const Vector3& point) {
+			int found = -1, nearest = -1;
+			float smallest = std::numeric_limits<float>::max(), closest = std::numeric_limits<float>::max();
+			for (std::size_t index = 0; index < reflectionCaptures.size(); ++index) {
+				const auto& capture = *reflectionCaptures[index];
+				const Vector3 outside{std::max(std::abs(point.x - capture.center.x) - capture.extent.x, 0.0f), std::max(std::abs(point.y - capture.center.y) - capture.extent.y, 0.0f), std::max(std::abs(point.z - capture.center.z) - capture.extent.z, 0.0f)};
+				const float distance = Length(outside);
+				if (distance < closest) {
+					closest = distance;
+					nearest = static_cast<int>(index);
+				}
+				if (distance > 0.0f) continue;
+				const float volume = capture.extent.x * capture.extent.y * capture.extent.z;
+				if (volume < smallest) {
+					smallest = volume;
+					found = static_cast<int>(index);
+				}
+			}
+			return found >= 0 ? found : nearest;
+		}
+
 		const Vector3& SourcePosition(MeshSource& source, const Matrix4& model, std::uint32_t index) {
 			if (!source.positionReady[index]) {
 				source.preparedPositions[index] = TransformPoint(model, source.mesh->data.vertices[index].position);
@@ -1071,7 +1102,7 @@ namespace Sapphire::Graphics {
 			staticBatches.resize(destination);
 
 			using GroupKey = std::tuple<Material, bool, bool, bool, const LightingPage*>;
-			using BatchKey = std::tuple<int, int, int, std::size_t>;
+			using BatchKey = std::tuple<int, int, int, std::size_t, int>;
 			std::map<GroupKey, std::size_t> groups;
 			std::vector<GroupKey> groupData;
 			std::vector<std::shared_ptr<const BakedLighting>> groupLighting;
@@ -1112,7 +1143,8 @@ namespace Sapphire::Graphics {
 							sectionGroup = entry->second;
 						}
 						const auto [x, y, z] = cell;
-						const BatchKey key{x, y, z, sectionGroup};
+						const Vector3 centroid = Scale(Add(Add(SourcePosition(source, model, mesh->data.indices[index]), SourcePosition(source, model, mesh->data.indices[index + 1])), SourcePosition(source, model, mesh->data.indices[index + 2])), 1.0f / 3.0f);
+						const BatchKey key{x, y, z, sectionGroup, FindCapture(centroid)};
 						auto [batchEntry, insertedBatch] = batchData.try_emplace(key, BatchData{{}, object});
 						if (!insertedBatch && batchEntry->second.owner != object) batchEntry->second.owner = nullptr;
 						if (batchEntry->second.contributors.empty() || batchEntry->second.contributors.back() != object) batchEntry->second.contributors.push_back(object);
@@ -1157,6 +1189,7 @@ namespace Sapphire::Graphics {
 				batch->state.cellX = std::get<0>(batch->cell); batch->state.cellY = std::get<1>(batch->cell); batch->state.cellZ = std::get<2>(batch->cell);
 				batch->state.bounds = output.bounds;
 				batch->state.staticCaster = batch->mesh.castShadows && !batch->mesh.vertexAnimated;
+				batch->state.probe = std::get<4>(key);
 				staticShadowChanges.push_back(output.bounds);
 				batch->state.gpu = &GetMesh(&batch->mesh);
 				batch->draw.state = &batch->state;
@@ -1272,6 +1305,7 @@ namespace Sapphire::Graphics {
 			if (material.normalScale <= 0.0f) materialFlags &= ~1u;
 			if (material.displacementScale == 0.0f) materialFlags &= ~8u;
 			if (material.unlit) materialFlags |= 16u;
+			if (material.transparent) materialFlags |= 256u;
 			FragmentUniforms& fragment = gpu.fragment;
 			fragment.lightingParameters[0] = static_cast<float>(materialFlags);
 			fragment.lightingParameters[1] = std::clamp(material.opacity, 0.0f, 1.0f);
@@ -1283,6 +1317,9 @@ namespace Sapphire::Graphics {
 			fragment.surfaceParameters[1] = std::max(material.normalScale, 0.0f);
 			fragment.surfaceParameters[2] = std::clamp(material.aoStrength, 0.0f, 1.0f);
 			fragment.surfaceParameters[3] = material.flipNormalY ? -1.0f : 1.0f;
+			fragment.emissive[0] = std::isfinite(material.emissive.x) ? std::max(material.emissive.x, 0.0f) : 0.0f;
+			fragment.emissive[1] = std::isfinite(material.emissive.y) ? std::max(material.emissive.y, 0.0f) : 0.0f;
+			fragment.emissive[2] = std::isfinite(material.emissive.z) ? std::max(material.emissive.z, 0.0f) : 0.0f;
 			std::memcpy(fragment.customData, material.customData.data(), sizeof(fragment.customData));
 			gpu.uv[0] = material.uvScale[0];
 			gpu.uv[1] = material.uvScale[1];
@@ -1462,8 +1499,90 @@ namespace Sapphire::Graphics {
 			return valid ? &source : nullptr;
 		}
 
+		SDL_GPUTexture* UploadReflectionCaptures(const std::vector<std::shared_ptr<const ReflectionCapture>>& captures) {
+			if (captures.empty() || captures.size() > 341) return nullptr;
+			const int resolution = captures.front()->resolution, levels = captures.front()->levels;
+			if (resolution <= 0 || levels <= 0 || (resolution >> (levels - 1)) <= 0) return nullptr;
+			std::size_t captureTexels = 0;
+			for (int level = 0; level < levels; ++level) captureTexels += static_cast<std::size_t>(6) * (resolution >> level) * (resolution >> level);
+			std::uint64_t totalBytes = 0;
+			for (const auto& capture : captures) {
+				if (!capture || capture->resolution != resolution || capture->levels != levels || capture->texels.size() != captureTexels) return nullptr;
+				for (int level = 0; level < levels; ++level) for (int face = 0; face < 6; ++face) {
+					totalBytes = (totalBytes + 255u) & ~std::uint64_t{255};
+					totalBytes += static_cast<std::uint64_t>(resolution >> level) * (resolution >> level) * sizeof(std::uint32_t);
+				}
+			}
+			if (totalBytes > std::numeric_limits<Uint32>::max()) return nullptr;
+			SDL_GPUTextureCreateInfo info{};
+			info.type = SDL_GPU_TEXTURETYPE_CUBE_ARRAY;
+			info.format = SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;
+			info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+			info.width = static_cast<Uint32>(resolution);
+			info.height = static_cast<Uint32>(resolution);
+			info.layer_count_or_depth = static_cast<Uint32>(captures.size() * 6);
+			info.num_levels = static_cast<Uint32>(levels);
+			info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+			SDL_GPUTexture* texture = CreateTextureResource(gpuDevice, info);
+			if (!texture) return nullptr;
+			BeginUploadAccounting(static_cast<Uint32>(totalBytes));
+			TransferBufferOwner transfer{gpuDevice, CreateTransferBuffer(gpuDevice, static_cast<Uint32>(totalBytes))};
+			auto* mapped = transfer.buffer ? static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(gpuDevice, transfer.buffer, false)) : nullptr;
+			if (!mapped) {
+				ReleaseTexture(gpuDevice, texture);
+				return nullptr;
+			}
+			std::uint64_t offset = 0;
+			for (const auto& capture : captures) {
+				std::size_t source = 0;
+				for (int level = 0; level < levels; ++level) for (int face = 0; face < 6; ++face) {
+					offset = (offset + 255u) & ~std::uint64_t{255};
+					const std::size_t texels = static_cast<std::size_t>(resolution >> level) * (resolution >> level);
+					std::memcpy(mapped + offset, capture->texels.data() + source, texels * sizeof(std::uint32_t));
+					source += texels;
+					offset += texels * sizeof(std::uint32_t);
+				}
+			}
+			SDL_UnmapGPUTransferBuffer(gpuDevice, transfer.buffer);
+			SDL_GPUCopyPass* pass = BeginUploads();
+			if (!pass) {
+				ReleaseTexture(gpuDevice, texture);
+				return nullptr;
+			}
+			offset = 0;
+			for (std::size_t capture = 0; capture < captures.size(); ++capture) {
+				for (int level = 0; level < levels; ++level) for (int face = 0; face < 6; ++face) {
+					offset = (offset + 255u) & ~std::uint64_t{255};
+					const Uint32 size = static_cast<Uint32>(resolution >> level);
+					SDL_GPUTextureTransferInfo sourceInfo{};
+					sourceInfo.transfer_buffer = transfer.buffer;
+					sourceInfo.offset = static_cast<Uint32>(offset);
+					sourceInfo.pixels_per_row = size;
+					sourceInfo.rows_per_layer = size;
+					SDL_GPUTextureRegion destination{};
+					destination.texture = texture;
+					destination.mip_level = static_cast<Uint32>(level);
+					destination.layer = static_cast<Uint32>(capture * 6 + face);
+					destination.w = size;
+					destination.h = size;
+					destination.d = 1;
+					SDL_UploadToGPUTexture(pass, &sourceInfo, &destination, false);
+					offset += static_cast<std::uint64_t>(size) * size * sizeof(std::uint32_t);
+				}
+			}
+			transfer.RetainForUpload();
+			return texture;
+		}
+
 		void UpdateSceneResources(Scene& scene) {
 			renderItems.clear(); visibleItems.clear();
+			if (scene.ReflectionCaptures() != reflectionCaptures) {
+				ReleaseTexture(gpuDevice, reflectionTexture);
+				reflectionCaptures = scene.ReflectionCaptures();
+				reflectionTexture = UploadReflectionCaptures(reflectionCaptures);
+				if (!reflectionTexture) reflectionCaptures.clear();
+				batchCellSize = -1;
+			}
 			const bool rebuildAll = batchCellSize != scene.cellSize;
 			dirtyCells.swap(pendingDirtyCells);
 			pendingDirtyCells.clear();
@@ -1495,6 +1614,18 @@ namespace Sapphire::Graphics {
 		SDL_GPUColorTargetBlendState blend{};
 		blend.enable_blend = true;
 		blend.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+		blend.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+		blend.color_blend_op = SDL_GPU_BLENDOP_ADD;
+		blend.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+		blend.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+		blend.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+		return blend;
+	}
+
+	constexpr SDL_GPUColorTargetBlendState PremultipliedAlphaBlendState() {
+		SDL_GPUColorTargetBlendState blend{};
+		blend.enable_blend = true;
+		blend.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
 		blend.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
 		blend.color_blend_op = SDL_GPU_BLENDOP_ADD;
 		blend.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
@@ -2151,7 +2282,7 @@ namespace Sapphire::Graphics {
 				source = masked ? "#define ALPHA_MASKED 1\n" : "#define ALPHA_MASKED 0\n";
 				if (!normalSource.empty()) source += "#define CUSTOM_FRAGMENT_NORMAL 1\n";
 				if (!surfaceSource.empty()) source += "#define CUSTOM_DEPTH_SURFACE 1\n";
-				samplers = surfaceSource.empty() ? 8 : 10;
+				samplers = surfaceSource.empty() ? 9 : 11;
 				source += "#define LIGHT_BUFFER_SLOT " + std::to_string(samplers) + "\n#define LIGHT_TILE_SLOT " + std::to_string(samplers + 1) + "\n#define SHADOW_VIEW_SLOT " + std::to_string(samplers + 2) + "\n";
 				source += materialShaderDefaults; source += fogCommonShaderSource; source += lightingShaderPrelude; source += lightingShaderSource; source += blendSource; source += normalSource; source += surfaceSource;
 				source += fragmentShaderSource.substr(fogCommonShaderSource.size());
@@ -2183,7 +2314,7 @@ namespace Sapphire::Graphics {
 			const auto& layout = GetMeshVertexLayouts()[gpu.mode];
 			SDL_GPUColorTargetDescription color{};
 			color.format = pipelineColorFormat;
-			if (pass == MeshPass::Transparent) color.blend_state = StraightAlphaBlendState();
+			if (pass == MeshPass::Transparent) color.blend_state = PremultipliedAlphaBlendState();
 			SDL_GPUGraphicsPipelineCreateInfo info{};
 			info.vertex_shader = vertex; info.fragment_shader = fragment;
 			info.vertex_input_state = {layout.buffers, layout.bufferCount, layout.attributes, layout.attributeCount};
@@ -2542,7 +2673,7 @@ namespace Sapphire::Graphics {
 				Object* object = owned.get();
 				if (object->deleteRequested || !object->initializedForApp) continue;
 				const auto* light = object->GetComponent<Light>();
-				if (!light) continue;
+				if (!light || light->renderStatic) continue;
 				FrameLight entry;
 				entry.light = light;
 				if (!PrepareTraceLight(*object, *light, entry.record)) continue;
@@ -2759,6 +2890,10 @@ namespace Sapphire::Graphics {
 		lightmapSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
 		lightmapSamplerInfo.address_mode_u = lightmapSamplerInfo.address_mode_v = lightmapSamplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
 		lightmapSampler = CreateSampler(gpuDevice, lightmapSamplerInfo);
+		SDL_GPUSamplerCreateInfo reflectionSamplerInfo = lightmapSamplerInfo;
+		reflectionSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+		reflectionSampler = CreateSampler(gpuDevice, reflectionSamplerInfo);
+		emptyReflectionTexture = UploadReflectionCaptures({std::make_shared<ReflectionCapture>(ReflectionCapture{{}, {}, 1, 1, 0.0f, {}, std::vector<std::uint32_t>(6, 0u)})});
 		SDL_GPUSamplerCreateInfo shadowSamplerInfo = lightmapSamplerInfo;
 		shadowSamplerInfo.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
 		shadowSamplerInfo.enable_compare = true;
@@ -2902,7 +3037,6 @@ namespace Sapphire::Graphics {
 		}
 		const Uint64 renderStart = SDL_GetTicksNS();
 		UpdateSceneResources(scene);
-		scene.ValidateLighting();
 		if (++renderGeneration == 0) {
 			for (auto& [mesh, gpuMesh] : gpuMeshes) gpuMesh.renderGeneration = 0;
 			for (auto& [object, source] : meshSources) { source.state.visibleGeneration = 0; source.state.gpuGeneration = 0; source.state.mvpGeneration = 0; }
@@ -3239,7 +3373,7 @@ namespace Sapphire::Graphics {
 			++drawCallCount;
 		}
 		SDL_GPUGraphicsPipeline* activePipeline = nullptr;
-		std::array<SDL_GPUTexture*, 8> activeTextures{};
+		std::array<SDL_GPUTexture*, 9> activeTextures{};
 		GpuMaterial* activeMaterial = nullptr;
 		BufferBindings buffers;
 		SDL_GPUBuffer* lightingBuffers[] = {lightStorage.buffer, tileStorage.buffer, shadowViewStorage.buffer};
@@ -3292,10 +3426,20 @@ namespace Sapphire::Graphics {
 			FragmentUniforms fragment = gpuMeshMaterial.fragment;
 			if (gpuMesh.lightingTexture) fragment.lightingParameters[0] = static_cast<float>(static_cast<Uint32>(fragment.lightingParameters[0]) | 128u);
 			if (!mesh->cullBackfaces) fragment.lightingParameters[0] = static_cast<float>(static_cast<Uint32>(fragment.lightingParameters[0]) | 32u);
+			int probe = item.state->probe == -2 ? FindCapture(Scale(Add(item.state->bounds.minimum, item.state->bounds.maximum), 0.5f)) : item.state->probe;
+			if (!reflectionTexture || probe >= static_cast<int>(reflectionCaptures.size())) probe = -1;
+			if (probe >= 0) {
+				const auto& capture = *reflectionCaptures[probe];
+				fragment.probePosition[0] = capture.center.x; fragment.probePosition[1] = capture.center.y; fragment.probePosition[2] = capture.center.z; fragment.probePosition[3] = static_cast<float>(probe);
+				fragment.probeExtent[0] = capture.extent.x; fragment.probeExtent[1] = capture.extent.y; fragment.probeExtent[2] = capture.extent.z; fragment.probeExtent[3] = static_cast<float>(capture.levels - 1);
+				fragment.probeParameters[0] = capture.brightness;
+				for (int term = 0; term < 4; ++term) for (int channel = 0; channel < 3; ++channel) fragment.probeIrradiance[term][channel] = capture.irradiance[term * 3 + channel];
+			}
+			else fragment.probePosition[3] = -1.0f;
 			SDL_PushGPUVertexUniformData(commandBuffer, 0, &vertex, sizeof(vertex));
 			SDL_PushGPUFragmentUniformData(commandBuffer, 0, &fragment, sizeof(fragment));
 			buffers.Bind(pass, *item.state);
-			SDL_GPUTextureSamplerBinding bindings[8]{};
+			SDL_GPUTextureSamplerBinding bindings[9]{};
 			bindings[0] = {activeGpuMaterial->textures[0], sampler};
 			bindings[1] = {activeGpuMaterial->textures[1], sampler};
 			bindings[2] = {activeGpuMaterial->textures[2], sampler};
@@ -3304,15 +3448,16 @@ namespace Sapphire::Graphics {
 			bindings[5] = {gpuMesh.shadowMaskTexture ? gpuMesh.shadowMaskTexture : whiteTexture, lightmapSampler};
 			bindings[6] = {cascadeShadowTexture, shadowSampler};
 			bindings[7] = {localShadowTexture, shadowSampler};
+			bindings[8] = {reflectionTexture ? reflectionTexture : emptyReflectionTexture, reflectionSampler};
 			bool texturesChanged = false;
 			for (std::size_t index = 0; index < activeTextures.size(); ++index) {
 				texturesChanged = texturesChanged || activeTextures[index] != bindings[index].texture;
 				activeTextures[index] = bindings[index].texture;
 			}
-			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 8);
+			if (texturesChanged) SDL_BindGPUFragmentSamplers(pass, 0, bindings, 9);
 			if (!material.depthSurfaceSource.empty()) {
 				const SDL_GPUTextureSamplerBinding sceneBindings[] = {{sceneDepthTexture, lightmapSampler}, {sceneColorCopy, lightmapSampler}};
-				SDL_BindGPUFragmentSamplers(pass, 8, sceneBindings, 2);
+				SDL_BindGPUFragmentSamplers(pass, 9, sceneBindings, 2);
 			}
 			SDL_GPUTextureSamplerBinding vertexBindings[2] = {{activeGpuMaterial->textures[3], sampler}, {activeGpuMaterial->textures[4], sampler}};
 			if (activeMaterial != activeGpuMaterial) SDL_BindGPUVertexSamplers(pass, 0, vertexBindings, 2);
@@ -3384,6 +3529,13 @@ namespace Sapphire::Graphics {
 		shadowSampler = nullptr;
 		if (lightmapSampler) SDL_ReleaseGPUSampler(gpuDevice, lightmapSampler);
 		lightmapSampler = nullptr;
+		if (reflectionSampler) SDL_ReleaseGPUSampler(gpuDevice, reflectionSampler);
+		reflectionSampler = nullptr;
+		if (reflectionTexture) ReleaseTexture(gpuDevice, reflectionTexture);
+		if (emptyReflectionTexture) ReleaseTexture(gpuDevice, emptyReflectionTexture);
+		reflectionTexture = nullptr;
+		emptyReflectionTexture = nullptr;
+		reflectionCaptures.clear();
 		lightRecords.clear();
 		shadowViews.clear();
 		tileData.clear();
@@ -3503,21 +3655,26 @@ namespace Sapphire::Detail {
 		LightingHasher hash;
 		hash.Value(std::uint32_t{7});
 		hash.Value(scene.mapResolution);
+		hash.Value(scene.mapDensity);
+		hash.Value(scene.reflectionResolution);
 		const auto& objects = scene.Objects();
 		for (std::size_t index = 0; index < objects.size(); ++index) {
 			const auto& object = objects[index];
 			if (object->deleteRequested) continue;
 			const auto* light = object->GetComponent<Light>();
 			if (light && (!light->renderStatic || !light->enabled)) light = nullptr;
-			const auto* mesh = object->renderStatic ? object->GetComponent<Mesh>() : nullptr;
-			if (!mesh && !light) continue;
+			const auto* mesh = object->GetComponent<Mesh>();
+			const auto* probe = object->GetComponent<ReflectionProbe>();
+			if (!mesh && !light && !probe) continue;
 			hash.Value(index);
 			hash.Vector(object->transform.position);
 			hash.Vector(object->transform.rotation);
 			hash.Vector(TransformAccess::Scale(object->transform));
 			if (light) std::apply([&](const auto&... values) { (hash.Value(values), ...); }, light->LightingKey());
+			if (probe) hash.Vector(probe->size);
 			if (!mesh) continue;
 			const auto& data = BakeSource(*object, *mesh);
+			hash.Value(object->renderStatic);
 			hash.Value(object->mapResolution);
 			hash.Value(mesh->cullBackfaces);
 			hash.Value(mesh->instanced);
@@ -3545,6 +3702,7 @@ namespace Sapphire::Detail {
 			for (std::size_t material = 0; material < mesh->MaterialCount(); ++material) {
 				const auto& value = mesh->GetMaterial(material);
 				hash.Vector(value.baseColor);
+				hash.Vector(value.emissive);
 				hash.Value(value.roughness);
 				hash.Value(value.metallic);
 				hash.Value(value.unlit);
@@ -3556,7 +3714,7 @@ namespace Sapphire::Detail {
 		return hash.state;
 	}
 
-	bool SaveLighting(const std::filesystem::path& path, std::uint64_t fingerprint, const std::vector<std::shared_ptr<LightingPage>>& pages, const std::vector<std::pair<std::uint32_t, std::shared_ptr<BakedLighting>>>& receivers) {
+	bool SaveLighting(const std::filesystem::path& path, std::uint64_t fingerprint, const std::vector<std::shared_ptr<LightingPage>>& pages, const std::vector<std::pair<std::uint32_t, std::shared_ptr<BakedLighting>>>& receivers, const std::vector<std::shared_ptr<const ReflectionCapture>>& captures) {
 		try {
 			std::filesystem::path pending = path;
 			pending += ".pending";
@@ -3585,6 +3743,16 @@ namespace Sapphire::Detail {
 					write(&uvCount, sizeof(uvCount));
 					write(bake->triangleUVs.data(), uvCount * sizeof(std::array<float, 2>));
 				}
+				const std::uint32_t captureCount = static_cast<std::uint32_t>(captures.size());
+				write(&captureCount, sizeof(captureCount));
+				for (const auto& capture : captures) {
+					const float bounds[7] = {capture->center.x, capture->center.y, capture->center.z, capture->extent.x, capture->extent.y, capture->extent.z, capture->brightness};
+					const std::uint32_t size[2] = {static_cast<std::uint32_t>(capture->resolution), static_cast<std::uint32_t>(capture->levels)};
+					write(bounds, sizeof(bounds));
+					write(capture->irradiance.data(), capture->irradiance.size() * sizeof(float));
+					write(size, sizeof(size));
+					write(capture->texels.data(), capture->texels.size() * sizeof(std::uint32_t));
+				}
 				if (!file) return false;
 			}
 			std::error_code error;
@@ -3612,6 +3780,137 @@ namespace Sapphire::Detail {
 			return shift > 24 ? 0u : (mantissa | 0x800000u) >> shift;
 		}
 		return (static_cast<std::uint32_t>(exponent) << mantissaBits) | (mantissa >> (23 - mantissaBits));
+	}
+
+	std::uint32_t PackRadiance(const std::array<float, 3>& color) {
+		return PackUnsignedFloat(color[0], 6) | (PackUnsignedFloat(color[1], 6) << 11) | (PackUnsignedFloat(color[2], 5) << 22);
+	}
+
+	int CaptureLevels(int resolution) {
+		int levels = 1;
+		while ((resolution >> levels) >= 4) ++levels;
+		return levels;
+	}
+
+	std::size_t CaptureTexels(int resolution, int levels) {
+		std::size_t texels = 0;
+		for (int level = 0; level < levels; ++level) texels += static_cast<std::size_t>(6) * (resolution >> level) * (resolution >> level);
+		return texels;
+	}
+
+	Vector3 CubeDirection(int face, float u, float v) {
+		switch (face) {
+		case 0: return Math::Normalize({1.0f, -v, -u});
+		case 1: return Math::Normalize({-1.0f, -v, u});
+		case 2: return Math::Normalize({u, 1.0f, v});
+		case 3: return Math::Normalize({u, -1.0f, -v});
+		case 4: return Math::Normalize({u, -v, 1.0f});
+		default: return Math::Normalize({-u, -v, -1.0f});
+		}
+	}
+
+	void CubeCoordinates(const Vector3& direction, int& face, float& u, float& v) {
+		const float x = std::abs(direction.x), y = std::abs(direction.y), z = std::abs(direction.z);
+		if (x >= y && x >= z) {
+			face = direction.x > 0.0f ? 0 : 1;
+			u = (direction.x > 0.0f ? -direction.z : direction.z) / x;
+			v = -direction.y / x;
+		}
+		else if (y >= z) {
+			face = direction.y > 0.0f ? 2 : 3;
+			u = direction.x / y;
+			v = (direction.y > 0.0f ? direction.z : -direction.z) / y;
+		}
+		else {
+			face = direction.z > 0.0f ? 4 : 5;
+			u = (direction.z > 0.0f ? direction.x : -direction.x) / z;
+			v = -direction.y / z;
+		}
+	}
+
+	std::vector<std::uint32_t> PrefilterCapture(const std::vector<std::array<float, 3>>& radiance, int resolution, int levels) {
+		std::vector<std::vector<std::array<float, 3>>> mips(static_cast<std::size_t>(levels));
+		mips[0] = radiance;
+		for (int level = 1; level < levels; ++level) {
+			const int size = resolution >> level, previous = resolution >> (level - 1);
+			mips[level].resize(static_cast<std::size_t>(6) * size * size);
+			for (int face = 0; face < 6; ++face) for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+				std::array<float, 3> sum{};
+				for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+					const auto& texel = mips[level - 1][(static_cast<std::size_t>(face) * previous + y * 2 + dy) * previous + x * 2 + dx];
+					for (int channel = 0; channel < 3; ++channel) sum[channel] += texel[channel] * 0.25f;
+				}
+				mips[level][(static_cast<std::size_t>(face) * size + y) * size + x] = sum;
+			}
+		}
+		auto sampleLevel = [&](int level, const Vector3& direction) {
+			const int size = resolution >> level;
+			int face = 0;
+			float u = 0.0f, v = 0.0f;
+			CubeCoordinates(direction, face, u, v);
+			const float sx = std::clamp((u + 1.0f) * 0.5f * size - 0.5f, 0.0f, static_cast<float>(size - 1));
+			const float sy = std::clamp((v + 1.0f) * 0.5f * size - 0.5f, 0.0f, static_cast<float>(size - 1));
+			const int x0 = static_cast<int>(sx), y0 = static_cast<int>(sy);
+			const int x1 = std::min(x0 + 1, size - 1), y1 = std::min(y0 + 1, size - 1);
+			const float fx = sx - x0, fy = sy - y0;
+			const auto* base = mips[level].data() + static_cast<std::size_t>(face) * size * size;
+			std::array<float, 3> color{};
+			for (int channel = 0; channel < 3; ++channel) {
+				const float top = base[y0 * size + x0][channel] * (1.0f - fx) + base[y0 * size + x1][channel] * fx;
+				const float bottom = base[y1 * size + x0][channel] * (1.0f - fx) + base[y1 * size + x1][channel] * fx;
+				color[channel] = top * (1.0f - fy) + bottom * fy;
+			}
+			return color;
+		};
+		constexpr int sampleCount = 128;
+		constexpr float pi = 3.14159265358979323846f;
+		const float texelAngle = 4.0f * pi / (6.0f * resolution * resolution);
+		std::vector<std::uint32_t> packed;
+		packed.reserve(CaptureTexels(resolution, levels));
+		for (int level = 0; level < levels; ++level) {
+			const int size = resolution >> level;
+			const float roughness = levels > 1 ? static_cast<float>(level) / (levels - 1) : 0.0f;
+			const float alpha = std::max(roughness * roughness, 0.0001f);
+			const float alpha2 = alpha * alpha;
+			for (int face = 0; face < 6; ++face) for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+				if (level == 0) {
+					packed.push_back(PackRadiance(mips[0][(static_cast<std::size_t>(face) * size + y) * size + x]));
+					continue;
+				}
+				const Vector3 normal = CubeDirection(face, (x + 0.5f) / size * 2.0f - 1.0f, (y + 0.5f) / size * 2.0f - 1.0f);
+				const Vector3 tangent = Math::Normalize(Math::Cross(std::abs(normal.z) < 0.999f ? Vector3{0.0f, 0.0f, 1.0f} : Vector3{1.0f, 0.0f, 0.0f}, normal));
+				const Vector3 bitangent = Math::Cross(normal, tangent);
+				std::array<float, 3> color{};
+				float weight = 0.0f;
+				for (int sample = 0; sample < sampleCount; ++sample) {
+					std::uint32_t bits = static_cast<std::uint32_t>(sample);
+					bits = (bits << 16u) | (bits >> 16u);
+					bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+					bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+					bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+					bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+					const float phi = 2.0f * pi * (sample + 0.5f) / sampleCount;
+					const float random = bits * (1.0f / 4294967296.0f);
+					const float cosine = std::sqrt((1.0f - random) / (1.0f + (alpha2 - 1.0f) * random));
+					const float sine = std::sqrt(std::max(1.0f - cosine * cosine, 0.0f));
+					const Vector3 half = Math::Add(Math::Add(Math::Scale(tangent, sine * std::cos(phi)), Math::Scale(bitangent, sine * std::sin(phi))), Math::Scale(normal, cosine));
+					const Vector3 light = Math::Subtract(Math::Scale(half, 2.0f * cosine), normal);
+					const float lightCosine = Math::Dot(normal, light);
+					if (lightCosine <= 0.0f) continue;
+					const float denominator = cosine * cosine * (alpha2 - 1.0f) + 1.0f;
+					const float density = alpha2 / (pi * denominator * denominator) * 0.25f;
+					const float lod = std::clamp(0.5f * std::log2(1.0f / (sampleCount * std::max(density, 1e-6f)) / texelAngle) + 1.0f, 0.0f, static_cast<float>(levels - 1));
+					const int lower = static_cast<int>(lod), upper = std::min(lower + 1, levels - 1);
+					const float blend = lod - lower;
+					const auto first = sampleLevel(lower, light), second = sampleLevel(upper, light);
+					for (int channel = 0; channel < 3; ++channel) color[channel] += (first[channel] * (1.0f - blend) + second[channel] * blend) * lightCosine;
+					weight += lightCosine;
+				}
+				for (auto& channel : color) channel = weight > 0.0f ? channel / weight : 0.0f;
+				packed.push_back(PackRadiance(color));
+			}
+		}
+		return packed;
 	}
 
 	bool ShelfPack(const std::vector<std::array<int, 2>>& sizes, int width, int height, bool paged, std::vector<std::array<int, 3>>& positions, int& pages) {
@@ -3827,10 +4126,11 @@ namespace Sapphire {
 			std::vector<float> positions;
 			std::vector<std::uint32_t> indices;
 			std::vector<TriangleSurface> triangles;
+			std::vector<std::array<float, 4>> emissions;
 			std::vector<Receiver> receivers;
 			std::map<std::string, std::array<float, 3>> textureColors;
 			for (const auto& object : objects) {
-				if (object->deleteRequested || !object->renderStatic) continue;
+				if (object->deleteRequested) continue;
 				auto* mesh = object->GetComponent<Mesh>();
 				if (!mesh || mesh->vertexAnimated) continue;
 				const auto& data = Detail::BakeSource(*object, *mesh);
@@ -3867,10 +4167,14 @@ namespace Sapphire {
 						triangle.diffuse[2] = material.unlit ? 0.0f : std::clamp(material.baseColor.z * texture[2], 0.0f, 1.0f);
 						triangle.parameters[0] = std::clamp(material.roughness, 0.045f, 1.0f);
 						triangle.parameters[1] = std::clamp(material.metallic, 0.0f, 1.0f);
+						triangle.emission[0] = std::isfinite(material.emissive.x) ? std::max(material.emissive.x, 0.0f) : 0.0f;
+						triangle.emission[1] = std::isfinite(material.emissive.y) ? std::max(material.emissive.y, 0.0f) : 0.0f;
+						triangle.emission[2] = std::isfinite(material.emissive.z) ? std::max(material.emissive.z, 0.0f) : 0.0f;
 						triangles.push_back(triangle);
+						emissions.push_back({std::max(material.baseColor.x * texture[0], 0.0f), std::max(material.baseColor.y * texture[1], 0.0f), std::max(material.baseColor.z * texture[2], 0.0f), material.unlit ? 1.0f : 0.0f});
 					}
 				}
-				if (!lit || mesh->instanced) continue;
+				if (!lit || mesh->instanced || !object->renderStatic) continue;
 				if (object->mapResolution > 0 && (object->mapResolution < 8 || object->mapResolution > 16384)) continue;
 				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), object->mapResolution, {}};
 				if (receiver.resolution <= 0) {
@@ -3884,12 +4188,18 @@ namespace Sapphire {
 				}
 				receivers.push_back(std::move(receiver));
 			}
-			float largestArea = 0.0f;
-			for (const auto& receiver : receivers) if (receiver.resolution <= 0) largestArea = std::max(largestArea, receiver.area);
 			const int automaticResolution = std::clamp(mapResolution, 8, 16384);
+			const float density = std::isfinite(mapDensity) && mapDensity > 0.0f ? mapDensity : 64.0f;
 			receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [&](Receiver& receiver) {
-				if (receiver.resolution <= 0) receiver.resolution = largestArea > 0.0f ? std::clamp(static_cast<int>(std::ceil(automaticResolution * std::sqrt(receiver.area / largestArea))), 8, automaticResolution) : 8;
-				return !Detail::LayoutCharts(*receiver.data, receiver.model, receiver.resolution, receiver.layout);
+				if (receiver.resolution <= 0) {
+					const double texels = std::ceil(std::sqrt(static_cast<double>(std::max(receiver.area, 0.0f))) * density);
+					receiver.resolution = static_cast<int>(std::clamp(texels, 8.0, static_cast<double>(automaticResolution)));
+				}
+				while (!Detail::LayoutCharts(*receiver.data, receiver.model, receiver.resolution, receiver.layout)) {
+					if (receiver.resolution >= 16384) return true;
+					receiver.resolution = std::min(receiver.resolution * 2, 16384);
+				}
+				return false;
 			}), receivers.end());
 			if (indices.empty() || receivers.empty()) return false;
 			std::unique_ptr<Geometry, void (*)(Geometry*)> geometry(CreateGeometry(context.get(), positions.data(), positions.size() / 3, indices.data(), indices.size()), DestroyGeometry);
@@ -4072,12 +4382,86 @@ namespace Sapphire {
 				for (std::size_t corner = 0; corner < layout.corners.size(); ++corner) bake->triangleUVs[corner] = {(receiver.placement[0] + layout.corners[corner][0]) / page.resolution, (receiver.placement[1] + layout.corners[corner][1]) / page.resolution};
 				completed.emplace_back(receiver.object, std::move(bake));
 			}
+			std::vector<std::shared_ptr<const ReflectionCapture>> captures;
+			int captureResolution = 4;
+			while (captureResolution * 2 <= std::clamp(reflectionResolution, 4, 1024)) captureResolution *= 2;
+			const int captureLevels = Detail::CaptureLevels(captureResolution);
+			const std::size_t faceTexels = static_cast<std::size_t>(captureResolution) * captureResolution;
+			for (const auto& object : objects) {
+				const auto* probe = object->deleteRequested ? nullptr : object->GetComponent<ReflectionProbe>();
+				if (!probe) continue;
+				const Vector3 center = object->transform.position;
+				const Vector3 extent{std::abs(probe->size.x) * 0.5f, std::abs(probe->size.y) * 0.5f, std::abs(probe->size.z) * 0.5f};
+				if (!std::isfinite(center.x) || !std::isfinite(center.y) || !std::isfinite(center.z) || !std::isfinite(extent.x) || !std::isfinite(extent.y) || !std::isfinite(extent.z) || extent.x <= 0.0f || extent.y <= 0.0f || extent.z <= 0.0f) continue;
+				std::vector<std::array<float, 3>> radiance(faceTexels * 6);
+				samples.clear();
+				targets.clear();
+				for (std::size_t texel = 0; texel < radiance.size(); ++texel) {
+					const int face = static_cast<int>(texel / faceTexels);
+					const int y = static_cast<int>(texel % faceTexels / captureResolution), x = static_cast<int>(texel % captureResolution);
+					const Vector3 direction = Detail::CubeDirection(face, (x + 0.5f) / captureResolution * 2.0f - 1.0f, (y + 0.5f) / captureResolution * 2.0f - 1.0f);
+					samples.push_back({{center.x, center.y, center.z, 1.0f}, {direction.x, direction.y, direction.z, 0.0f}});
+					targets.push_back(texel);
+					if (samples.size() < batchSize && texel + 1 < radiance.size()) continue;
+					seed = seed * 747796405u + 2891336453u;
+					if (!TraceLighting(context.get(), geometry.get(), samples.data(), samples.size(), triangles.data(), triangles.size(), lights.data(), lights.size(), 128, seed, results.data())) return false;
+					for (std::size_t sample = 0; sample < samples.size(); ++sample) {
+						const auto& result = results[sample];
+						std::array<float, 3> color{};
+						std::uint32_t primitive = 0;
+						std::memcpy(&primitive, &result.mask[0], sizeof(primitive));
+						if (result.mask[1] > 0.5f && primitive < triangles.size()) {
+							const auto& emission = emissions[primitive];
+							const auto& surface = triangles[primitive];
+							const float metallic = surface.parameters[1];
+							const bool front = surface.normal[0] * samples[sample].normal[0] + surface.normal[1] * samples[sample].normal[1] + surface.normal[2] * samples[sample].normal[2] < 0.0f;
+							for (int channel = 0; channel < 3; ++channel) {
+								const float reflectance = 0.04f * (1.0f - metallic) + surface.diffuse[channel] * metallic;
+								color[channel] = (emission[3] > 0.5f ? emission[channel] : (1.0f - reflectance) * (1.0f - metallic) * surface.diffuse[channel] * result.radiance[channel]) + (front ? surface.emission[channel] : 0.0f);
+							}
+						}
+						radiance[targets[sample]] = color;
+					}
+					samples.clear();
+					targets.clear();
+				}
+				auto capture = std::make_shared<ReflectionCapture>();
+				capture->center = center;
+				capture->extent = extent;
+				capture->resolution = captureResolution;
+				capture->levels = captureLevels;
+				double weighted = 0.0, total = 0.0;
+				for (std::size_t texel = 0; texel < radiance.size(); ++texel) {
+					const float u = (static_cast<int>(texel % captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
+					const float v = (static_cast<int>(texel % faceTexels / captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
+					const double weight = 1.0 / std::pow(1.0 + u * u + v * v, 1.5);
+					weighted += weight * (0.2126 * radiance[texel][0] + 0.7152 * radiance[texel][1] + 0.0722 * radiance[texel][2]);
+					total += weight;
+				}
+				capture->brightness = total > 0.0 && std::isfinite(weighted) ? static_cast<float>(weighted / total) : 0.0f;
+				std::array<double, 12> harmonics{};
+				for (std::size_t texel = 0; texel < radiance.size(); ++texel) {
+					const int face = static_cast<int>(texel / faceTexels);
+					const float u = (static_cast<int>(texel % captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
+					const float v = (static_cast<int>(texel % faceTexels / captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
+					const Vector3 direction = Detail::CubeDirection(face, u, v);
+					const double angle = 4.0 / (static_cast<double>(captureResolution) * captureResolution * std::pow(1.0 + u * u + v * v, 1.5));
+					const double basis[4] = {0.282095, 0.488603 * direction.x, 0.488603 * direction.y, 0.488603 * direction.z};
+					for (int term = 0; term < 4; ++term) for (int channel = 0; channel < 3; ++channel) harmonics[term * 3 + channel] += radiance[texel][channel] * basis[term] * angle;
+				}
+				for (int channel = 0; channel < 3; ++channel) capture->irradiance[channel] = static_cast<float>(harmonics[channel] * 0.282095);
+				for (int term = 1; term < 4; ++term) for (int channel = 0; channel < 3; ++channel) capture->irradiance[term * 3 + channel] = static_cast<float>(harmonics[term * 3 + channel] * 0.488603 * 2.0 / 3.0);
+				for (auto& value : capture->irradiance) if (!std::isfinite(value)) value = 0.0f;
+				capture->texels = Detail::PrefilterCapture(radiance, captureResolution, captureLevels);
+				captures.push_back(std::move(capture));
+			}
 			std::vector<std::pair<std::uint32_t, std::shared_ptr<BakedLighting>>> saved;
 			for (const auto& entry : completed) {
 				for (std::size_t index = 0; index < objects.size(); ++index) if (objects[index].get() == entry.first) saved.emplace_back(static_cast<std::uint32_t>(index), entry.second);
 			}
-			if (!Detail::SaveLighting(file, fingerprint, pages, saved)) return false;
+			if (!Detail::SaveLighting(file, fingerprint, pages, saved, captures)) return false;
 			ClearLighting();
+			reflectionCaptures = captures;
 			for (const auto& entry : completed) entry.first->SetBakedLighting(entry.second);
 			if (!CaptureLightingState()) {
 				ClearLighting();
@@ -4143,8 +4527,34 @@ namespace Sapphire {
 				for (const auto& uv : bake->triangleUVs) for (const float component : uv) if (!std::isfinite(component) || component < 0.0f || component > 1.0f) return false;
 				completed.emplace_back(object, std::move(bake));
 			}
+			std::uint32_t captureCount = 0;
+			if (!read(&captureCount, sizeof(captureCount)) || captureCount > 4096) return false;
+			std::vector<std::shared_ptr<const ReflectionCapture>> captures;
+			for (std::uint32_t index = 0; index < captureCount; ++index) {
+				float bounds[7];
+				std::uint32_t size[2];
+				std::array<float, 12> irradiance{};
+				if (!read(bounds, sizeof(bounds)) || !read(irradiance.data(), irradiance.size() * sizeof(float)) || !read(size, sizeof(size))) return false;
+				for (const float value : irradiance) if (!std::isfinite(value)) return false;
+				for (const float value : bounds) if (!std::isfinite(value)) return false;
+				if (size[0] < 4 || size[0] > 1024 || (size[0] & (size[0] - 1)) || size[1] != static_cast<std::uint32_t>(Detail::CaptureLevels(static_cast<int>(size[0])))) return false;
+				if (bounds[3] <= 0.0f || bounds[4] <= 0.0f || bounds[5] <= 0.0f || bounds[6] < 0.0f || (!captures.empty() && size[0] != static_cast<std::uint32_t>(captures.front()->resolution))) return false;
+				const std::size_t texels = Detail::CaptureTexels(static_cast<int>(size[0]), static_cast<int>(size[1]));
+				if (texels * sizeof(std::uint32_t) > remaining) return false;
+				auto capture = std::make_shared<ReflectionCapture>();
+				capture->center = {bounds[0], bounds[1], bounds[2]};
+				capture->extent = {bounds[3], bounds[4], bounds[5]};
+				capture->brightness = bounds[6];
+				capture->irradiance = irradiance;
+				capture->resolution = static_cast<int>(size[0]);
+				capture->levels = static_cast<int>(size[1]);
+				capture->texels.resize(texels);
+				if (!read(capture->texels.data(), texels * sizeof(std::uint32_t))) return false;
+				captures.push_back(std::move(capture));
+			}
 			if (remaining) return false;
 			ClearLighting();
+			reflectionCaptures = std::move(captures);
 			for (const auto& entry : completed) entry.first->SetBakedLighting(entry.second);
 			if (!CaptureLightingState()) {
 				ClearLighting();

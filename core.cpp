@@ -424,6 +424,11 @@ namespace Sapphire {
 			}
 	};
 
+	class ReflectionProbe : public Component {
+		public:
+			Vector3 size{10.0f, 10.0f, 10.0f};
+	};
+
 	struct Bone {
 		std::string name;
 		std::int32_t parentIndex = -1;
@@ -840,6 +845,7 @@ namespace Sapphire {
 
 	struct Material {
 		Vector3 baseColor{1.0f, 1.0f, 1.0f};
+		Vector3 emissive;
 		std::string baseTexturePath;
 		std::string normalTexturePath;
 		std::string ormTexturePath;
@@ -864,7 +870,7 @@ namespace Sapphire {
 		std::array<float, 16> customData{};
 
 		auto Key() const {
-			return std::tie(baseTexturePath, normalTexturePath, ormTexturePath, displacementTexturePath, displacementMaskTexturePath, opacityTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
+			return std::tie(baseTexturePath, normalTexturePath, ormTexturePath, displacementTexturePath, displacementMaskTexturePath, opacityTexturePath, vertexModifierSource, fragmentNormalSource, depthSurfaceSource, baseColor.x, baseColor.y, baseColor.z, emissive.x, emissive.y, emissive.z, roughness, metallic, normalScale, aoStrength, displacementScale, uvScale[0], uvScale[1], uvOffset[0], uvOffset[1], flipNormalY, transparent, unlit, excludeFromSceneDepth, opacity, customData);
 		}
 
 		bool HasShaderModifiers() const { return !vertexModifierSource.empty() || !fragmentNormalSource.empty() || !depthSurfaceSource.empty(); }
@@ -1215,6 +1221,16 @@ namespace Sapphire {
 		int resolution = 0;
 		std::vector<std::uint32_t> irradiance;
 		std::vector<std::uint32_t> shadowMask;
+	};
+
+	struct ReflectionCapture {
+		Vector3 center;
+		Vector3 extent;
+		int resolution = 0;
+		int levels = 0;
+		float brightness = 0.0f;
+		std::array<float, 12> irradiance{};
+		std::vector<std::uint32_t> texels;
 	};
 
 	struct BakedLighting {
@@ -1848,6 +1864,8 @@ namespace Sapphire {
 			int cellSize = 20;
 			int anisotropy = 0;
 			int mapResolution = 4096;
+			float mapDensity = 64.0f;
+			int reflectionResolution = 128;
 			bool ambientLight = true;
 			Vector3 ambientLightUp{1.0f, 1.0f, 1.0f};
 			Vector3 ambientLightDown{1.0f, 1.0f, 1.0f};
@@ -1943,6 +1961,7 @@ namespace Sapphire {
 				return nullptr;
 			}
 			const std::vector<std::unique_ptr<Object>>& RetiredObjects() const { return retiredObjects; }
+			const std::vector<std::shared_ptr<const ReflectionCapture>>& ReflectionCaptures() const { return reflectionCaptures; }
 			void ReleaseDeleted() { retiredObjects.clear(); }
 
 		private:
@@ -1951,6 +1970,7 @@ namespace Sapphire {
 				lightingMeshes.clear();
 				lightingLights.clear();
 				lightingChannels.clear();
+				reflectionCaptures.clear();
 				for (auto& object : objects) {
 					if (object->bakedLighting && !object->SetBakedLighting(nullptr)) object->bakedLighting.reset();
 				}
@@ -1969,6 +1989,7 @@ namespace Sapphire {
 			std::vector<LightingMeshState> lightingMeshes;
 			std::vector<LightingLightState> lightingLights;
 			std::unordered_map<const Object*, int> lightingChannels;
+			std::vector<std::shared_ptr<const ReflectionCapture>> reflectionCaptures;
 			bool hasLightingState = false;
 			bool CaptureLightingState();
 			bool BakeLighting(const std::filesystem::path& file);
@@ -2411,6 +2432,7 @@ namespace Sapphire {
 			std::string name;
 			std::string source;
 			std::uint8_t type;
+			float probeDistance = 0.0f;
 			std::vector<std::pair<std::string, std::string>> parameters;
 			Transform transform;
 			MeshData data;
@@ -2507,6 +2529,7 @@ namespace Sapphire {
 				for (float& value : material.uvOffset) value = reader.Read<float>();
 				material.flipNormalY = reader.Read<std::uint8_t>() != 0; material.transparent = reader.Read<std::uint8_t>() != 0; material.unlit = reader.Read<std::uint8_t>() != 0;
 				material.opacity = reader.Read<float>();
+				material.emissive = reader.Vector();
 				for (const auto path : materialTexturePaths) material.*path = reader.String();
 				material.opacityTexturePath = reader.String();
 				material.vertexModifierSource = reader.String();
@@ -2589,7 +2612,11 @@ namespace Sapphire {
 					record.light.color = reader.Vector();
 					record.light.intensity = reader.Read<float>(); record.light.range = reader.Read<float>(); record.light.innerSpotAngle = reader.Read<float>(); record.light.outerSpotAngle = reader.Read<float>();
 					record.light.castShadows = reader.Read<std::uint8_t>() != 0;
-					reader.Read<float>();
+					record.light.radius = reader.Read<float>();
+				}
+				else if (record.type == 2) {
+					record.probeDistance = reader.Read<float>();
+					if (!std::isfinite(record.probeDistance) || record.probeDistance <= 0.0f) return false;
 				}
 				else return false;
 				records.push_back(std::move(record));
@@ -2932,13 +2959,19 @@ namespace Sapphire {
 					skeleton->InitializePose();
 				}
 			}
-			else {
+			else if (record.type == 1) {
 				Light* light = object->GetComponent<Light>();
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
 				loadBoolean("renderStatic", light->renderStatic);
 				loadBoolean("castShadows", light->castShadows);
+			}
+			else {
+				ReflectionProbe* probe = object->GetComponent<ReflectionProbe>();
+				if (!probe) probe = &object->AddComponent<ReflectionProbe>();
+				const float diameter = record.probeDistance * 2.0f;
+				probe->size = {std::abs(record.transform.scale.x) * diameter, std::abs(record.transform.scale.y) * diameter, std::abs(record.transform.scale.z) * diameter};
 			}
 			created.emplace(record.name, object);
 		}

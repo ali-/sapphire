@@ -255,6 +255,7 @@ namespace Sapphire::Graphics::RayTracing {
 		float normal[4];
 		float diffuse[4];
 		float parameters[4];
+		float emission[4];
 	};
 
 	struct TraceLight {
@@ -276,7 +277,7 @@ namespace Sapphire::Graphics::RayTracing {
 		if (!context->lightingPipeline) {
 			const char* source = R"(
 				struct Surface { float4 position; float4 normal; };
-				struct Triangle { float4 normal; float4 diffuse; float4 parameters; };
+				struct Triangle { float4 normal; float4 diffuse; float4 parameters; float4 emission; };
 				struct Light { float4 positionRange; float4 directionType; float4 colorIntensity; float4 shape; uint4 flags; };
 				struct Result { float4 radiance; float4 mask; };
 				StructuredBuffer<Surface> surfaces : register(t0);
@@ -352,9 +353,25 @@ namespace Sapphire::Graphics::RayTracing {
 					uint state = (index + 1u) * 9781u ^ seed;
 					float3 accumulated = 0.0;
 					float4 mask = 0.0;
+					float3 startPosition = surfaces[index].position.xyz;
 					float3 startNormal = normalize(surfaces[index].normal.xyz);
+					bool capture = surfaces[index].position.w > 0.5;
+					uint capturePrimitive = 0u;
+					if (capture) {
+						float viewDistance;
+						if (!Trace(startPosition, startNormal, 1e20, false, viewDistance, capturePrimitive) || capturePrimitive >= triangleCount) {
+							Result missed;
+							missed.radiance = 0.0;
+							missed.mask = 0.0;
+							output[index] = missed;
+							return;
+						}
+						startPosition += startNormal * viewDistance;
+						float3 surfaceNormal = normalize(triangles[capturePrimitive].normal.xyz);
+						startNormal = dot(surfaceNormal, startNormal) > 0.0 ? -surfaceNormal : surfaceNormal;
+					}
 					for (uint sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex) {
-						float3 position = surfaces[index].position.xyz;
+						float3 position = startPosition;
 						float3 normal = startNormal;
 						float3 throughput = 1.0;
 						for (uint bounce = 0; bounce < 4; ++bounce) {
@@ -370,6 +387,7 @@ namespace Sapphire::Graphics::RayTracing {
 							position = origin + direction * hitDistance;
 							normal = normalize(surface.normal.xyz);
 							if (dot(normal, direction) > 0.0) normal = -normal;
+							if (dot(surface.normal.xyz, direction) < 0.0) accumulated += throughput * surface.emission.rgb;
 							float metallic = clamp(surface.parameters.y, 0.0, 1.0);
 							float3 f0 = lerp(float3(0.04, 0.04, 0.04), surface.diffuse.rgb, metallic);
 							throughput *= (1.0 - f0) * (1.0 - metallic) * surface.diffuse.rgb;
@@ -378,7 +396,7 @@ namespace Sapphire::Graphics::RayTracing {
 					}
 					Result result;
 					result.radiance = float4(accumulated / float(sampleCount), 1.0);
-					result.mask = mask / float(sampleCount);
+					result.mask = capture ? float4(asfloat(capturePrimitive), 1.0, 0.0, 0.0) : mask / float(sampleCount);
 					output[index] = result;
 				}
 			)";
@@ -775,7 +793,7 @@ namespace Sapphire::Graphics::Shaders {
 		float4 modifierData : TEXCOORD8;
 		#endif
 	};
-	struct FragmentUniforms { float4 lightingParameters; float4 baseColor; float4 surfaceParameters; float4 customData[4]; };
+	struct FragmentUniforms { float4 lightingParameters; float4 baseColor; float4 surfaceParameters; float4 customData[4]; float4 probePosition; float4 probeExtent; float4 emissive; float4 probeParameters; float4 probeIrradiance[4]; };
 	#ifndef CUSTOM_FRAGMENT_NORMAL
 	void ModifyFragmentNormal(inout float3 normal, float3 baseWorldPosition, float3 worldPosition, float2 uv, float time) {}
 	#endif
@@ -800,10 +818,25 @@ namespace Sapphire::Graphics::Shaders {
 	Texture2DArray<float> cascadeShadowMap : register(t6, space2);
 	SamplerComparisonState shadowSampler : register(s6, space2);
 	Texture2DArray<float> localShadowMap : register(t7, space2);
+	TextureCubeArray<float4> reflectionMap : register(t8, space2);
+	SamplerState reflectionSampler : register(s8, space2);
+	float3 ReflectionLight(float3 position, float3 direction, float roughness, float scale) {
+		float3 light = AmbientLight(direction, frame);
+		if (uniforms.probePosition.w < 0.0) return light;
+		float3 offset = position - uniforms.probePosition.xyz;
+		float3 lookup = direction;
+		if (all(abs(offset) < uniforms.probeExtent.xyz)) {
+			float3 safe = select(abs(direction) < 1e-6, (1e-6).xxx, direction);
+			float3 boundary = select(safe > 0.0, uniforms.probeExtent.xyz, -uniforms.probeExtent.xyz);
+			float3 distances = (boundary - offset) / safe;
+			lookup = offset + direction * min(distances.x, min(distances.y, distances.z));
+		}
+		return light + reflectionMap.SampleLevel(reflectionSampler, float4(lookup, uniforms.probePosition.w), roughness * uniforms.probeExtent.w).rgb * scale;
+	}
 	#if CUSTOM_DEPTH_SURFACE
-	Texture2D<float> sceneDepth : register(t8, space2);
-	Texture2D<float4> sceneColor : register(t9, space2);
-	SamplerState sceneColorSampler : register(s9, space2);
+	Texture2D<float> sceneDepth : register(t9, space2);
+	Texture2D<float4> sceneColor : register(t10, space2);
+	SamplerState sceneColorSampler : register(s10, space2);
 	float ViewDepth(float2 uv) {
 		float depth = sceneDepth.Load(int3(int2(saturate(uv) * (frame.fogScreenParameters.xy - 1.0)), 0));
 		return frame.fogViewParameters.z * frame.fogViewParameters.w / (frame.fogViewParameters.w - depth * (frame.fogViewParameters.w - frame.fogViewParameters.z));
@@ -860,11 +893,12 @@ namespace Sapphire::Graphics::Shaders {
 			fogTransmittance = 1.0 - fog;
 		}
 		float opacity = input.color.a * texel.a * uniforms.lightingParameters.y;
-		if (fog >= 1.0 && frame.fogVolumeParameters.x < 0.5) return float4(EncodeColor(frame.fogColor.rgb, frame, input.position.xy), opacity);
+		float coverage = (materialFlags & 256u) != 0u ? opacity : 1.0;
+		if (fog >= 1.0 && frame.fogVolumeParameters.x < 0.5) return float4(EncodeColor(frame.fogColor.rgb, frame, input.position.xy) * coverage, opacity);
 		if ((materialFlags & 16u) != 0u) {
 			float3 tint = input.color.rgb * uniforms.baseColor.rgb * texel.rgb;
 			float3 color = frame.fogVolumeParameters.x > 0.5 ? tint * fogTransmittance + fogScattering : lerp(tint, frame.fogColor.rgb, fog);
-			return float4(EncodeColor(color, frame, input.position.xy), opacity);
+			return float4(EncodeColor(color, frame, input.position.xy) * coverage, opacity);
 		}
 		float3 albedo = input.color.rgb * texel.rgb * uniforms.baseColor.rgb;
 		float3 orm = (materialFlags & 2u) != 0u ? SAMPLE_SURFACE(ormMap, ormSampler, input.uv, normalize(input.worldNormal), duvdx, duvdy, false).rgb : (1.0).xxx;
@@ -902,34 +936,43 @@ namespace Sapphire::Graphics::Shaders {
 		#endif
 		if (twoSided && !frontFacing) normal = -normal;
 		float ao = lerp(1.0, orm.r, uniforms.surfaceParameters.z);
+		bool baked = (materialFlags & 128u) != 0u;
+		float3 bakedLight = baked ? lightingMap.SampleLevel(lightingSampler, input.lightingUV, 0.0).rgb : (0.0).xxx;
+		bool probed = !baked && uniforms.probePosition.w >= 0.0;
+		float3 probeLight = probed ? max(uniforms.probeIrradiance[0].rgb + uniforms.probeIrradiance[1].rgb * normal.x + uniforms.probeIrradiance[2].rgb * normal.y + uniforms.probeIrradiance[3].rgb * normal.z, (0.0).xxx) : (0.0).xxx;
+		float reflectionScale = baked || probed ? saturate(dot(baked ? bakedLight : probeLight, float3(0.2126, 0.7152, 0.0722)) / max(uniforms.probeParameters.x, 1e-4)) : 1.0;
 		#if CUSTOM_DEPTH_SURFACE
 		float3 color = albedo * AmbientLight(normal, frame) * ao * 0.2 + surfaceRadiance;
 		#else
 		float3 ambientReflectance = lerp((0.04).xxx, albedo, metallic);
 		float ambientGrazing = 1.0 - saturate(dot(normal, view));
 		ambientReflectance += (max((1.0 - roughness).xxx, ambientReflectance) - ambientReflectance) * (ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing * ambientGrazing);
-		float3 color = (DiffuseColor(albedo, metallic) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * AmbientLight(reflect(-view, normal), frame)) * ao + surfaceRadiance;
+		float3 color = (DiffuseColor(albedo, metallic) * (1.0 - ambientReflectance) * AmbientLight(normal, frame) + ambientReflectance * ReflectionLight(input.worldPosition, reflect(-view, normal), roughness, reflectionScale)) * ao + surfaceRadiance;
 		#endif
 		float3 geometricNormal = cross(ddx(input.worldPosition), ddy(input.worldPosition));
 		geometricNormal *= rsqrt(max(dot(geometricNormal, geometricNormal), 1e-20));
 		if (dot(geometricNormal, normal) < 0.0) geometricNormal = -geometricNormal;
-		bool baked = (materialFlags & 128u) != 0u;
 		float4 shadowMask = float4(1.0, 1.0, 1.0, 1.0);
 		if (baked) {
-			color += DiffuseColor(albedo, metallic) * lightingMap.SampleLevel(lightingSampler, input.lightingUV, 0.0).rgb;
+			color += DiffuseColor(albedo, metallic) * bakedLight;
 			shadowMask = shadowMaskMap.SampleLevel(lightingSampler, input.lightingUV, 0.0);
 		}
+		else if (probed) color += DiffuseColor(albedo, metallic) * probeLight;
 		bool tiled = frame.lightTiles.z != 0u;
 		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
 		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;
 		uint lightCount = tiled ? lightTiles[tile * 2u + 1u] : uint(frame.lightInfo.x);
 		color += DirectLighting(sceneLights, lightTiles, shadowViews, cascadeShadowMap, localShadowMap, shadowSampler, lightOffset, lightCount, tiled, input.worldPosition, normal, geometricNormal, view, albedo, roughness, metallic, baked, shadowMask, frame.cameraPosition.xyz, frame.cameraForward.xyz);
 
+		float3 emitted = color + (frontFacing ? uniforms.emissive.rgb : (0.0).xxx);
 		color = frame.fogVolumeParameters.x > 0.5 ? color * fogTransmittance + fogScattering : lerp(color, frame.fogColor.rgb, fog);
+		emitted = frame.fogVolumeParameters.x > 0.5 ? emitted * fogTransmittance + fogScattering : lerp(emitted, frame.fogColor.rgb, fog);
 		#if CUSTOM_DEPTH_SURFACE
 		color += transmitted;
+		emitted += transmitted;
 		#endif
-		return float4(EncodeColor(color, frame, input.position.xy), opacity);
+		float3 encoded = EncodeColor(color, frame, input.position.xy);
+		return float4(encoded * coverage + (EncodeColor(emitted, frame, input.position.xy) - encoded), opacity);
 	}
 	)";
 

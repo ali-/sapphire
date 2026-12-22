@@ -102,7 +102,7 @@ def material_record(material):
         "color": (1.0, 1.0, 1.0), "roughness": 1.0, "metallic": 0.0,
         "normal_scale": 1.0, "ao_strength": 1.0, "displacement_scale": 0.05,
         "uv_scale": (1.0, 1.0), "uv_offset": (0.0, 0.0), "flip_normal_y": False,
-        "transparent": False, "unlit": False, "opacity": 1.0,
+        "transparent": False, "unlit": False, "opacity": 1.0, "emissive": (0.0, 0.0, 0.0),
         "textures": ["", "", "", "", ""], "orm": {}, "opacity_texture": "", "base_alpha": False, "modifier": "",
     }
     if not material:
@@ -126,6 +126,10 @@ def material_record(material):
                 record["opacity"] *= float(alpha.default_value)
                 if not alpha.is_linked and record["opacity"] < 1.0:
                     record["transparent"] = True
+            emission = principled.inputs.get("Emission Color")
+            strength = principled.inputs.get("Emission Strength")
+            if emission and strength and not emission.is_linked and not strength.is_linked:
+                record["emissive"] = tuple(max(float(value), 0.0) * max(float(strength.default_value), 0.0) for value in emission.default_value[:3])
     return record
 
 
@@ -701,6 +705,7 @@ def write_material(file, record):
     write_vec3(file, record["color"])
     file.write(struct.pack("<9f", record["roughness"], record["metallic"], record["normal_scale"], record["ao_strength"], record["displacement_scale"], *record["uv_scale"], *record["uv_offset"]))
     file.write(struct.pack("<3Bf", int(record["flip_normal_y"]), int(record["transparent"]), int(record["unlit"]), record["opacity"]))
+    write_vec3(file, record["emissive"])
     for path in record["textures"]:
         write_string(file, path)
     write_string(file, record["opacity_texture"])
@@ -919,8 +924,9 @@ def mesh_payload(obj, mesh, apply_modifiers, material_records):
 
 def write_object(file, obj, parent, parameters, source):
     is_light = obj.type == "LIGHT"
+    is_probe = obj.type == "LIGHT_PROBE"
     write_string(file, obj.name)
-    file.write(struct.pack("<BI", int(is_light), len(parameters)))
+    file.write(struct.pack("<BI", 2 if is_probe else int(is_light), len(parameters)))
     for key, value in parameters:
         write_string(file, key)
         write_string(file, value)
@@ -929,6 +935,9 @@ def write_object(file, obj, parent, parameters, source):
     write_vec3(file, position)
     write_vec3(file, rotation)
     write_vec3(file, scale)
+    if is_probe:
+        file.write(struct.pack("<f", obj.data.influence_distance))
+        return
     if is_light:
         light = obj.data
         light_types = {"SUN": 0, "POINT": 1, "SPOT": 2}
@@ -936,9 +945,9 @@ def write_object(file, obj, parent, parameters, source):
         if light_type is None:
             raise ValueError("Unsupported Blender light type: " + light.type)
         color = tuple(light.color)
-        outer = math.degrees(light.spot_size) if light.type == "SPOT" else 30.0
+        outer = min(math.degrees(light.spot_size), 160.0) if light.type == "SPOT" else 30.0
         inner = outer * (1.0 - light.spot_blend) if light.type == "SPOT" else 25.0
-        file.write(struct.pack("<B3f4fBf", light_type, *color, light.energy * 2.0 ** light.exposure, light.cutoff_distance if light.type != "SUN" else 1000.0, inner, outer, int(light.use_shadow), 0.02))
+        file.write(struct.pack("<B3f4fBf", light_type, *color, light.energy * 2.0 ** light.exposure, light.cutoff_distance if light.type != "SUN" else 1000.0, inner, outer, int(light.use_shadow), light.shadow_soft_size if light.type != "SUN" else 0.0))
         return
 
     write_string(file, source)
@@ -1054,7 +1063,7 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
     max_texture_size: EnumProperty(name="Size", items=[("NONE", "None", "No size limit")] + [(str(size), str(size), f"Limit longest side to {size} pixels") for size in (4096, 2048, 1024, 512, 256, 128)], default="NONE")
 
     def execute(self, context):
-        objects = [obj for obj in context.selected_objects if obj.type in {"MESH", "LIGHT"}]
+        objects = [obj for obj in context.selected_objects if obj.type in {"MESH", "LIGHT"} or (obj.type == "LIGHT_PROBE" and obj.data.type == "SPHERE")]
         if not objects:
             self.report({"ERROR"}, "Select at least one mesh or light object")
             return {"CANCELLED"}
