@@ -922,9 +922,11 @@ def mesh_payload(obj, mesh, apply_modifiers, material_records):
     return vertices, indices, sections, material_records, bones, skin
 
 
-def write_object(file, obj, parent, parameters, source):
+def write_object(file, obj, parent, parameters, source, collider=None, apply_modifiers=False, depsgraph=None):
     is_light = obj.type == "LIGHT"
     is_probe = obj.type == "LIGHT_PROBE"
+    if collider:
+        parameters = list(parameters) + [("collider", "True")]
     write_string(file, obj.name)
     file.write(struct.pack("<BI", 2 if is_probe else int(is_light), len(parameters)))
     for key, value in parameters:
@@ -951,6 +953,8 @@ def write_object(file, obj, parent, parameters, source):
         return
 
     write_string(file, source)
+    if collider:
+        write_collider(file, obj, collider, apply_modifiers, depsgraph)
 
 
 def write_model(file, context, name, obj, export_path, texture_dir, apply_modifiers, depsgraph, maximum):
@@ -1004,43 +1008,30 @@ def write_model(file, context, name, obj, export_path, texture_dir, apply_modifi
 COLLIDER_SUFFIX = ".collider"
 
 
-def write_colliders(file, colliders, meshes, sources, apply_modifiers, depsgraph):
-    bases = {}
-    for collider in colliders:
-        base_name = collider.name[:-len(COLLIDER_SUFFIX)]
-        base = meshes.get(base_name)
-        if not base:
-            raise ValueError("Collider " + collider.name + " needs its base mesh " + base_name + " selected for export")
-        model = sources[base_name]
-        if model in bases:
-            raise ValueError("Multiple colliders for " + model + ": " + bases[model][1].name + " and " + collider.name)
-        bases[model] = (base, collider)
-    file.write(struct.pack("<I", len(bases)))
-    for model, (base, collider) in sorted(bases.items()):
-        if apply_modifiers:
-            evaluated = collider.evaluated_get(depsgraph)
-            mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
-        else:
-            evaluated = None
-            mesh = collider.data
-        try:
-            if mesh is None:
-                raise ValueError("Could not evaluate mesh: " + collider.name)
-            mesh.calc_loop_triangles()
-            matrix = base.matrix_world.inverted() @ collider.matrix_world
-            positions = [matrix @ vertex.co for vertex in mesh.vertices]
-            indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
-        finally:
-            if evaluated:
-                evaluated.to_mesh_clear()
-        if not indices:
-            raise ValueError("Collider has no triangles: " + collider.name)
-        write_string(file, model)
-        file.write(struct.pack("<I", len(positions)))
-        for position in positions:
-            write_vec3(file, position)
-        file.write(struct.pack("<I", len(indices)))
-        file.write(struct.pack("<%dI" % len(indices), *indices))
+def write_collider(file, base, collider, apply_modifiers, depsgraph):
+    if apply_modifiers:
+        evaluated = collider.evaluated_get(depsgraph)
+        mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
+    else:
+        evaluated = None
+        mesh = collider.data
+    try:
+        if mesh is None:
+            raise ValueError("Could not evaluate mesh: " + collider.name)
+        mesh.calc_loop_triangles()
+        matrix = base.matrix_world.inverted() @ collider.matrix_world
+        positions = [matrix @ vertex.co for vertex in mesh.vertices]
+        indices = [index for triangle in mesh.loop_triangles for index in triangle.vertices]
+    finally:
+        if evaluated:
+            evaluated.to_mesh_clear()
+    if not indices:
+        raise ValueError("Collider has no triangles: " + collider.name)
+    file.write(struct.pack("<I", len(positions)))
+    for position in positions:
+        write_vec3(file, position)
+    file.write(struct.pack("<I", len(indices)))
+    file.write(struct.pack("<%dI" % len(indices), *indices))
 
 
 def model_sources(objects):
@@ -1077,6 +1068,12 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
                 raise ValueError("Select at least one mesh or light object besides colliders")
             entries = export_objects(context, objects)
             meshes = {obj.name: obj for obj, _, _ in entries if obj.type == "MESH"}
+            collider_of = {}
+            for collider in colliders:
+                base_name = collider.name[:-len(COLLIDER_SUFFIX)]
+                if base_name not in meshes:
+                    raise ValueError("Collider " + collider.name + " needs its base mesh " + base_name + " selected for export")
+                collider_of[base_name] = collider
             sources, models = model_sources([obj for obj, _, _ in entries if obj.type == "MESH"])
             export_dir = os.path.dirname(os.path.abspath(self.filepath))
             skinned = [(obj, armature_for(obj)) for _, obj in models if armature_for(obj)]
@@ -1101,10 +1098,9 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
                     file.write(struct.pack("<I", len(models)))
                     for name, obj in models:
                         write_model(file, context, name, obj, self.filepath, texture_dir, self.apply_modifiers, depsgraph, maximum)
-                    write_colliders(file, colliders, meshes, sources, self.apply_modifiers, depsgraph)
                     file.write(struct.pack("<I", len(entries)))
                     for obj, parent, parameters in entries:
-                        write_object(file, obj, parent, parameters, sources[obj.name] if obj.type == "MESH" else "")
+                        write_object(file, obj, parent, parameters, sources[obj.name] if obj.type == "MESH" else "", collider_of.get(obj.name), self.apply_modifiers, depsgraph)
                 if skinned:
                     write_animations(context, character, armature, export_dir, self.animation_sample_rate)
             finally:

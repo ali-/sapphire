@@ -2564,17 +2564,6 @@ namespace Sapphire {
 				std::string name = model.name;
 				if (!ReadS3DModel(reader, model) || !models.emplace(std::move(name), std::move(model)).second) return false;
 			}
-			const auto colliderCount = reader.Count(1);
-			colliders.reserve(colliderCount);
-			for (std::uint32_t colliderIndex = 0; colliderIndex < colliderCount; ++colliderIndex) {
-				std::string name = reader.String();
-				MeshData data;
-				data.vertices.resize(reader.Count(12));
-				for (auto& vertex : data.vertices) vertex.position = reader.Vector();
-				data.indices.resize(reader.Count(4));
-				for (auto& index : data.indices) index = reader.Read<std::uint32_t>();
-				if (!reader.ok || data.indices.empty() || data.indices.size() % 3 || !data.Validate() || !models.count(name) || !colliders.emplace(std::move(name), std::move(data)).second) return false;
-			}
 			const auto objectCount = reader.Count(1);
 			if (!objectCount) return false;
 			records.reserve(objectCount);
@@ -2604,6 +2593,17 @@ namespace Sapphire {
 				if (record.type == 0) {
 					record.source = reader.String();
 					if (!models.count(record.source)) return false;
+					const auto collider = std::find_if(record.parameters.begin(), record.parameters.end(), [](const auto& parameter) { return parameter.first == "collider"; });
+					if (collider != record.parameters.end()) {
+						record.parameters.erase(collider);
+						MeshData data;
+						data.vertices.resize(reader.Count(12));
+						for (auto& vertex : data.vertices) vertex.position = reader.Vector();
+						data.indices.resize(reader.Count(4));
+						for (auto& index : data.indices) index = reader.Read<std::uint32_t>();
+						if (!reader.ok) return false;
+						if (!data.indices.empty() && data.indices.size() % 3 == 0 && data.Validate()) colliders.emplace(record.source, std::move(data));
+					}
 				}
 				else if (record.type == 1) {
 					const auto type = reader.Read<std::uint8_t>();
@@ -2616,7 +2616,6 @@ namespace Sapphire {
 				}
 				else if (record.type == 2) {
 					record.probeDistance = reader.Read<float>();
-					if (!std::isfinite(record.probeDistance) || record.probeDistance <= 0.0f) return false;
 				}
 				else return false;
 				records.push_back(std::move(record));
@@ -2967,7 +2966,7 @@ namespace Sapphire {
 				loadBoolean("renderStatic", light->renderStatic);
 				loadBoolean("castShadows", light->castShadows);
 			}
-			else {
+			else if (std::isfinite(record.probeDistance) && record.probeDistance > 0.0f) {
 				ReflectionProbe* probe = object->GetComponent<ReflectionProbe>();
 				if (!probe) probe = &object->AddComponent<ReflectionProbe>();
 				const float diameter = record.probeDistance * 2.0f;
