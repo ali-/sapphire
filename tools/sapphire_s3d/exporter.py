@@ -953,8 +953,8 @@ def write_object(file, obj, parent, parameters, source):
     write_string(file, source)
 
 
-def write_model(file, context, obj, export_path, texture_dir, apply_modifiers, depsgraph, maximum):
-    write_string(file, obj.name)
+def write_model(file, context, name, obj, export_path, texture_dir, apply_modifiers, depsgraph, maximum):
+    write_string(file, name)
     source_materials = list(obj.data.materials) or [None]
     material_records = [material_record(material) for material in source_materials]
     if apply_modifiers:
@@ -1011,14 +1011,12 @@ def write_colliders(file, colliders, meshes, sources, apply_modifiers, depsgraph
         base = meshes.get(base_name)
         if not base:
             raise ValueError("Collider " + collider.name + " needs its base mesh " + base_name + " selected for export")
-        if sources[base_name] != base_name:
-            raise ValueError("Collider " + collider.name + " must belong to the base object " + sources[base_name] + ", not an instance")
-        if base_name in bases:
-            raise ValueError("Multiple colliders for " + base_name)
-        bases[base_name] = collider
+        model = sources[base_name]
+        if model in bases:
+            raise ValueError("Multiple colliders for " + model + ": " + bases[model][1].name + " and " + collider.name)
+        bases[model] = (base, collider)
     file.write(struct.pack("<I", len(bases)))
-    for base_name, collider in sorted(bases.items()):
-        base = meshes[base_name]
+    for model, (base, collider) in sorted(bases.items()):
         if apply_modifiers:
             evaluated = collider.evaluated_get(depsgraph)
             mesh = evaluated.to_mesh(preserve_all_data_layers=False, depsgraph=depsgraph)
@@ -1037,7 +1035,7 @@ def write_colliders(file, colliders, meshes, sources, apply_modifiers, depsgraph
                 evaluated.to_mesh_clear()
         if not indices:
             raise ValueError("Collider has no triangles: " + collider.name)
-        write_string(file, base_name)
+        write_string(file, model)
         file.write(struct.pack("<I", len(positions)))
         for position in positions:
             write_vec3(file, position)
@@ -1045,9 +1043,12 @@ def write_colliders(file, colliders, meshes, sources, apply_modifiers, depsgraph
         file.write(struct.pack("<%dI" % len(indices), *indices))
 
 
-def source_name(name):
-    root, separator, suffix = name.rpartition(".")
-    return root if separator and suffix and all("0" <= digit <= "9" for digit in suffix) else name
+def model_sources(objects):
+    sources, models = {}, {}
+    for obj in objects:
+        models.setdefault(obj.data.name, obj)
+        sources[obj.name] = obj.data.name
+    return sources, list(models.items())
 
 
 class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
@@ -1076,13 +1077,9 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
                 raise ValueError("Select at least one mesh or light object besides colliders")
             entries = export_objects(context, objects)
             meshes = {obj.name: obj for obj, _, _ in entries if obj.type == "MESH"}
-            sources = {name: source_name(name) for name in meshes}
-            for name, source in sources.items():
-                if source not in meshes:
-                    raise ValueError("Missing source mesh " + source + " for " + name)
-            models = [obj for obj, _, _ in entries if obj.type == "MESH" and sources[obj.name] == obj.name]
+            sources, models = model_sources([obj for obj, _, _ in entries if obj.type == "MESH"])
             export_dir = os.path.dirname(os.path.abspath(self.filepath))
-            skinned = [(obj, armature_for(obj)) for obj in models if armature_for(obj)]
+            skinned = [(obj, armature_for(obj)) for _, obj in models if armature_for(obj)]
             if self.apply_modifiers and skinned:
                 raise ValueError("Disable Apply Modifiers to export a skinned mesh")
             if skinned:
@@ -1102,8 +1099,8 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
                 with open(self.filepath, "wb") as file:
                     file.write(b"S3D\0")
                     file.write(struct.pack("<I", len(models)))
-                    for obj in models:
-                        write_model(file, context, obj, self.filepath, texture_dir, self.apply_modifiers, depsgraph, maximum)
+                    for name, obj in models:
+                        write_model(file, context, name, obj, self.filepath, texture_dir, self.apply_modifiers, depsgraph, maximum)
                     write_colliders(file, colliders, meshes, sources, self.apply_modifiers, depsgraph)
                     file.write(struct.pack("<I", len(entries)))
                     for obj, parent, parameters in entries:

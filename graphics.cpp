@@ -2892,6 +2892,7 @@ namespace Sapphire::Graphics {
 		lightmapSampler = CreateSampler(gpuDevice, lightmapSamplerInfo);
 		SDL_GPUSamplerCreateInfo reflectionSamplerInfo = lightmapSamplerInfo;
 		reflectionSamplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+		reflectionSamplerInfo.max_lod = 1000.0f;
 		reflectionSampler = CreateSampler(gpuDevice, reflectionSamplerInfo);
 		emptyReflectionTexture = UploadReflectionCaptures({std::make_shared<ReflectionCapture>(ReflectionCapture{{}, {}, 1, 1, 0.0f, {}, std::vector<std::uint32_t>(6, 0u)})});
 		SDL_GPUSamplerCreateInfo shadowSamplerInfo = lightmapSamplerInfo;
@@ -3961,12 +3962,74 @@ namespace Sapphire::Detail {
 		return length > 1e-20f && std::isfinite(length) ? Math::Scale(value, 1.0f / length) : fallback;
 	}
 
-	bool LayoutCharts(const MeshData& data, const Math::Matrix4& model, int resolution, ChartLayout& layout) {
+	void DenoiseLighting(int resolution, float scale, const std::vector<std::int32_t>& charts, const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, std::vector<std::array<float, 3>>& irradiance, std::vector<std::array<float, 4>>& mask) {
+		using namespace Math;
+		const std::size_t texelCount = static_cast<std::size_t>(resolution) * resolution;
+		if (resolution < 1 || charts.size() != texelCount || positions.size() != texelCount || normals.size() != texelCount || irradiance.size() != texelCount || mask.size() != texelCount) return;
+		const float texelSize = std::isfinite(scale) && scale > 0.0f ? 1.0f / scale : 0.0f;
+		if (texelSize <= 0.0f) return;
+		constexpr float kernel[5] = {1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
+		constexpr float luminanceSigma = 0.35f;
+		constexpr float maskSigma = 0.25f;
+		constexpr float normalPower = 64.0f;
+		auto luminance = [](const std::array<float, 3>& color) { return 0.2126f * color[0] + 0.7152f * color[1] + 0.0722f * color[2]; };
+		std::vector<std::array<float, 3>> sourceIrradiance;
+		std::vector<std::array<float, 4>> sourceMask;
+		for (int step = 1; step <= 8; step *= 2) {
+			sourceIrradiance = irradiance;
+			sourceMask = mask;
+			const float planeSigma = texelSize * step;
+			for (int y = 0; y < resolution; ++y) {
+				for (int x = 0; x < resolution; ++x) {
+					const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
+					const std::int32_t chart = charts[texel];
+					if (chart < 0) continue;
+					const Vector3& position = positions[texel];
+					const Vector3& normal = normals[texel];
+					const float centerLuminance = luminance(sourceIrradiance[texel]);
+					std::array<float, 3> color{};
+					std::array<float, 4> visibility{};
+					float colorTotal = 0.0f, maskTotal = 0.0f;
+					for (int dy = -2; dy <= 2; ++dy) {
+						const int ny = y + dy * step;
+						if (ny < 0 || ny >= resolution) continue;
+						for (int dx = -2; dx <= 2; ++dx) {
+							const int nx = x + dx * step;
+							if (nx < 0 || nx >= resolution) continue;
+							const std::size_t neighbor = static_cast<std::size_t>(ny) * resolution + nx;
+							if (charts[neighbor] != chart) continue;
+							const float facing = std::max(Dot(normal, normals[neighbor]), 0.0f);
+							const float plane = std::abs(Dot(normal, Subtract(positions[neighbor], position)));
+							const float geometry = kernel[dx + 2] * kernel[dy + 2] * std::pow(facing, normalPower) * std::exp(-plane / planeSigma);
+							if (!(geometry > 0.0f)) continue;
+							const float neighborLuminance = luminance(sourceIrradiance[neighbor]);
+							const float colorWeight = geometry * std::exp(-std::abs(neighborLuminance - centerLuminance) / (luminanceSigma * std::max(neighborLuminance, centerLuminance) + 1e-4f));
+							float maskDifference = 0.0f;
+							for (int channel = 0; channel < 4; ++channel) maskDifference = std::max(maskDifference, std::abs(sourceMask[neighbor][channel] - sourceMask[texel][channel]));
+							const float maskWeight = geometry * std::exp(-maskDifference / maskSigma);
+							if (std::isfinite(colorWeight)) {
+								for (int channel = 0; channel < 3; ++channel) color[channel] += sourceIrradiance[neighbor][channel] * colorWeight;
+								colorTotal += colorWeight;
+							}
+							if (std::isfinite(maskWeight)) {
+								for (int channel = 0; channel < 4; ++channel) visibility[channel] += sourceMask[neighbor][channel] * maskWeight;
+								maskTotal += maskWeight;
+							}
+						}
+					}
+					if (colorTotal > 0.0f) for (int channel = 0; channel < 3; ++channel) irradiance[texel][channel] = color[channel] / colorTotal;
+					if (maskTotal > 0.0f) for (int channel = 0; channel < 4; ++channel) mask[texel][channel] = visibility[channel] / maskTotal;
+				}
+			}
+		}
+	}
+
+	bool LayoutCharts(const MeshData& data, const Math::Matrix4& model, float density, int limit, int& resolution, ChartLayout& layout) {
 		using namespace Math;
 		constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
 		constexpr int padding = 2;
 		const std::size_t triangleCount = data.indices.size() / 3;
-		if (!triangleCount || data.indices.size() % 3 || resolution < 8) return false;
+		if (!triangleCount || data.indices.size() % 3 || resolution < 8 || limit < 8) return false;
 		std::vector<Vector3> positions(data.vertices.size());
 		std::vector<std::uint32_t> welded(data.vertices.size());
 		std::unordered_map<WeldKey, std::uint32_t, WeldHash> weld;
@@ -4057,14 +4120,24 @@ namespace Sapphire::Detail {
 			}
 			return ShelfPack(sizes, resolution, resolution, false, placements, pages);
 		};
-		if (!fits(0.0)) return false;
-		double low = 0.0, high = std::sqrt(static_cast<double>(resolution) * resolution / std::max(totalArea, 1e-12));
-		for (int iteration = 0; iteration < 24; ++iteration) {
-			const double middle = (low + high) * 0.5;
-			if (fits(middle)) low = middle;
-			else high = middle;
+		double low = 0.0;
+		if (density > 0.0f) {
+			double texels = 0.0;
+			for (const auto& extent : extents) texels += (std::ceil((extent[2] - extent[0]) * density) + 1.0 + padding * 2) * (std::ceil((extent[3] - extent[1]) * density) + 1.0 + padding * 2);
+			resolution = std::clamp(static_cast<int>(std::ceil(std::sqrt(texels))), 8, limit);
+			while (!fits(density) && resolution < limit) resolution = std::min(limit, std::max(resolution + 1, static_cast<int>(std::ceil(resolution * 1.05))));
+			if (fits(density)) low = density;
 		}
-		if (!(low > 0.0) || !fits(low)) return false;
+		if (!(low > 0.0)) {
+			if (!fits(0.0)) return false;
+			double high = std::sqrt(static_cast<double>(resolution) * resolution / std::max(totalArea, 1e-12));
+			for (int iteration = 0; iteration < 24; ++iteration) {
+				const double middle = (low + high) * 0.5;
+				if (fits(middle)) low = middle;
+				else high = middle;
+			}
+			if (!(low > 0.0) || !fits(low)) return false;
+		}
 		layout.scale = static_cast<float>(low);
 		layout.rectangles.resize(chartCount);
 		for (std::size_t chart = 0; chart < chartCount; ++chart) layout.rectangles[chart] = {placements[chart][0], placements[chart][1], sizes[chart][0], sizes[chart][1]};
@@ -4121,7 +4194,6 @@ namespace Sapphire {
 				int resolution;
 				Detail::ChartLayout layout;
 				std::array<int, 3> placement{};
-				float area = 0.0f;
 			};
 			std::vector<float> positions;
 			std::vector<std::uint32_t> indices;
@@ -4177,27 +4249,18 @@ namespace Sapphire {
 				if (!lit || mesh->instanced || !object->renderStatic) continue;
 				if (object->mapResolution > 0 && (object->mapResolution < 8 || object->mapResolution > 16384)) continue;
 				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), object->mapResolution, {}};
-				if (receiver.resolution <= 0) {
-					for (std::size_t offset = 0; offset < data.indices.size(); offset += 3) {
-						const Vector3 a = TransformPoint(model, data.vertices[data.indices[offset]].position);
-						const Vector3 b = TransformPoint(model, data.vertices[data.indices[offset + 1]].position);
-						const Vector3 c = TransformPoint(model, data.vertices[data.indices[offset + 2]].position);
-						receiver.area += Length(Cross(Subtract(b, a), Subtract(c, a))) * 0.5f;
-					}
-					if (!std::isfinite(receiver.area)) receiver.area = 0.0f;
-				}
 				receivers.push_back(std::move(receiver));
 			}
 			const int automaticResolution = std::clamp(mapResolution, 8, 16384);
 			const float density = std::isfinite(mapDensity) && mapDensity > 0.0f ? mapDensity : 64.0f;
 			receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [&](Receiver& receiver) {
-				if (receiver.resolution <= 0) {
-					const double texels = std::ceil(std::sqrt(static_cast<double>(std::max(receiver.area, 0.0f))) * density);
-					receiver.resolution = static_cast<int>(std::clamp(texels, 8.0, static_cast<double>(automaticResolution)));
-				}
-				while (!Detail::LayoutCharts(*receiver.data, receiver.model, receiver.resolution, receiver.layout)) {
-					if (receiver.resolution >= 16384) return true;
-					receiver.resolution = std::min(receiver.resolution * 2, 16384);
+				const bool automatic = receiver.resolution <= 0;
+				if (automatic) receiver.resolution = 8;
+				int limit = automatic ? automaticResolution : receiver.resolution;
+				while (!Detail::LayoutCharts(*receiver.data, receiver.model, automatic ? density : 0.0f, limit, receiver.resolution, receiver.layout)) {
+					if (limit >= 16384) return true;
+					limit = std::min(limit * 2, 16384);
+					receiver.resolution = limit;
 				}
 				return false;
 			}), receivers.end());
@@ -4242,6 +4305,7 @@ namespace Sapphire {
 				std::vector<std::int32_t> texelCharts(texelCount, -1);
 				std::vector<std::array<float, 3>> irradiance(texelCount);
 				std::vector<std::array<float, 4>> mask(texelCount);
+				std::vector<Vector3> texelPositions(texelCount), texelNormals(texelCount);
 				auto flush = [&]() {
 					if (samples.empty()) return true;
 					seed = seed * 747796405u + 2891336453u;
@@ -4308,6 +4372,8 @@ namespace Sapphire {
 								sample.position[0] = position.x; sample.position[1] = position.y; sample.position[2] = position.z;
 								sample.normal[0] = normal.x; sample.normal[1] = normal.y; sample.normal[2] = normal.z;
 								texelCharts[texel] = static_cast<std::int32_t>(layout.charts[triangle]);
+								texelPositions[texel] = position;
+								texelNormals[texel] = normal;
 								samples.push_back(sample);
 								targets.push_back(texel);
 								if (samples.size() == batchSize && !flush()) return false;
@@ -4316,6 +4382,7 @@ namespace Sapphire {
 					}
 				}
 				if (!flush()) return false;
+				Detail::DenoiseLighting(resolution, layout.scale, texelCharts, texelPositions, texelNormals, irradiance, mask);
 				for (int iteration = 0; iteration < 4; ++iteration) {
 					std::vector<std::pair<std::size_t, std::int32_t>> filled;
 					for (int y = 0; y < resolution; ++y) {
@@ -4346,24 +4413,6 @@ namespace Sapphire {
 					}
 					if (filled.empty()) break;
 					for (const auto& [texel, chart] : filled) texelCharts[texel] = chart;
-				}
-				const auto source = irradiance;
-				for (int y = 0; y < resolution; ++y) {
-					for (int x = 0; x < resolution; ++x) {
-						const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
-						if (texelCharts[texel] < 0) continue;
-						std::array<float, 3> color{};
-						int count = 0;
-						for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
-							const int nx = x + dx, ny = y + dy;
-							if (nx < 0 || ny < 0 || nx >= resolution || ny >= resolution) continue;
-							const std::size_t neighbor = static_cast<std::size_t>(ny) * resolution + nx;
-							if (texelCharts[neighbor] != texelCharts[texel]) continue;
-							for (int channel = 0; channel < 3; ++channel) color[channel] += source[neighbor][channel];
-							++count;
-						}
-						for (int channel = 0; channel < 3; ++channel) irradiance[texel][channel] = color[channel] / count;
-					}
 				}
 				auto& page = *pages[receiver.placement[2]];
 				for (int y = 0; y < resolution; ++y) {
@@ -4439,18 +4488,20 @@ namespace Sapphire {
 					total += weight;
 				}
 				capture->brightness = total > 0.0 && std::isfinite(weighted) ? static_cast<float>(weighted / total) : 0.0f;
-				std::array<double, 12> harmonics{};
-				for (std::size_t texel = 0; texel < radiance.size(); ++texel) {
-					const int face = static_cast<int>(texel / faceTexels);
-					const float u = (static_cast<int>(texel % captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
-					const float v = (static_cast<int>(texel % faceTexels / captureResolution) + 0.5f) / captureResolution * 2.0f - 1.0f;
-					const Vector3 direction = Detail::CubeDirection(face, u, v);
-					const double angle = 4.0 / (static_cast<double>(captureResolution) * captureResolution * std::pow(1.0 + u * u + v * v, 1.5));
-					const double basis[4] = {0.282095, 0.488603 * direction.x, 0.488603 * direction.y, 0.488603 * direction.z};
-					for (int term = 0; term < 4; ++term) for (int channel = 0; channel < 3; ++channel) harmonics[term * 3 + channel] += radiance[texel][channel] * basis[term] * angle;
+				SurfaceSample axes[6]{};
+				LightingResult axisLight[6]{};
+				for (int axis = 0; axis < 6; ++axis) {
+					axes[axis].position[0] = center.x; axes[axis].position[1] = center.y; axes[axis].position[2] = center.z;
+					axes[axis].normal[axis / 2] = axis % 2 ? -1.0f : 1.0f;
 				}
-				for (int channel = 0; channel < 3; ++channel) capture->irradiance[channel] = static_cast<float>(harmonics[channel] * 0.282095);
-				for (int term = 1; term < 4; ++term) for (int channel = 0; channel < 3; ++channel) capture->irradiance[term * 3 + channel] = static_cast<float>(harmonics[term * 3 + channel] * 0.488603 * 2.0 / 3.0);
+				seed = seed * 747796405u + 2891336453u;
+				if (!TraceLighting(context.get(), geometry.get(), axes, 6, triangles.data(), triangles.size(), lights.data(), lights.size(), 1024, seed, axisLight)) return false;
+				for (int channel = 0; channel < 3; ++channel) {
+					float mean = 0.0f;
+					for (int axis = 0; axis < 6; ++axis) mean += axisLight[axis].radiance[channel] / 6.0f;
+					capture->irradiance[channel] = mean;
+					for (int axis = 0; axis < 3; ++axis) capture->irradiance[(axis + 1) * 3 + channel] = (axisLight[axis * 2].radiance[channel] - axisLight[axis * 2 + 1].radiance[channel]) * 0.5f;
+				}
 				for (auto& value : capture->irradiance) if (!std::isfinite(value)) value = 0.0f;
 				capture->texels = Detail::PrefilterCapture(radiance, captureResolution, captureLevels);
 				captures.push_back(std::move(capture));
