@@ -2952,17 +2952,17 @@ namespace Sapphire::Graphics {
 		pendingDirtyCells.clear();
 	}
 
-	std::filesystem::path LightingFile() { return ResourceDirectory() / "lighting.sbl"; }
+	std::filesystem::path LightingFile(const Scene& scene) { return ResourceDirectory() / "lighting" / (scene.name + ".sbl"); }
 
 	void BakeLighting(Scene& scene) {
-		if (scene.BakeLighting(LightingFile())) return;
+		if (scene.BakeLighting(LightingFile(scene))) return;
 		std::error_code error;
-		std::filesystem::remove(LightingFile(), error);
+		std::filesystem::remove(LightingFile(scene), error);
 		SDL_Log("Baked lighting unavailable for this scene");
 	}
 
 	void PrepareScene(Scene& scene) {
-		if (!scene.ValidateLighting()) scene.LoadLighting(LightingFile());
+		if (!scene.ValidateLighting()) scene.LoadLighting(LightingFile(scene));
 		ReleaseSceneResources();
 		UpdateSceneResources(scene);
 		auto warm = [](Mesh& mesh) {
@@ -3659,7 +3659,7 @@ namespace Sapphire::Detail {
 
 	std::uint64_t LightingFingerprint(Scene& scene) {
 		LightingHasher hash;
-		hash.Value(std::uint32_t{8});
+		hash.Value(std::uint32_t{9});
 		hash.Value(scene.mapResolution);
 		hash.Value(scene.mapDensity);
 		hash.Value(scene.reflectionResolution);
@@ -3722,6 +3722,8 @@ namespace Sapphire::Detail {
 
 	bool SaveLighting(const std::filesystem::path& path, std::uint64_t fingerprint, const std::vector<std::shared_ptr<LightingPage>>& pages, const std::vector<std::pair<std::uint32_t, std::shared_ptr<BakedLighting>>>& receivers, const std::vector<std::shared_ptr<const ReflectionCapture>>& captures) {
 		try {
+			std::error_code directoryError;
+			std::filesystem::create_directories(path.parent_path(), directoryError);
 			std::filesystem::path pending = path;
 			pending += ".pending";
 			{
@@ -3967,66 +3969,78 @@ namespace Sapphire::Detail {
 		return length > 1e-20f && std::isfinite(length) ? Math::Scale(value, 1.0f / length) : fallback;
 	}
 
-	void DenoiseLighting(int width, int height, float scale, const std::vector<std::int32_t>& charts, const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, std::vector<std::array<float, 3>>& irradiance, std::vector<std::array<float, 4>>& mask) {
+	struct IndirectTexel {
+		std::uint32_t receiver = 0;
+		std::uint32_t texel = 0;
+		Vector3 position;
+		Vector3 normal;
+		float radius = 0.0f;
+		std::array<float, 3> indirect{};
+	};
+
+	std::vector<std::array<float, 3>> FilterIndirect(const std::vector<IndirectTexel>& texels) {
 		using namespace Math;
-		const std::size_t texelCount = static_cast<std::size_t>(width) * height;
-		if (width < 1 || height < 1 || charts.size() != texelCount || positions.size() != texelCount || normals.size() != texelCount || irradiance.size() != texelCount || mask.size() != texelCount) return;
-		const float texelSize = std::isfinite(scale) && scale > 0.0f ? 1.0f / scale : 0.0f;
-		if (texelSize <= 0.0f) return;
-		constexpr float kernel[5] = {1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
-		constexpr float luminanceSigma = 0.35f;
-		constexpr float maskSigma = 0.25f;
-		constexpr float normalPower = 64.0f;
-		auto luminance = [](const std::array<float, 3>& color) { return 0.2126f * color[0] + 0.7152f * color[1] + 0.0722f * color[2]; };
-		std::vector<std::array<float, 3>> sourceIrradiance;
-		std::vector<std::array<float, 4>> sourceMask;
-		for (int step = 1; step <= 8; step *= 2) {
-			sourceIrradiance = irradiance;
-			sourceMask = mask;
-			const float planeSigma = texelSize * step;
-			for (int y = 0; y < height; ++y) {
-				for (int x = 0; x < width; ++x) {
-					const std::size_t texel = static_cast<std::size_t>(y) * width + x;
-					const std::int32_t chart = charts[texel];
-					if (chart < 0) continue;
-					const Vector3& position = positions[texel];
-					const Vector3& normal = normals[texel];
-					const float centerLuminance = luminance(sourceIrradiance[texel]);
-					std::array<float, 3> color{};
-					std::array<float, 4> visibility{};
-					float colorTotal = 0.0f, maskTotal = 0.0f;
-					for (int dy = -2; dy <= 2; ++dy) {
-						const int ny = y + dy * step;
-						if (ny < 0 || ny >= height) continue;
-						for (int dx = -2; dx <= 2; ++dx) {
-							const int nx = x + dx * step;
-							if (nx < 0 || nx >= width) continue;
-							const std::size_t neighbor = static_cast<std::size_t>(ny) * width + nx;
-							if (charts[neighbor] != chart) continue;
-							const float facing = std::max(Dot(normal, normals[neighbor]), 0.0f);
-							const float plane = std::abs(Dot(normal, Subtract(positions[neighbor], position)));
-							const float geometry = kernel[dx + 2] * kernel[dy + 2] * std::pow(facing, normalPower) * std::exp(-plane / planeSigma);
-							if (!(geometry > 0.0f)) continue;
-							const float neighborLuminance = luminance(sourceIrradiance[neighbor]);
-							const float colorWeight = geometry * std::exp(-std::abs(neighborLuminance - centerLuminance) / (luminanceSigma * std::max(neighborLuminance, centerLuminance) + 1e-4f));
-							float maskDifference = 0.0f;
-							for (int channel = 0; channel < 4; ++channel) maskDifference = std::max(maskDifference, std::abs(sourceMask[neighbor][channel] - sourceMask[texel][channel]));
-							const float maskWeight = geometry * std::exp(-maskDifference / maskSigma);
-							if (std::isfinite(colorWeight)) {
-								for (int channel = 0; channel < 3; ++channel) color[channel] += sourceIrradiance[neighbor][channel] * colorWeight;
-								colorTotal += colorWeight;
-							}
-							if (std::isfinite(maskWeight)) {
-								for (int channel = 0; channel < 4; ++channel) visibility[channel] += sourceMask[neighbor][channel] * maskWeight;
-								maskTotal += maskWeight;
-							}
-						}
-					}
-					if (colorTotal > 0.0f) for (int channel = 0; channel < 3; ++channel) irradiance[texel][channel] = color[channel] / colorTotal;
-					if (maskTotal > 0.0f) for (int channel = 0; channel < 4; ++channel) mask[texel][channel] = visibility[channel] / maskTotal;
-				}
-			}
+		std::vector<std::array<float, 3>> filtered(texels.size());
+		float cell = 0.0f;
+		for (const auto& texel : texels) if (std::isfinite(texel.radius)) cell = std::max(cell, texel.radius);
+		if (!(cell > 0.0f)) {
+			for (std::size_t index = 0; index < texels.size(); ++index) filtered[index] = texels[index].indirect;
+			return filtered;
 		}
+		auto coordinate = [&](float value) { return std::isfinite(value) ? static_cast<std::int64_t>(std::floor(value / cell)) : 0; };
+		auto key = [](std::int64_t x, std::int64_t y, std::int64_t z) { return (static_cast<std::uint64_t>(x & 0x1FFFFF) << 42) | (static_cast<std::uint64_t>(y & 0x1FFFFF) << 21) | static_cast<std::uint64_t>(z & 0x1FFFFF); };
+		std::vector<std::pair<std::uint64_t, std::uint32_t>> order(texels.size());
+		for (std::size_t index = 0; index < texels.size(); ++index) order[index] = {key(coordinate(texels[index].position.x), coordinate(texels[index].position.y), coordinate(texels[index].position.z)), static_cast<std::uint32_t>(index)};
+		std::sort(order.begin(), order.end());
+		std::unordered_map<std::uint64_t, std::array<std::size_t, 2>> ranges;
+		ranges.reserve(order.size() / 8 + 1);
+		for (std::size_t start = 0; start < order.size();) {
+			std::size_t end = start;
+			while (end < order.size() && order[end].first == order[start].first) ++end;
+			ranges.emplace(order[start].first, std::array<std::size_t, 2>{start, end});
+			start = end;
+		}
+		std::vector<std::array<std::size_t, 2>> neighbors;
+		for (std::size_t start = 0; start < order.size();) {
+			const std::size_t end = ranges[order[start].first][1];
+			const auto& first = texels[order[start].second].position;
+			const std::int64_t cx = coordinate(first.x), cy = coordinate(first.y), cz = coordinate(first.z);
+			neighbors.clear();
+			for (std::int64_t dz = -1; dz <= 1; ++dz) for (std::int64_t dy = -1; dy <= 1; ++dy) for (std::int64_t dx = -1; dx <= 1; ++dx) {
+				const auto found = ranges.find(key(cx + dx, cy + dy, cz + dz));
+				if (found != ranges.end()) neighbors.push_back(found->second);
+			}
+			for (std::size_t entry = start; entry < end; ++entry) {
+				const auto& center = texels[order[entry].second];
+				auto& result = filtered[order[entry].second];
+				result = center.indirect;
+				if (!(center.radius > 0.0f) || !std::isfinite(center.radius)) continue;
+				const float radiusSquared = center.radius * center.radius;
+				const float falloff = 2.0f / radiusSquared;
+				const float plane = 4.0f / center.radius;
+				double sum[3]{}, total = 0.0;
+				for (const auto& range : neighbors) {
+					for (std::size_t other = range[0]; other < range[1]; ++other) {
+						const auto& sample = texels[order[other].second];
+						const Vector3 offset = Subtract(sample.position, center.position);
+						const float distanceSquared = Dot(offset, offset);
+						if (distanceSquared > radiusSquared) continue;
+						float facing = Dot(center.normal, sample.normal);
+						if (facing <= 0.0f) continue;
+						facing *= facing;
+						facing *= facing;
+						facing *= facing;
+						const float weight = std::exp(-distanceSquared * falloff - std::abs(Dot(center.normal, offset)) * plane) * facing;
+						if (!(weight > 0.0f) || !std::isfinite(weight)) continue;
+						for (int channel = 0; channel < 3; ++channel) sum[channel] += static_cast<double>(weight) * sample.indirect[channel];
+						total += weight;
+					}
+				}
+				if (total > 0.0) for (int channel = 0; channel < 3; ++channel) result[channel] = static_cast<float>(sum[channel] / total);
+			}
+			start = end;
+		}
+		return filtered;
 	}
 
 	bool LayoutCharts(const MeshData& data, const Math::Matrix4& model, float density, int limit, int& width, int& height, ChartLayout& layout) {
@@ -4318,28 +4332,45 @@ namespace Sapphire {
 			targets.reserve(batchSize);
 			std::uint32_t seed = 0x9E3779B9u;
 			std::vector<std::pair<Object*, std::shared_ptr<BakedLighting>>> completed;
-			for (auto& receiver : receivers) {
+			struct ReceiverTexels {
+				std::vector<std::int32_t> charts;
+				std::vector<std::array<float, 3>> irradiance;
+				std::vector<std::array<float, 4>> mask;
+			};
+			constexpr float indirectRadius = 6.0f;
+			std::vector<ReceiverTexels> baked(receivers.size());
+			std::vector<Detail::IndirectTexel> indirectTexels;
+			auto flush = [&]() {
+				if (samples.empty()) return true;
+				seed = seed * 747796405u + 2891336453u;
+				if (!TraceLighting(context.get(), geometry.get(), samples.data(), samples.size(), triangles.data(), triangles.size(), lights.data(), lights.size(), 128, seed, results.data())) return false;
+				for (std::size_t sample = 0; sample < samples.size(); ++sample) {
+					auto& entry = indirectTexels[targets[sample]];
+					auto& texels = baked[entry.receiver];
+					for (int channel = 0; channel < 3; ++channel) {
+						const float indirect = std::isfinite(results[sample].indirect[channel]) ? std::max(results[sample].indirect[channel], 0.0f) : 0.0f;
+						const float total = std::isfinite(results[sample].radiance[channel]) ? results[sample].radiance[channel] : 0.0f;
+						texels.irradiance[entry.texel][channel] = std::max(total - indirect, 0.0f);
+						entry.indirect[channel] = indirect;
+					}
+					for (int channel = 0; channel < 4; ++channel) texels.mask[entry.texel][channel] = results[sample].mask[channel];
+				}
+				samples.clear();
+				targets.clear();
+				return true;
+			};
+			for (std::size_t receiverIndex = 0; receiverIndex < receivers.size(); ++receiverIndex) {
+				const auto& receiver = receivers[receiverIndex];
 				const int width = receiver.width, height = receiver.height;
 				const std::size_t texelCount = static_cast<std::size_t>(width) * height;
-				std::vector<std::int32_t> texelCharts(texelCount, -1);
-				std::vector<std::array<float, 3>> irradiance(texelCount);
-				std::vector<std::array<float, 4>> mask(texelCount);
-				std::vector<Vector3> texelPositions(texelCount), texelNormals(texelCount);
-				auto flush = [&]() {
-					if (samples.empty()) return true;
-					seed = seed * 747796405u + 2891336453u;
-					if (!TraceLighting(context.get(), geometry.get(), samples.data(), samples.size(), triangles.data(), triangles.size(), lights.data(), lights.size(), 128, seed, results.data())) return false;
-					for (std::size_t sample = 0; sample < samples.size(); ++sample) {
-						for (int channel = 0; channel < 3; ++channel) irradiance[targets[sample]][channel] = results[sample].radiance[channel];
-						for (int channel = 0; channel < 4; ++channel) mask[targets[sample]][channel] = results[sample].mask[channel];
-					}
-					samples.clear();
-					targets.clear();
-					return true;
-				};
+				auto& texels = baked[receiverIndex];
+				texels.charts.assign(texelCount, -1);
+				texels.irradiance.assign(texelCount, {});
+				texels.mask.assign(texelCount, {});
 				const auto& data = *receiver.data;
 				const auto& layout = receiver.layout;
 				const float offset = std::min(0.25f / layout.scale, 0.02f);
+				const float radius = indirectRadius / layout.scale;
 				for (int pass = 0; pass < 2; ++pass) {
 					for (std::size_t triangle = 0; triangle < data.indices.size() / 3; ++triangle) {
 						const auto& c0 = layout.corners[triangle * 3];
@@ -4364,7 +4395,7 @@ namespace Sapphire {
 						for (int y = minimumY; y <= maximumY; ++y) {
 							for (int x = minimumX; x <= maximumX; ++x) {
 								const std::size_t texel = static_cast<std::size_t>(y) * width + x;
-								if (texelCharts[texel] >= 0) continue;
+								if (texels.charts[texel] >= 0) continue;
 								const float px = x + 0.5f, py = y + 0.5f;
 								float weights[3] = {edge(c1, c2, px, py) / area, edge(c2, c0, px, py) / area, edge(c0, c1, px, py) / area};
 								bool inside = true;
@@ -4390,18 +4421,30 @@ namespace Sapphire {
 								SurfaceSample sample{};
 								sample.position[0] = position.x; sample.position[1] = position.y; sample.position[2] = position.z;
 								sample.normal[0] = normal.x; sample.normal[1] = normal.y; sample.normal[2] = normal.z;
-								texelCharts[texel] = static_cast<std::int32_t>(layout.charts[triangle]);
-								texelPositions[texel] = position;
-								texelNormals[texel] = normal;
+								texels.charts[texel] = static_cast<std::int32_t>(layout.charts[triangle]);
+								indirectTexels.push_back({static_cast<std::uint32_t>(receiverIndex), static_cast<std::uint32_t>(texel), position, normal, radius, {}});
 								samples.push_back(sample);
-								targets.push_back(texel);
+								targets.push_back(indirectTexels.size() - 1);
 								if (samples.size() == batchSize && !flush()) return false;
 							}
 						}
 					}
 				}
-				if (!flush()) return false;
-				Detail::DenoiseLighting(width, height, layout.scale, texelCharts, texelPositions, texelNormals, irradiance, mask);
+			}
+			if (!flush()) return false;
+			const auto filtered = Detail::FilterIndirect(indirectTexels);
+			for (std::size_t index = 0; index < indirectTexels.size(); ++index) {
+				auto& target = baked[indirectTexels[index].receiver].irradiance[indirectTexels[index].texel];
+				for (int channel = 0; channel < 3; ++channel) target[channel] += filtered[index][channel];
+			}
+			std::vector<Detail::IndirectTexel>().swap(indirectTexels);
+			for (std::size_t receiverIndex = 0; receiverIndex < receivers.size(); ++receiverIndex) {
+				const auto& receiver = receivers[receiverIndex];
+				const auto& layout = receiver.layout;
+				const int width = receiver.width, height = receiver.height;
+				auto& texelCharts = baked[receiverIndex].charts;
+				auto& irradiance = baked[receiverIndex].irradiance;
+				auto& mask = baked[receiverIndex].mask;
 				for (int iteration = 0; iteration < 4; ++iteration) {
 					std::vector<std::pair<std::size_t, std::int32_t>> filled;
 					for (int y = 0; y < height; ++y) {
@@ -4444,6 +4487,7 @@ namespace Sapphire {
 						page.shadowMask[target] = packed;
 					}
 				}
+				baked[receiverIndex] = {};
 				auto bake = std::make_shared<BakedLighting>();
 				bake->page = pages[receiver.placement[2]];
 				bake->triangleUVs.resize(layout.corners.size());

@@ -178,6 +178,7 @@ namespace Sapphire::Graphics::RayTracing {
 	struct LightingResult {
 		float radiance[4];
 		float mask[4];
+		float indirect[4];
 	};
 
 	inline const char* lightingShaderSource = R"(
@@ -188,7 +189,7 @@ namespace Sapphire::Graphics::RayTracing {
 	struct Surface { float4 position; float4 normal; };
 	struct Triangle { float4 normal; float4 diffuse; float4 parameters; float4 emission; };
 	struct Light { float4 positionRange; float4 directionType; float4 colorIntensity; float4 shape; uint4 flags; };
-	struct Result { float4 radiance; float4 mask; };
+	struct Result { float4 radiance; float4 mask; float4 indirect; };
 	struct Parameters { uint lightCount; uint samples; uint seed; uint triangleCount; };
 	float Random(thread uint& state) {
 		state = state * 747796405u + 2891336453u;
@@ -201,7 +202,7 @@ namespace Sapphire::Graphics::RayTracing {
 		float3 tangent = normalize(cross(abs(n.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), n));
 		return tangent * (r * cos(a)) + cross(n,tangent) * (r * sin(a)) + n * sqrt(max(0.0,1.0-r*r));
 	}
-	float3 Direct(float3 position, float3 normal, device const Light* lights, uint lightCount, instance_acceleration_structure geometry, thread uint& state, thread float4& mask, bool primary) {
+	float3 Direct(float3 position, float3 normal, device const Light* lights, uint lightCount, instance_acceleration_structure geometry, thread uint& state, thread float4& mask, bool primary, float2 stratum) {
 		float3 result = 0.0;
 		float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
 		for (uint index = 0; index < lightCount; ++index) {
@@ -225,8 +226,8 @@ namespace Sapphire::Graphics::RayTracing {
 			if (cosine <= 0.0 || attenuation <= 0.0) continue;
 			if (light.shape.w > 0.5) {
 				float3 axis = normalize(cross(abs(direction.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), direction));
-				float angle = 6.28318530718 * Random(state);
-				float radius = sqrt(Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
+				float angle = 6.28318530718 * (primary ? stratum.x : Random(state));
+				float radius = sqrt(primary ? stratum.y : Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
 				float3 disk = axis * (radius * cos(angle)) + cross(direction, axis) * (radius * sin(angle));
 				ray shadow;
 				shadow.origin = position + normal * epsilon;
@@ -245,7 +246,9 @@ namespace Sapphire::Graphics::RayTracing {
 	kernel void traceLighting(device const Surface* surfaces [[buffer(0)]], device Result* output [[buffer(1)]], instance_acceleration_structure geometry [[buffer(2)]], device const Triangle* triangles [[buffer(3)]], device const Light* lights [[buffer(4)]], constant Parameters& parameters [[buffer(5)]], uint index [[thread_position_in_grid]]) {
 		uint state = (index + 1u) * 9781u ^ parameters.seed;
 		float3 accumulated = 0.0;
+		float3 direct = 0.0;
 		float4 mask = 0.0;
+		float2 rotation = float2(Random(state), Random(state));
 		float3 startPosition = surfaces[index].position.xyz;
 		float3 startNormal = normalize(surfaces[index].normal.xyz);
 		bool capture = surfaces[index].position.w > 0.5;
@@ -262,6 +265,7 @@ namespace Sapphire::Graphics::RayTracing {
 			if (viewHit.type == intersection_type::none || viewHit.primitive_id >= parameters.triangleCount) {
 				output[index].radiance = float4(0.0);
 				output[index].mask = float4(0.0);
+				output[index].indirect = float4(0.0);
 				return;
 			}
 			capturePrimitive = viewHit.primitive_id;
@@ -273,8 +277,10 @@ namespace Sapphire::Graphics::RayTracing {
 			float3 position = startPosition;
 			float3 normal = startNormal;
 			float3 throughput = 1.0;
+			float2 stratum = fract(rotation + float(sample) * float2(0.7548776662, 0.5698402910));
 			for (uint bounce = 0; bounce < 4; ++bounce) {
-				if (bounce || !indirect) accumulated += throughput * Direct(position, normal, lights, parameters.lightCount, geometry, state, mask, bounce == 0);
+				if (bounce) accumulated += throughput * Direct(position, normal, lights, parameters.lightCount, geometry, state, mask, false, stratum);
+				else if (!indirect) direct += Direct(position, normal, lights, parameters.lightCount, geometry, state, mask, true, stratum);
 				if (bounce == 3) break;
 				float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
 				ray path;
@@ -296,7 +302,8 @@ namespace Sapphire::Graphics::RayTracing {
 				if (max(throughput.x, max(throughput.y, throughput.z)) <= 0.0) break;
 			}
 		}
-		output[index].radiance = float4(accumulated / float(parameters.samples), 1.0);
+		output[index].radiance = float4((direct + accumulated) / float(parameters.samples), 1.0);
+		output[index].indirect = float4(accumulated / float(parameters.samples), 0.0);
 		output[index].mask = capture ? float4(as_type<float>(capturePrimitive), 1.0, 0.0, 0.0) : mask / float(parameters.samples);
 	}
 	)";

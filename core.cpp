@@ -1853,11 +1853,13 @@ namespace Sapphire {
 
 	class Scene {
 		public:
+			explicit Scene(std::string name) : name(std::move(name)) {}
 			bool ValidateLighting();
 			int LightingChannel(const Object* object) const {
 				const auto found = lightingChannels.find(object);
 				return found == lightingChannels.end() ? -2 : found->second;
 			}
+			std::string name;
 			Camera* activeCamera = nullptr;
 			Object* soundListener = nullptr;
 			Vector3 gravity{0.0f, 0.0f, -9.81f};

@@ -269,6 +269,7 @@ namespace Sapphire::Graphics::RayTracing {
 	struct LightingResult {
 		float radiance[4];
 		float mask[4];
+		float indirect[4];
 	};
 
 	bool TraceLighting(Context* context, Geometry* geometry, const SurfaceSample* surfaces, std::size_t count, const TriangleSurface* triangles, std::size_t triangleCount, const TraceLight* lights, std::size_t lightCount, std::uint32_t samples, std::uint32_t seed, LightingResult* output) {
@@ -279,7 +280,7 @@ namespace Sapphire::Graphics::RayTracing {
 				struct Surface { float4 position; float4 normal; };
 				struct Triangle { float4 normal; float4 diffuse; float4 parameters; float4 emission; };
 				struct Light { float4 positionRange; float4 directionType; float4 colorIntensity; float4 shape; uint4 flags; };
-				struct Result { float4 radiance; float4 mask; };
+				struct Result { float4 radiance; float4 mask; float4 indirect; };
 				StructuredBuffer<Surface> surfaces : register(t0);
 				RaytracingAccelerationStructure geometry : register(t1);
 				StructuredBuffer<Triangle> triangles : register(t2);
@@ -311,7 +312,7 @@ namespace Sapphire::Graphics::RayTracing {
 					primitive = hit ? query.CommittedPrimitiveIndex() : 0xffffffffu;
 					return hit;
 				}
-				float3 Direct(float3 position, float3 normal, inout uint state, inout float4 mask, bool primary) {
+				float3 Direct(float3 position, float3 normal, inout uint state, inout float4 mask, bool primary, float2 stratum) {
 					float3 result = 0.0;
 					float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
 					for (uint index = 0; index < lightCount; ++index) {
@@ -335,8 +336,8 @@ namespace Sapphire::Graphics::RayTracing {
 						if (cosine <= 0.0 || attenuation <= 0.0) continue;
 						if (light.shape.w > 0.5) {
 							float3 axis = normalize(cross(abs(direction.z) < 0.999 ? float3(0,0,1) : float3(0,1,0), direction));
-							float angle = 6.28318530718 * Random(state);
-							float radius = sqrt(Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
+							float angle = 6.28318530718 * (primary ? stratum.x : Random(state));
+							float radius = sqrt(primary ? stratum.y : Random(state)) * (directional ? 0.00471238898 : max(light.shape.x, 0.0));
 							float3 disk = axis * (radius * cos(angle)) + cross(direction, axis) * (radius * sin(angle));
 							float hitDistance;
 							uint primitive;
@@ -352,7 +353,9 @@ namespace Sapphire::Graphics::RayTracing {
 					if (index >= surfaceCount) return;
 					uint state = (index + 1u) * 9781u ^ seed;
 					float3 accumulated = 0.0;
+					float3 direct = 0.0;
 					float4 mask = 0.0;
+					float2 rotation = float2(Random(state), Random(state));
 					float3 startPosition = surfaces[index].position.xyz;
 					float3 startNormal = normalize(surfaces[index].normal.xyz);
 					bool capture = surfaces[index].position.w > 0.5;
@@ -364,6 +367,7 @@ namespace Sapphire::Graphics::RayTracing {
 							Result missed;
 							missed.radiance = 0.0;
 							missed.mask = 0.0;
+							missed.indirect = 0.0;
 							output[index] = missed;
 							return;
 						}
@@ -375,8 +379,10 @@ namespace Sapphire::Graphics::RayTracing {
 						float3 position = startPosition;
 						float3 normal = startNormal;
 						float3 throughput = 1.0;
+						float2 stratum = frac(rotation + float(sampleIndex) * float2(0.7548776662, 0.5698402910));
 						for (uint bounce = 0; bounce < 4; ++bounce) {
-							if (bounce || !indirect) accumulated += throughput * Direct(position, normal, state, mask, bounce == 0);
+							if (bounce) accumulated += throughput * Direct(position, normal, state, mask, false, stratum);
+							else if (!indirect) direct += Direct(position, normal, state, mask, true, stratum);
 							if (bounce == 3) break;
 							float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
 							float3 origin = position + normal * epsilon;
@@ -396,7 +402,8 @@ namespace Sapphire::Graphics::RayTracing {
 						}
 					}
 					Result result;
-					result.radiance = float4(accumulated / float(sampleCount), 1.0);
+					result.radiance = float4((direct + accumulated) / float(sampleCount), 1.0);
+					result.indirect = float4(accumulated / float(sampleCount), 0.0);
 					result.mask = capture ? float4(asfloat(capturePrimitive), 1.0, 0.0, 0.0) : mask / float(sampleCount);
 					output[index] = result;
 				}
