@@ -2201,7 +2201,7 @@ namespace Sapphire::Graphics {
 				bool shadowed = light.shape.w > 0.5;
 				if (bakedLight && shadowed && light.flags.z > 3u) continue;
 				LightTerm term = EvaluateLightTerm(light, position);
-				if (term.attenuation <= 0.0 || dot(geometricNormal, term.direction) <= 0.0 || dot(normal, term.direction) <= 0.0) continue;
+				if (term.attenuation <= 0.0 || dot(normal, term.direction) <= 0.0) continue;
 				float staticVisibility = bakedLight && shadowed ? shadowMask[min(light.flags.z, 3u)] : 1.0;
 				float dynamicVisibility = 1.0;
 				if (shadowed && light.flags.y != 0xFFFFFFFFu) {
