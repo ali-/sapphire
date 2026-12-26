@@ -1091,7 +1091,7 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
             try:
                 settings.file_format = "PNG"
                 settings.color_depth = "8"
-                settings.compression = 0
+                settings.compression = 100
                 maximum = 0 if self.max_texture_size == "NONE" else int(self.max_texture_size)
                 with open(self.filepath, "wb") as file:
                     file.write(b"S3D\0")

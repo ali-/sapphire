@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(sapphire LANGUAGES CXX)
 
+get_property(_sapphire_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT _sapphire_multi_config AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(WIN32)
     set(_sapphire_default_backend directx)
 elseif(APPLE)

@@ -356,6 +356,7 @@ namespace Sapphire::Graphics::RayTracing {
 					float3 startPosition = surfaces[index].position.xyz;
 					float3 startNormal = normalize(surfaces[index].normal.xyz);
 					bool capture = surfaces[index].position.w > 0.5;
+					bool indirect = surfaces[index].normal.w > 0.5;
 					uint capturePrimitive = 0u;
 					if (capture) {
 						float viewDistance;
@@ -375,7 +376,7 @@ namespace Sapphire::Graphics::RayTracing {
 						float3 normal = startNormal;
 						float3 throughput = 1.0;
 						for (uint bounce = 0; bounce < 4; ++bounce) {
-							accumulated += throughput * Direct(position, normal, state, mask, bounce == 0);
+							if (bounce || !indirect) accumulated += throughput * Direct(position, normal, state, mask, bounce == 0);
 							if (bounce == 3) break;
 							float epsilon = max(0.000001, max(abs(position.x), max(abs(position.y), abs(position.z))) * 0.00000024);
 							float3 origin = position + normal * epsilon;
@@ -954,10 +955,10 @@ namespace Sapphire::Graphics::Shaders {
 		if (dot(geometricNormal, normal) < 0.0) geometricNormal = -geometricNormal;
 		float4 shadowMask = float4(1.0, 1.0, 1.0, 1.0);
 		if (baked) {
-			color += DiffuseColor(albedo, metallic) * bakedLight;
+			color += DiffuseColor(albedo, metallic) * bakedLight * ao;
 			shadowMask = shadowMaskMap.SampleLevel(lightingSampler, input.lightingUV, 0.0);
 		}
-		else if (probed) color += DiffuseColor(albedo, metallic) * probeLight;
+		else if (probed) color += DiffuseColor(albedo, metallic) * probeLight * ao;
 		bool tiled = frame.lightTiles.z != 0u;
 		uint tile = tiled ? min(uint(input.position.y) / frame.lightTiles.w, frame.lightTiles.y - 1u) * frame.lightTiles.x + min(uint(input.position.x) / frame.lightTiles.w, frame.lightTiles.x - 1u) : 0u;
 		uint lightOffset = tiled ? lightTiles[tile * 2u] : 0u;

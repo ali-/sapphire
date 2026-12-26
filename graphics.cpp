@@ -325,8 +325,6 @@ namespace Sapphire::Graphics {
 		SDL_GPUDevice* gpuDevice = nullptr;
 		constexpr Uint32 noShadowLayer = 0xFFFFFFFFu;
 		constexpr Uint32 cascadeCount = 3;
-		constexpr Uint32 cascadeResolution = 2048;
-		constexpr Uint32 localShadowResolution = 1024;
 		constexpr Uint32 lightTileSize = 32;
 		struct StorageBuffer {
 			SDL_GPUBuffer* buffer = nullptr;
@@ -2584,7 +2582,7 @@ namespace Sapphire::Graphics {
 						const float centerDistance = std::min((splitFar + splitNear) * 0.5f * (1.0f + spread * spread), splitFar);
 						const float radius = std::ceil(std::sqrt((splitFar - centerDistance) * (splitFar - centerDistance) + splitFar * spread * splitFar * spread) * 16.0f) / 16.0f;
 						const float extent = radius * 1.25f;
-						const float texel = 2.0f * extent / cascadeResolution;
+						const float texel = 2.0f * extent / shadowPools[0].resolution;
 						const float step = std::max(texel, std::floor(radius * 0.25f / texel) * texel);
 						const Vector3 center = Add(frustum.position, Scale(frustum.forward, centerDistance));
 						const float centerX = std::round(Dot(right, center) / step) * step;
@@ -2597,7 +2595,7 @@ namespace Sapphire::Graphics {
 						volume.Append(up, extent - centerY);
 						volume.Append(Scale(up, -1.0f), extent + centerY);
 						volume.Append(Scale(direction, -1.0f), centerZ + extent);
-						const float parameters[4] = {texel, 1.0f / cascadeResolution, splitFar, bias};
+						const float parameters[4] = {texel, 1.0f / shadowPools[0].resolution, splitFar, bias};
 						const Vector3 cascadeCenter = Add(Add(Scale(right, centerX), Scale(up, centerY)), Scale(direction, centerZ));
 						const Vector3 cascadeExtent{extent * (std::abs(right.x) + std::abs(up.x) + std::abs(direction.x)), extent * (std::abs(right.y) + std::abs(up.y) + std::abs(direction.y)), extent * (std::abs(right.z) + std::abs(up.z) + std::abs(direction.z))};
 						AddShadowPlan(entry.light, static_cast<int>(cascade), 0, matrix, volume, needsStatic, true, {Subtract(cascadeCenter, cascadeExtent), Add(cascadeCenter, cascadeExtent)}, parameters);
@@ -2615,7 +2613,7 @@ namespace Sapphire::Graphics {
 					if (record.directionType[3] < 1.5f) {
 						const float tangent = 1.02f;
 						const Matrix4 projection = PerspectiveFromTangent(tangent, 1.0f, nearPlane, range);
-						const float parameters[4] = {2.0f * tangent / localShadowResolution, 1.0f / localShadowResolution, 0.0f, bias};
+						const float parameters[4] = {2.0f * tangent / shadowPools[1].resolution, 1.0f / shadowPools[1].resolution, 0.0f, bias};
 						for (int face = 0; face < 6; ++face) {
 							const Matrix4 matrix = Multiply(projection, ViewAxes(position, cubeRights[face], cubeUps[face], cubeDirections[face]));
 							AddShadowPlan(entry.light, face, 1, matrix, PerspectiveVolume(position, cubeRights[face], cubeUps[face], cubeDirections[face], tangent, range), needsStatic, needsDynamic, sphere, parameters);
@@ -2628,7 +2626,7 @@ namespace Sapphire::Graphics {
 						const Vector3 right = Normalize(Cross(reference, direction));
 						const Vector3 up = Cross(direction, right);
 						const Matrix4 matrix = Multiply(PerspectiveFromTangent(tangent, 1.0f, nearPlane, range), ViewAxes(position, right, up, direction));
-						const float parameters[4] = {2.0f * tangent / localShadowResolution, 1.0f / localShadowResolution, 0.0f, bias};
+						const float parameters[4] = {2.0f * tangent / shadowPools[1].resolution, 1.0f / shadowPools[1].resolution, 0.0f, bias};
 						AddShadowPlan(entry.light, 0, 1, matrix, PerspectiveVolume(position, right, up, direction, tangent, range), needsStatic, needsDynamic, sphere, parameters);
 						record.flags[3] = 1;
 					}
@@ -2673,7 +2671,7 @@ namespace Sapphire::Graphics {
 				Object* object = owned.get();
 				if (object->deleteRequested || !object->initializedForApp) continue;
 				const auto* light = object->GetComponent<Light>();
-				if (!light || light->renderStatic) continue;
+				if (!light) continue;
 				FrameLight entry;
 				entry.light = light;
 				if (!PrepareTraceLight(*object, *light, entry.record)) continue;
@@ -2710,6 +2708,13 @@ namespace Sapphire::Graphics {
 				return;
 			}
 			CollectLights(scene, frustum);
+			const Uint32 shadowResolution = static_cast<Uint32>(std::clamp(scene.shadowResolution, 256, 8192));
+			for (auto& pool : shadowPools) {
+				if (pool.resolution == shadowResolution) continue;
+				const Uint32 previous = pool.resolution;
+				pool.resolution = shadowResolution;
+				if (pool.capacity && !ResizeShadowPool(pool, pool.capacity)) pool.resolution = previous;
+			}
 			bool shadows = false;
 			for (const auto& entry : frameLights) shadows = shadows || entry.record.shape[3] > 0.5f;
 			if (shadows) {
@@ -2901,10 +2906,10 @@ namespace Sapphire::Graphics {
 		shadowSampler = CreateSampler(gpuDevice, shadowSamplerInfo);
 		const SDL_GPUTextureUsageFlags shadowUsage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
 		shadowPools[0].format = SDL_GPUTextureSupportsFormat(gpuDevice, SDL_GPU_TEXTUREFORMAT_D16_UNORM, SDL_GPU_TEXTURETYPE_2D_ARRAY, shadowUsage) ? SDL_GPU_TEXTUREFORMAT_D16_UNORM : SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-		shadowPools[0].resolution = cascadeResolution;
+		shadowPools[0].resolution = 1024;
 		shadowPools[0].limit = 16;
 		shadowPools[1].format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
-		shadowPools[1].resolution = localShadowResolution;
+		shadowPools[1].resolution = 1024;
 		shadowPools[1].limit = 64;
 		SDL_GPUTextureCreateInfo emptyShadowInfo{};
 		emptyShadowInfo.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
@@ -3654,7 +3659,7 @@ namespace Sapphire::Detail {
 
 	std::uint64_t LightingFingerprint(Scene& scene) {
 		LightingHasher hash;
-		hash.Value(std::uint32_t{7});
+		hash.Value(std::uint32_t{8});
 		hash.Value(scene.mapResolution);
 		hash.Value(scene.mapDensity);
 		hash.Value(scene.reflectionResolution);
@@ -3962,10 +3967,10 @@ namespace Sapphire::Detail {
 		return length > 1e-20f && std::isfinite(length) ? Math::Scale(value, 1.0f / length) : fallback;
 	}
 
-	void DenoiseLighting(int resolution, float scale, const std::vector<std::int32_t>& charts, const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, std::vector<std::array<float, 3>>& irradiance, std::vector<std::array<float, 4>>& mask) {
+	void DenoiseLighting(int width, int height, float scale, const std::vector<std::int32_t>& charts, const std::vector<Vector3>& positions, const std::vector<Vector3>& normals, std::vector<std::array<float, 3>>& irradiance, std::vector<std::array<float, 4>>& mask) {
 		using namespace Math;
-		const std::size_t texelCount = static_cast<std::size_t>(resolution) * resolution;
-		if (resolution < 1 || charts.size() != texelCount || positions.size() != texelCount || normals.size() != texelCount || irradiance.size() != texelCount || mask.size() != texelCount) return;
+		const std::size_t texelCount = static_cast<std::size_t>(width) * height;
+		if (width < 1 || height < 1 || charts.size() != texelCount || positions.size() != texelCount || normals.size() != texelCount || irradiance.size() != texelCount || mask.size() != texelCount) return;
 		const float texelSize = std::isfinite(scale) && scale > 0.0f ? 1.0f / scale : 0.0f;
 		if (texelSize <= 0.0f) return;
 		constexpr float kernel[5] = {1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
@@ -3979,9 +3984,9 @@ namespace Sapphire::Detail {
 			sourceIrradiance = irradiance;
 			sourceMask = mask;
 			const float planeSigma = texelSize * step;
-			for (int y = 0; y < resolution; ++y) {
-				for (int x = 0; x < resolution; ++x) {
-					const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
+			for (int y = 0; y < height; ++y) {
+				for (int x = 0; x < width; ++x) {
+					const std::size_t texel = static_cast<std::size_t>(y) * width + x;
 					const std::int32_t chart = charts[texel];
 					if (chart < 0) continue;
 					const Vector3& position = positions[texel];
@@ -3992,11 +3997,11 @@ namespace Sapphire::Detail {
 					float colorTotal = 0.0f, maskTotal = 0.0f;
 					for (int dy = -2; dy <= 2; ++dy) {
 						const int ny = y + dy * step;
-						if (ny < 0 || ny >= resolution) continue;
+						if (ny < 0 || ny >= height) continue;
 						for (int dx = -2; dx <= 2; ++dx) {
 							const int nx = x + dx * step;
-							if (nx < 0 || nx >= resolution) continue;
-							const std::size_t neighbor = static_cast<std::size_t>(ny) * resolution + nx;
+							if (nx < 0 || nx >= width) continue;
+							const std::size_t neighbor = static_cast<std::size_t>(ny) * width + nx;
 							if (charts[neighbor] != chart) continue;
 							const float facing = std::max(Dot(normal, normals[neighbor]), 0.0f);
 							const float plane = std::abs(Dot(normal, Subtract(positions[neighbor], position)));
@@ -4024,12 +4029,12 @@ namespace Sapphire::Detail {
 		}
 	}
 
-	bool LayoutCharts(const MeshData& data, const Math::Matrix4& model, float density, int limit, int& resolution, ChartLayout& layout) {
+	bool LayoutCharts(const MeshData& data, const Math::Matrix4& model, float density, int limit, int& width, int& height, ChartLayout& layout) {
 		using namespace Math;
 		constexpr std::uint32_t none = std::numeric_limits<std::uint32_t>::max();
 		constexpr int padding = 2;
 		const std::size_t triangleCount = data.indices.size() / 3;
-		if (!triangleCount || data.indices.size() % 3 || resolution < 8 || limit < 8) return false;
+		if (!triangleCount || data.indices.size() % 3 || width < 8 || height < 8 || limit < 8) return false;
 		std::vector<Vector3> positions(data.vertices.size());
 		std::vector<std::uint32_t> welded(data.vertices.size());
 		std::unordered_map<WeldKey, std::uint32_t, WeldHash> weld;
@@ -4112,25 +4117,37 @@ namespace Sapphire::Detail {
 		std::vector<std::array<int, 2>> sizes(chartCount);
 		std::vector<std::array<int, 3>> placements;
 		int pages = 0;
-		auto fits = [&](double scale) {
+		auto measure = [&](double scale, int maximumWidth, int maximumHeight) {
 			for (std::size_t chart = 0; chart < chartCount; ++chart) {
-				const double width = std::ceil((extents[chart][2] - extents[chart][0]) * scale), height = std::ceil((extents[chart][3] - extents[chart][1]) * scale);
-				if (!(width < resolution) || !(height < resolution)) return false;
-				sizes[chart] = {static_cast<int>(width) + 1 + padding * 2, static_cast<int>(height) + 1 + padding * 2};
+				const double chartWidth = std::ceil((extents[chart][2] - extents[chart][0]) * scale), chartHeight = std::ceil((extents[chart][3] - extents[chart][1]) * scale);
+				if (!(chartWidth < maximumWidth) || !(chartHeight < maximumHeight)) return false;
+				sizes[chart] = {static_cast<int>(chartWidth) + 1 + padding * 2, static_cast<int>(chartHeight) + 1 + padding * 2};
 			}
-			return ShelfPack(sizes, resolution, resolution, false, placements, pages);
+			return true;
 		};
+		auto fits = [&](double scale) { return measure(scale, width, height) && ShelfPack(sizes, width, height, false, placements, pages); };
 		double low = 0.0;
-		if (density > 0.0f) {
-			double texels = 0.0;
-			for (const auto& extent : extents) texels += (std::ceil((extent[2] - extent[0]) * density) + 1.0 + padding * 2) * (std::ceil((extent[3] - extent[1]) * density) + 1.0 + padding * 2);
-			resolution = std::clamp(static_cast<int>(std::ceil(std::sqrt(texels))), 8, limit);
-			while (!fits(density) && resolution < limit) resolution = std::min(limit, std::max(resolution + 1, static_cast<int>(std::ceil(resolution * 1.05))));
-			if (fits(density)) low = density;
+		if (density > 0.0f && measure(density, limit, limit)) {
+			int widest = 8;
+			for (const auto& size : sizes) widest = std::max(widest, size[0]);
+			std::int64_t bestArea = std::numeric_limits<std::int64_t>::max();
+			for (int candidate = widest; candidate <= limit; candidate = std::max(candidate + 1, candidate * 33 / 32)) {
+				if (!ShelfPack(sizes, candidate, limit, false, placements, pages)) continue;
+				int used = 8;
+				for (std::size_t chart = 0; chart < chartCount; ++chart) used = std::max(used, placements[chart][1] + sizes[chart][1]);
+				if (static_cast<std::int64_t>(candidate) * used < bestArea) {
+					bestArea = static_cast<std::int64_t>(candidate) * used;
+					width = candidate;
+					height = used;
+				}
+				if (used <= candidate) break;
+			}
+			if (bestArea < std::numeric_limits<std::int64_t>::max() && fits(density)) low = density;
 		}
 		if (!(low > 0.0)) {
+			if (density > 0.0f) width = height = limit;
 			if (!fits(0.0)) return false;
-			double high = std::sqrt(static_cast<double>(resolution) * resolution / std::max(totalArea, 1e-12));
+			double high = std::sqrt(static_cast<double>(width) * height / std::max(totalArea, 1e-12));
 			for (int iteration = 0; iteration < 24; ++iteration) {
 				const double middle = (low + high) * 0.5;
 				if (fits(middle)) low = middle;
@@ -4180,18 +4197,20 @@ namespace Sapphire {
 		using namespace Graphics::RayTracing;
 		try {
 			UpdateTransforms();
-			const std::uint64_t fingerprint = Detail::LightingFingerprint(*this);
-			std::unique_ptr<Context, void (*)(Context*)> context(CreateContext(), DestroyContext);
-			if (!context) return false;
 			std::vector<Object*> lightOwners;
 			std::vector<TraceLight> lights;
 			Detail::CollectStaticLights(objects, lightOwners, lights);
+			if (lights.empty()) return false;
+			const std::uint64_t fingerprint = Detail::LightingFingerprint(*this);
+			std::unique_ptr<Context, void (*)(Context*)> context(CreateContext(), DestroyContext);
+			if (!context) return false;
 			struct Receiver {
 				Object* object;
 				const MeshData* data;
 				Matrix4 model;
 				Matrix4 normal;
-				int resolution;
+				int width;
+				int height;
 				Detail::ChartLayout layout;
 				std::array<int, 3> placement{};
 			};
@@ -4248,19 +4267,19 @@ namespace Sapphire {
 				}
 				if (!lit || mesh->instanced || !object->renderStatic) continue;
 				if (object->mapResolution > 0 && (object->mapResolution < 8 || object->mapResolution > 16384)) continue;
-				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), object->mapResolution, {}};
+				Receiver receiver{object.get(), &data, model, NormalMatrix(object->transform), object->mapResolution, object->mapResolution, {}};
 				receivers.push_back(std::move(receiver));
 			}
 			const int automaticResolution = std::clamp(mapResolution, 8, 16384);
 			const float density = std::isfinite(mapDensity) && mapDensity > 0.0f ? mapDensity : 64.0f;
 			receivers.erase(std::remove_if(receivers.begin(), receivers.end(), [&](Receiver& receiver) {
-				const bool automatic = receiver.resolution <= 0;
-				if (automatic) receiver.resolution = 8;
-				int limit = automatic ? automaticResolution : receiver.resolution;
-				while (!Detail::LayoutCharts(*receiver.data, receiver.model, automatic ? density : 0.0f, limit, receiver.resolution, receiver.layout)) {
+				const bool automatic = receiver.width <= 0;
+				if (automatic) receiver.width = receiver.height = 8;
+				int limit = automatic ? automaticResolution : receiver.width;
+				while (!Detail::LayoutCharts(*receiver.data, receiver.model, automatic ? density : 0.0f, limit, receiver.width, receiver.height, receiver.layout)) {
 					if (limit >= 16384) return true;
 					limit = std::min(limit * 2, 16384);
-					receiver.resolution = limit;
+					receiver.width = receiver.height = limit;
 				}
 				return false;
 			}), receivers.end());
@@ -4270,8 +4289,8 @@ namespace Sapphire {
 			int pageLimit = 4096;
 			std::vector<std::array<int, 2>> regionSizes;
 			for (const auto& receiver : receivers) {
-				regionSizes.push_back({receiver.resolution, receiver.resolution});
-				pageLimit = std::max(pageLimit, receiver.resolution);
+				regionSizes.push_back({receiver.width, receiver.height});
+				pageLimit = std::max({pageLimit, receiver.width, receiver.height});
 			}
 			std::vector<std::array<int, 3>> regionPlacements;
 			int pageCount = 0;
@@ -4281,7 +4300,7 @@ namespace Sapphire {
 			for (std::size_t index = 0; index < receivers.size(); ++index) {
 				receivers[index].placement = regionPlacements[index];
 				auto& extent = pageExtents[regionPlacements[index][2]];
-				extent = std::max({extent, regionPlacements[index][0] + receivers[index].resolution, regionPlacements[index][1] + receivers[index].resolution});
+				extent = std::max({extent, regionPlacements[index][0] + receivers[index].width, regionPlacements[index][1] + receivers[index].height});
 			}
 			for (std::size_t index = 0; index < pages.size(); ++index) {
 				int size = 8;
@@ -4300,8 +4319,8 @@ namespace Sapphire {
 			std::uint32_t seed = 0x9E3779B9u;
 			std::vector<std::pair<Object*, std::shared_ptr<BakedLighting>>> completed;
 			for (auto& receiver : receivers) {
-				const int resolution = receiver.resolution;
-				const std::size_t texelCount = static_cast<std::size_t>(resolution) * resolution;
+				const int width = receiver.width, height = receiver.height;
+				const std::size_t texelCount = static_cast<std::size_t>(width) * height;
 				std::vector<std::int32_t> texelCharts(texelCount, -1);
 				std::vector<std::array<float, 3>> irradiance(texelCount);
 				std::vector<std::array<float, 4>> mask(texelCount);
@@ -4332,9 +4351,9 @@ namespace Sapphire {
 						const float lengths[3] = {std::hypot(c2[0] - c1[0], c2[1] - c1[1]), std::hypot(c0[0] - c2[0], c0[1] - c2[1]), std::hypot(c1[0] - c0[0], c1[1] - c0[1])};
 						const auto& rectangle = layout.rectangles[layout.charts[triangle]];
 						const int minimumX = std::max(static_cast<int>(std::floor(std::min({c0[0], c1[0], c2[0]}))) - 1, rectangle[0]);
-						const int maximumX = std::min(static_cast<int>(std::ceil(std::max({c0[0], c1[0], c2[0]}))) + 1, std::min(rectangle[0] + rectangle[2], resolution) - 1);
+						const int maximumX = std::min(static_cast<int>(std::ceil(std::max({c0[0], c1[0], c2[0]}))) + 1, std::min(rectangle[0] + rectangle[2], width) - 1);
 						const int minimumY = std::max(static_cast<int>(std::floor(std::min({c0[1], c1[1], c2[1]}))) - 1, rectangle[1]);
-						const int maximumY = std::min(static_cast<int>(std::ceil(std::max({c0[1], c1[1], c2[1]}))) + 1, std::min(rectangle[1] + rectangle[3], resolution) - 1);
+						const int maximumY = std::min(static_cast<int>(std::ceil(std::max({c0[1], c1[1], c2[1]}))) + 1, std::min(rectangle[1] + rectangle[3], height) - 1);
 						Vector3 world[3], normals[3];
 						for (std::size_t corner = 0; corner < 3; ++corner) {
 							const auto& vertex = data.vertices[data.indices[triangle * 3 + corner]];
@@ -4344,7 +4363,7 @@ namespace Sapphire {
 						const Vector3 geometric = Detail::UnitVector(Cross(Subtract(world[1], world[0]), Subtract(world[2], world[0])), {0.0f, 0.0f, 1.0f});
 						for (int y = minimumY; y <= maximumY; ++y) {
 							for (int x = minimumX; x <= maximumX; ++x) {
-								const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
+								const std::size_t texel = static_cast<std::size_t>(y) * width + x;
 								if (texelCharts[texel] >= 0) continue;
 								const float px = x + 0.5f, py = y + 0.5f;
 								float weights[3] = {edge(c1, c2, px, py) / area, edge(c2, c0, px, py) / area, edge(c0, c1, px, py) / area};
@@ -4382,12 +4401,12 @@ namespace Sapphire {
 					}
 				}
 				if (!flush()) return false;
-				Detail::DenoiseLighting(resolution, layout.scale, texelCharts, texelPositions, texelNormals, irradiance, mask);
+				Detail::DenoiseLighting(width, height, layout.scale, texelCharts, texelPositions, texelNormals, irradiance, mask);
 				for (int iteration = 0; iteration < 4; ++iteration) {
 					std::vector<std::pair<std::size_t, std::int32_t>> filled;
-					for (int y = 0; y < resolution; ++y) {
-						for (int x = 0; x < resolution; ++x) {
-							const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
+					for (int y = 0; y < height; ++y) {
+						for (int x = 0; x < width; ++x) {
+							const std::size_t texel = static_cast<std::size_t>(y) * width + x;
 							if (texelCharts[texel] >= 0) continue;
 							std::array<float, 3> color{};
 							std::array<float, 4> visibility{};
@@ -4395,8 +4414,8 @@ namespace Sapphire {
 							std::int32_t chart = -1;
 							for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
 								const int nx = x + dx, ny = y + dy;
-								if (nx < 0 || ny < 0 || nx >= resolution || ny >= resolution) continue;
-								const std::size_t neighbor = static_cast<std::size_t>(ny) * resolution + nx;
+								if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+								const std::size_t neighbor = static_cast<std::size_t>(ny) * width + nx;
 								if (texelCharts[neighbor] < 0) continue;
 								for (int channel = 0; channel < 3; ++channel) color[channel] += irradiance[neighbor][channel];
 								for (int channel = 0; channel < 4; ++channel) visibility[channel] += mask[neighbor][channel];
@@ -4415,9 +4434,9 @@ namespace Sapphire {
 					for (const auto& [texel, chart] : filled) texelCharts[texel] = chart;
 				}
 				auto& page = *pages[receiver.placement[2]];
-				for (int y = 0; y < resolution; ++y) {
-					for (int x = 0; x < resolution; ++x) {
-						const std::size_t texel = static_cast<std::size_t>(y) * resolution + x;
+				for (int y = 0; y < height; ++y) {
+					for (int x = 0; x < width; ++x) {
+						const std::size_t texel = static_cast<std::size_t>(y) * width + x;
 						const std::size_t target = static_cast<std::size_t>(receiver.placement[1] + y) * page.resolution + receiver.placement[0] + x;
 						page.irradiance[target] = Detail::PackUnsignedFloat(irradiance[texel][0], 6) | (Detail::PackUnsignedFloat(irradiance[texel][1], 6) << 11) | (Detail::PackUnsignedFloat(irradiance[texel][2], 5) << 22);
 						std::uint32_t packed = 0;
@@ -4493,6 +4512,7 @@ namespace Sapphire {
 				for (int axis = 0; axis < 6; ++axis) {
 					axes[axis].position[0] = center.x; axes[axis].position[1] = center.y; axes[axis].position[2] = center.z;
 					axes[axis].normal[axis / 2] = axis % 2 ? -1.0f : 1.0f;
+					axes[axis].normal[3] = 1.0f;
 				}
 				seed = seed * 747796405u + 2891336453u;
 				if (!TraceLighting(context.get(), geometry.get(), axes, 6, triangles.data(), triangles.size(), lights.data(), lights.size(), 1024, seed, axisLight)) return false;

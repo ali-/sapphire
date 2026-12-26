@@ -1866,6 +1866,7 @@ namespace Sapphire {
 			int mapResolution = 4096;
 			float mapDensity = 64.0f;
 			int reflectionResolution = 128;
+			int shadowResolution = 1024;
 			bool ambientLight = true;
 			Vector3 ambientLightUp{1.0f, 1.0f, 1.0f};
 			Vector3 ambientLightDown{1.0f, 1.0f, 1.0f};
@@ -2919,16 +2920,18 @@ namespace Sapphire {
 			}
 			object->UpdateWorldTransform();
 			for (const auto& [key, value] : record.parameters) object->SetProperty<std::string>(key, value);
-			auto loadBoolean = [&](const char* property, bool& target) {
+			auto loadBoolean = [&](const char* property, bool fallback) {
+				bool result = fallback;
 				for (const auto& [key, value] : record.parameters) {
 					if (key != property) continue;
 					std::string normalized = value;
 					for (char& character : normalized) if (character >= 'A' && character <= 'Z') character += 'a' - 'A';
-					if (normalized == "true" || normalized == "1") target = true;
-					else if (normalized == "false" || normalized == "0") target = false;
+					if (normalized == "true" || normalized == "1") result = true;
+					else if (normalized == "false" || normalized == "0") result = false;
 				}
+				return result;
 			};
-			if (record.type == 0) loadBoolean("renderStatic", object->renderStatic);
+			if (record.type == 0) object->renderStatic = loadBoolean("renderStatic", true);
 			for (const auto& [key, value] : record.parameters) {
 				if (key != "mapResolution") continue;
 				int resolution = 0;
@@ -2963,8 +2966,8 @@ namespace Sapphire {
 				if (!light) light = &object->AddComponent<Light>();
 				*light = record.light;
 				light->owner = object;
-				loadBoolean("renderStatic", light->renderStatic);
-				loadBoolean("castShadows", light->castShadows);
+				light->renderStatic = loadBoolean("renderStatic", true);
+				light->castShadows = loadBoolean("castShadows", light->castShadows);
 			}
 			else if (std::isfinite(record.probeDistance) && record.probeDistance > 0.0f) {
 				ReflectionProbe* probe = object->GetComponent<ReflectionProbe>();
