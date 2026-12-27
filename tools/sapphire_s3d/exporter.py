@@ -240,7 +240,7 @@ def normalize_references(records, export_path, maximum, scene):
                 else:
                     record["textures"][index] = ""
                 continue
-            if source not in normalized:
+            if source not in normalized and BAKE_TEXTURES:
                 width, height, color_type = png_info(source)
                 target_width, target_height = limited_size(width, height, maximum)
                 channel = ("base", "normal", "orm", "displacement", "displacement_mask", "opacity")[index]
@@ -261,14 +261,15 @@ def normalize_references(records, export_path, maximum, scene):
 
 
 MATERIAL_CACHE = {}
+BAKE_TEXTURES = True
 
 
 def texture_path(obj, index, channel, texture_dir):
-    return os.path.join(texture_dir, f"tex{obj.name}_{index}_{channel}.png")
+    return os.path.join(texture_dir, f"{obj.name}_{index}_{channel}.png")
 
 
 def material_texture_path(material, channel, texture_dir):
-    return os.path.join(texture_dir, f"tex{bpy.path.clean_name(material.name)}_{channel}.png")
+    return os.path.join(texture_dir, f"{bpy.path.clean_name(material.name)}_{channel}.png")
 
 
 def texture_reference(path, export_path):
@@ -352,8 +353,10 @@ def export_direct_image(image, material, channel, export_path, texture_dir, maxi
     if width < 1 or height < 1:
         raise ValueError("Image has no pixels: " + image.name)
     target_width, target_height = limited_size(width, height, maximum)
-    os.makedirs(texture_dir, exist_ok=True)
     destination = material_texture_path(material, channel, texture_dir)
+    if not BAKE_TEXTURES:
+        return texture_reference(destination, export_path)
+    os.makedirs(texture_dir, exist_ok=True)
     if (target_width, target_height) != (width, height):
         resized = image.copy()
         try:
@@ -526,6 +529,32 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
         return
     if not obj.data.uv_layers.active:
         raise ValueError("Mesh needs a UV map for material baking: " + obj.name)
+    if not BAKE_TEXTURES:
+        scale_u, scale_v, offset_u, offset_v = bake_uv_transform(obj.data)
+        for index, needed in enumerate(channels):
+            if not needed:
+                continue
+            record = records[index]
+            record["uv_scale"] = (scale_u, scale_v)
+            record["uv_offset"] = (offset_u, 1.0 - scale_v - offset_v)
+            for channel in needed:
+                if channel == "alpha":
+                    record["opacity"] = 1.0
+                    continue
+                reference = texture_reference(texture_path(obj, index, channel, texture_dir), export_path)
+                if channel == "base":
+                    record["color"] = (1.0, 1.0, 1.0)
+                    record["base_alpha"] = "alpha" in needed
+                elif channel == "normal":
+                    record["normal_scale"] = 1.0
+                    record["flip_normal_y"] = True
+                elif channel == "displacement":
+                    record["displacement_scale"] = 1.0
+                if channel in {"roughness", "metallic", "ao"}:
+                    record["orm"][channel] = reference
+                else:
+                    record["textures"][{"base": 0, "normal": 1, "displacement": 3}[channel]] = reference
+        return
     scene = context.scene
     selected = list(context.selected_objects)
     active = context.view_layer.objects.active
@@ -645,6 +674,16 @@ def bake_materials(context, obj, materials, records, export_path, texture_dir, m
 
 def pack_orm(obj, materials, records, export_path, texture_dir, scene):
     for index, (material, record) in enumerate(zip(materials, records)):
+        if not BAKE_TEXTURES:
+            referenced = any(record["orm"].values())
+            record["orm"] = {}
+            if not material or not referenced:
+                continue
+            destination = texture_path(obj, index, "orm", texture_dir) if material_is_baked(material) else material_texture_path(material, "orm", texture_dir)
+            record["textures"][2] = texture_reference(destination, export_path)
+            record["roughness"] = 1.0
+            record["metallic"] = 1.0
+            continue
         sources = {channel: os.path.abspath(os.path.join(os.path.dirname(export_path), reference)) for channel, reference in record["orm"].items() if reference}
         sources = {channel: path for channel, path in sources.items() if os.path.isfile(path)}
         record["orm"] = {}
@@ -1049,6 +1088,7 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
 
     filename_ext = ".s3d"
     filter_glob: StringProperty(default="*.s3d", options={"HIDDEN"})
+    bake_textures: BoolProperty(name="Bake Textures", default=True)
     apply_modifiers: BoolProperty(name="Apply Modifiers", default=False)
     animation_sample_rate: FloatProperty(name="Animation Samples per Second", default=60.0, min=1.0, max=1000.0)
     exported_textures_directory: StringProperty(name="Exported Textures Directory", default="")
@@ -1059,6 +1099,8 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
         if not objects:
             self.report({"ERROR"}, "Select at least one mesh or light object")
             return {"CANCELLED"}
+        global BAKE_TEXTURES
+        BAKE_TEXTURES = self.bake_textures
         depsgraph = context.evaluated_depsgraph_get() if self.apply_modifiers else None
         MATERIAL_CACHE.clear()
         colliders = [obj for obj in objects if obj.type == "MESH" and obj.name.lower().endswith(COLLIDER_SUFFIX)]
@@ -1111,6 +1153,7 @@ class ExportSapphireS3D(bpy.types.Operator, ExportHelper):
         return {"FINISHED"}
 
     def draw(self, context):
+        self.layout.prop(self, "bake_textures")
         self.layout.prop(self, "apply_modifiers")
         self.layout.prop(self, "animation_sample_rate")
         texture_options = self.layout.column()
